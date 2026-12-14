@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -17,6 +17,7 @@ if [[ $# != 1 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt
 fi
 
 tools=(docker-host docker-cleanup docker-backup docker-restore docker-monitor)
+packages=(jq iproute2 util-linux curl ca-certificates python3 acl)
 destination=/usr/local/sbin
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -40,12 +41,20 @@ assert_tools_installed() {
     [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 }
 
+package_status() {
+    local package
+    for package in "${packages[@]}"; do
+        printf '%s %s\n' "$package" "$(dpkg-query -W -f='${db:Status-Status} ${Version}' -- "$package" 2>/dev/null)"
+    done
+}
+
 reject() {
     if "$@"; then printf 'Expected installer rejection.\n' >&2; exit 1; fi
 }
 
 assert_absent
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
+before_packages=$(package_status)
 mkdir -p "$work/docker-kit-main/bin" "$work/mock-bin"
 for tool in "${tools[@]}"; do cp -- "bin/$tool" "$work/docker-kit-main/bin/$tool"; done
 tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main/bin
@@ -64,6 +73,13 @@ assert_absent
 reject ./install.sh --tools-only --profile regular
 assert_absent
 
+if ! command -v jq >/dev/null; then
+    reject ./install.sh --dry-run > "$work/missing-preview" 2>&1
+    grep -Fq 'Would install missing prerequisites:' "$work/missing-preview"
+    grep -Fq 'jq' "$work/missing-preview"
+    [[ $(package_status) == "$before_packages" ]]
+fi
+
 conflict=$destination/docker-cleanup
 printf '#!/bin/sh\nexit 0\n' > "$conflict"
 chmod 0755 "$conflict"
@@ -71,21 +87,31 @@ before=$(sha256sum < "$conflict")
 reject ./install.sh --tools-only
 reject bash < install.sh
 [[ $(sha256sum < "$conflict") == "$before" && ! -e $destination/docker-host ]]
+[[ $(package_status) == "$before_packages" ]]
 rm -- "$conflict" "$work/downloaded"
 assert_absent
 
-./install.sh --tools-only
-assert_tools_installed
-[[ ! -e $work/downloaded ]]
-paths=("${tools[@]/#/$destination/}")
-inodes=$(stat -c '%n %i' -- "${paths[@]}")
-./install.sh --tools-only
-[[ $(stat -c '%n %i' -- "${paths[@]}") == "$inodes" && ! -e $work/downloaded ]]
-
-# Start over with the same VM fixture to exercise the fresh streamed path.
-rm -- "${paths[@]}"
-assert_absent
 bash < install.sh
 assert_tools_installed
 [[ -f $work/downloaded ]]
+for package in "${packages[@]}"; do
+    [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$package") == installed ]]
+done
+docker-host install --profile regular --dry-run > "$work/ready-preview"
+grep -Fq 'Plan: install' "$work/ready-preview"
+[[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
+
+# Start over with the same VM fixture to exercise the fresh checkout path.
+paths=("${tools[@]/#/$destination/}")
+rm -- "${paths[@]}" "$work/downloaded"
+assert_absent
+./install.sh --tools-only
+assert_tools_installed
+[[ ! -e $work/downloaded ]]
+inodes=$(stat -c '%n %i' -- "${paths[@]}")
+after_packages=$(package_status)
+./install.sh --tools-only > "$work/repeat"
+[[ $(stat -c '%n %i' -- "${paths[@]}") == "$inodes" && ! -e $work/downloaded ]]
+[[ $(package_status) == "$after_packages" ]]
+if grep -Fq 'Installing missing Docker Kit prerequisites' "$work/repeat"; then exit 1; fi
 printf '%s\n' 'Checkout and streamed bootstrap VM acceptance passed.'

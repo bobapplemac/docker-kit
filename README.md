@@ -10,7 +10,7 @@ With Bash, curl, CA certificates and sudo (or a root shell), stream the installe
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
 
-This installs `docker-host`, `docker-cleanup`, `docker-backup`, `docker-restore`, and `docker-monitor` in `/usr/local/sbin`. The installer then prints the command to configure Docker. Install the host prerequisites and use `sudo docker-host install --dry-run` if you want to preview the changes first.
+The bootstrap installs any missing Toolkit prerequisites, including `jq`, then installs the five Docker Kit commands in `/usr/local/sbin`. Use `sudo docker-host install --dry-run` to preview the Docker configuration, or run the install directly.
 
 ```bash
 sudo docker-host install

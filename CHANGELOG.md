@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`install.sh`](install.sh) | `r5` | Install missing core prerequisites before the Docker host handoff or a checkout install. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r2` | Verify prerequisite setup, read-only preview, and safe reruns. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`install.sh`](install.sh) | `r4` | Share one toolkit installer for checkout and streamed bootstrap and add checkout `--tools-only`. |
 | [`bin/docker-monitor`](bin/docker-monitor) | `r4` | Share platform matching and atomic state publication inside the monitor. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r1` | Verify full toolkit installation, safe reruns, and conflict handling for both install routes. |

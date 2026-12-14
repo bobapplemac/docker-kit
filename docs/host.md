@@ -6,7 +6,7 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
+Use Debian 13 Trixie with systemd, root access, APT access to the configured Debian repositories, and HTTPS access to Docker’s repository. `install.sh` installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command uses Bash, curl, and CA certificates for the initial download. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
 
 The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap downloads the commands from a single `main` archive. From a trusted checkout, `--tools-only` installs the same commands from local files. Both routes reuse identical installed copies and stop if a destination contains a different file or a symlink. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available.
 
@@ -18,6 +18,8 @@ sudo docker-host doctor
 ```
 
 Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes. The streamed test uses a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
+
+If a checkout preview reports missing prerequisites, run `sudo ./install.sh --tools-only` before retrying the preview. The preview itself is read-only.
 
 When you omit `--profile`, the installer chooses in this order.
 
