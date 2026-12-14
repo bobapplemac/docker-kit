@@ -4,7 +4,7 @@ Docker Kit installs and manages rootful Docker on Debian 13 with systemd and doc
 
 ## Quick Start
 
-With Bash, curl, CA certificates and sudo (or a root shell), stream the installer from GitHub's `main` branch when the repository is publicly accessible.
+With Bash, curl, CA certificates and sudo (or a root shell), stream the installer from GitHub's `main` branch.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
@@ -16,10 +16,10 @@ This installs `docker-host`, `docker-cleanup`, `docker-backup`, `docker-restore`
 sudo docker-host install
 ```
 
-While the repository is private, clone it with your GitHub credentials and run the installer from the checkout.
+To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
 
 ```bash
-git clone git@github.com:bobapplemac/docker-kit.git
+git clone --branch main https://github.com/bobapplemac/docker-kit.git
 cd docker-kit
 sudo ./install.sh --tools-only
 sudo ./install.sh --dry-run
@@ -36,8 +36,8 @@ The [deployment specification](docs/specification.md) defines the host and Compo
 
 The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.
 
-The [release readiness review](docs/release-readiness.md) records the tested release scope and the decisions to resolve before implementing `docker-upgrade`.
+The [Milestone 6 review](docs/release-readiness.md) records the tested configurations and the decisions to revisit if work on `docker-upgrade` resumes.
 
 Docker Kit is available under the [0BSD license](LICENSE).
 
-Compare a script's header revision with its latest entry in the [changelog](CHANGELOG.md).
+Get the latest scripts from `main`. Each script has its own `r#` revision in its header. The [changelog](CHANGELOG.md) and Git history track revision changes.

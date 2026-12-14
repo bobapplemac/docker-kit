@@ -1,6 +1,6 @@
 # Incremental roadmap
 
-This is a sequence of small deliverables, not a request to implement them all. Each milestone has its own tests, docs and release gate; stop after the authorized milestone. No empty future stubs or premature shared library. A usable release may be cut after any working milestone; v0.1.0 need not wait for all utilities.
+Each milestone has its own tests and documentation. Stop after the authorized milestone. Use completed tools directly from `main` and track their changes by script revision and Git history.
 
 | Milestone | Deliverable | Gate |
 |---|---|---|

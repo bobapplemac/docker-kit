@@ -1,6 +1,6 @@
-# First-pass release review
+# Milestone 6 toolkit review
 
-The toolkit is suitable for a first release from an authenticated checkout on the tested Debian 13 amd64 host. The five commands remain separately usable, and stacks continue to run through native Compose. The repository is private. The checkout can install every command with `sudo ./install.sh --tools-only` before running the Docker host installer.
+Manual testing starts from `main` on the validated Debian 13 amd64 configuration. The five commands remain separately usable, and stacks continue to run through native Compose. A checkout can install every command with `sudo ./install.sh --tools-only` before running the Docker host installer.
 
 ## Command boundaries
 
@@ -17,9 +17,9 @@ Bash and native system tools remain sufficient for lifecycle orchestration. Keep
 | Required for rollback | A backup contains stack files and data. Restoring uses the image references in Compose and the images available locally. A mutable tag can have moved, and a local build may exist only on the original host. | Record the pre-upgrade deployed project, local image IDs, platform manifests or digests, and backup location. Retain the exact rollback image and prove the restored service uses it after the tag moves. Keep cleanup outside the upgrade transaction. [Restore behavior](backup-restore.md#restore-into-a-new-stack-directory) · [Cleanup protection](cleanup.md#what-survives-cleanup) |
 | Required for rollback | Restore publishes into a fresh destination. Recovery over an existing stack needs an explicit swap or a separate recovery host. Backup and restore already share a filesystem lock. | Rehearse a failed deployment after a data migration. Preserve the live tree, backup and original image, and verify recovery without assuming a tag change can reverse the migration. Plan lock ownership before invoking backup or restore from the upgrader. [Backup recovery](backup-restore.md#recover-from-a-failed-backup) |
 | Required before Nextcloud source edits | The repository contains illustrative Nextcloud examples. The actual Compose files, versioned Dockerfiles, and external mount layout have yet to be reviewed. | Obtain the real inputs and test a dry-run diff that preserves formatting, comments, and every previous Dockerfile. Verify the supported version sequence and capture the paths that must be backed up. [Nextcloud acceptance case](upgrade.md#nextcloud-acceptance-use-case) |
-| Required before broader distribution | Installers reuse identical commands and reject conflicts. `docker-host` also tracks its installed executable checksum. A toolkit-wide replacement and rollback policy has yet to be defined. | Pick the release version and an authenticated distribution route, then test upgrading a managed host to a new toolkit revision and recovering from an interrupted replacement. Keep the anonymous quick start conditional on public access. [Installer behavior](host.md#install-on-debian-13) |
+| Before updating installed scripts across hosts | Installers reuse identical commands and reject conflicts. `docker-host` also tracks its installed executable checksum. Each script has its own revision on `main`. | Test replacing an installed script with a newer revision and recovering from an interrupted replacement. [Installer behavior](host.md#install-on-debian-13) |
 
-The Debian 13 amd64 regular profile is the release smoke baseline. The earlier Proxmox VE, X11, Wayland, and takeover results apply to the configurations in the [host acceptance notes](host.md#acceptance). Retention, replacement restore, and wider architecture and derivative coverage remain open.
+The Debian 13 amd64 regular profile is the smoke-test baseline. The earlier Proxmox VE, X11, Wayland, and takeover results apply to the configurations in the [host acceptance notes](host.md#acceptance). Retention, replacement restore, and wider architecture and derivative coverage remain open.
 
 ## Verification
 

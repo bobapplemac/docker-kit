@@ -17,7 +17,7 @@ sudo ./install.sh
 sudo docker-host doctor
 ```
 
-Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes. The streamed test uses a local archive fixture. Use the authenticated checkout instructions while the GitHub repository is private.
+Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes. The streamed test uses a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
 
 When you omit `--profile`, the installer chooses in this order.
 
