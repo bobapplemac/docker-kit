@@ -8,15 +8,16 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
 
-The [README quick start](../README.md#quick-start) installs the commands before configuring Docker with `sudo docker-host install`. Its streamed bootstrap downloads the commands from a single `main` archive and reuses identical installed copies. If a destination contains a different file or symlink, review it before retrying. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available. From a trusted checkout use the following commands.
+The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap downloads the commands from a single `main` archive. From a trusted checkout, `--tools-only` installs the same commands from local files. Both routes reuse identical installed copies and stop if a destination contains a different file or a symlink. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available.
 
 ```bash
+sudo ./install.sh --tools-only
 sudo ./install.sh --dry-run
 sudo ./install.sh
 sudo docker-host doctor
 ```
 
-On a disposable Debian 13 amd64 VM, a local archive fixture verified streaming, rejection of a conflicting command, safe reruns, and the handoff to `docker-host install`, `doctor`, and `uninstall`. Anonymous GitHub downloads require a public repository. Use the authenticated checkout instructions while the repository is private.
+Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes. The streamed test uses a local archive fixture. Use the authenticated checkout instructions while the GitHub repository is private.
 
 When you omit `--profile`, the installer chooses in this order.
 

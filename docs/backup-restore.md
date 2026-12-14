@@ -67,6 +67,8 @@ No backups or staging files are automatically pruned. Keep interrupted staging f
 
 ## Restore into a new stack directory
 
+Use `docker-backup` to create or upload an archive. Use `docker-restore` to validate an archive and recover a stack from it. The restore command can run on a recovery host using just the archive, its checksum, and the restore prerequisites.
+
 Use an archive from a source you trust and review its Compose project before starting it. Run `--list` to validate and list the archive paths. You can also inspect a backup with standard `tar -tzf`.
 
 ```bash

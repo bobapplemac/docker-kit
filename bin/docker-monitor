@@ -3,7 +3,7 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-14
 # Description: Report Compose health and image updates, with optional alerts.
 # SPDX-License-Identifier: 0BSD
@@ -54,8 +54,8 @@ done
 command -v jq >/dev/null || die 'Install the prerequisite: jq.'
 
 work=$(mktemp -d)
-update_pending=''
-trap 'if [[ -n $update_pending ]]; then rm -f -- "$update_pending"; fi; rm -rf -- "$work"' EXIT
+state_pending=''
+trap 'if [[ -n $state_pending ]]; then rm -f -- "$state_pending"; fi; rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -71,9 +71,23 @@ elif [[ $mode == health || $mode == updates ]]; then
     install -d -m 0700 -- "$state"
 fi
 
+private_state_file() {
+    [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 600 ]]
+}
+
+write_state() {
+    local destination=$1
+    shift
+    state_pending=$(mktemp -- "$state/.monitor.XXXXXXXX") || return 1
+    # Only publish after the producer exits successfully.
+    if ! "$@" > "$state_pending" || ! mv -fT -- "$state_pending" "$destination"; then
+        return 1
+    fi
+    state_pending=''
+}
+
 read_update_cache() {
-    [[ -f $update_cache && ! -L $update_cache && -O $update_cache &&
-        $(stat -c %a -- "$update_cache") == 600 ]] || return 1
+    private_state_file "$update_cache" || return 1
     jq -se 'select(length == 1) | .[0] |
         select(.version == 1 and (.checked_at | type == "number" and floor == .) and
             (.expires_at | type == "number" and floor == .) and .expires_at > .checked_at and
@@ -216,6 +230,16 @@ registry_inspect() {
     return 1
 }
 
+# OCI indexes, configs, and Docker's deployed descriptors use the same key.
+# shellcheck disable=SC2016
+readonly platform_filter='
+    def platform_key:
+        (.os + "/" + .architecture) as $base |
+        (.variant // "") as $variant |
+        if $variant == "" or [$base,$variant] == ["linux/amd64","v1"] or
+            [$base,$variant] == ["linux/arm64","v8"] then $base else $base + "/" + $variant end;
+'
+
 resolve_target() {
     local reference=$1 platform=$2 key=$1@$2 repo manifest hash child matches
     if [[ $reference == *@* ]]; then repo=${reference%@*}; else repo=${reference%:*}; fi
@@ -253,19 +277,12 @@ resolve_target() {
         fi
     fi
 
-    # Match the deployed platform exactly. OCI's baseline arm64/v8 and
-    # amd64/v1 spellings also appear in registries without a variant.
     if jq -e 'type == "object" and (.manifests | type == "array")' "$manifest" >/dev/null 2>&1; then
-        matches=$(jq -ce --arg platform "$platform" '
-            def normalized:
-                (.os + "/" + .architecture) as $base |
-                (.variant // "") as $variant |
-                if $variant == "" or [$base,$variant] == ["linux/amd64","v1"] or
-                    [$base,$variant] == ["linux/arm64","v8"] then $base else $base + "/" + $variant end;
+        matches=$(jq -ce --arg platform "$platform" "$platform_filter"'
             [.manifests[] |
                 select(.mediaType == "application/vnd.oci.image.manifest.v1+json" or
                        .mediaType == "application/vnd.docker.distribution.manifest.v2+json") |
-                select(.platform != null and (.platform | normalized) == $platform) | .digest] | unique
+                select(.platform != null and (.platform | platform_key) == $platform) | .digest] | unique
         ' "$manifest" 2>/dev/null) || registry_error='invalid registry index'
         if [[ $matches == '[]' ]]; then
             registry_error='registry index has no manifest for the deployed platform'
@@ -292,12 +309,8 @@ resolve_target() {
         ' "$manifest" 2>/dev/null) || registry_error='unsupported registry manifest or image config digest'
     fi
     if [[ -z $registry_error ]] && registry_inspect "$work/remote-platform" --format '{{json .Image}}' "$repo@$child"; then
-        jq -e --arg platform "$platform" '
-            (.os + "/" + .architecture) as $base |
-            (.variant // "") as $variant |
-            ($base == $platform and ($variant == "" or [$base,$variant] == ["linux/amd64","v1"] or
-                [$base,$variant] == ["linux/arm64","v8"])) or
-            ($variant != "" and ($base + "/" + $variant) == $platform)
+        jq -e --arg platform "$platform" "$platform_filter"'
+            platform_key == $platform
         ' "$work/remote-platform" >/dev/null 2>&1 || registry_error='remote image config does not match the deployed platform'
     fi
     if [[ -n $registry_error ]]; then
@@ -466,8 +479,7 @@ notify_updates() {
         "$work/config.json" | sha256sum) || return 1
     printf '{}\n' > "$work/delivered.json"
     if [[ -e $delivered_file || -L $delivered_file ]]; then
-        if [[ ! -f $delivered_file || -L $delivered_file || ! -O $delivered_file ||
-              $(stat -c %a -- "$delivered_file") != 600 ]] || ! jq -se '
+        if ! private_state_file "$delivered_file" || ! jq -se '
             select(length == 1) | .[0] | select(.version == 1 and (.destination | type == "string") and
                 (.sent_at | type == "number" and floor == .) and
                 (.delivered | type == "array" and all(.[]; type == "object" and
@@ -526,13 +538,11 @@ notify_updates() {
         send_update_mail || return 1
         sent=true
     fi
-    update_pending=$(mktemp -- "$state/.email.XXXXXXXX") || return 1
-    jq --argjson sent "$sent" '
+    # shellcheck disable=SC2016
+    write_state "$delivered_file" jq --argjson sent "$sent" '
         {version:1,destination,sent_at:(if $sent then .checked_at else .sent_at end),
          delivered:(.keep + (if $sent then (.send | map({source,kind,key})) else [] end) | unique_by(.key))}
-    ' "$work/notification.json" > "$update_pending" || return 1
-    mv -fT -- "$update_pending" "$delivered_file" || return 1
-    update_pending=''
+    ' "$work/notification.json" || return 1
     if [[ $sent == true ]]; then printf 'Sent SMTP notification for %s outstanding image changes.\n' "$count"; fi
 }
 
@@ -563,10 +573,10 @@ run_updates() {
         jq -r '[.[].local_id] | unique[]' "$work/deployed.json" > "$work/ids"
         mapfile -t images < "$work/ids"
         timeout -k 1 8 docker --host unix:///var/run/docker.sock image inspect "${images[@]}" 2>/dev/null |
-            jq -ce 'map({key:.Id,value:{os:.Os,arch:.Architecture,variant:(.Variant // ""),digests:(.RepoDigests // [])}}) | from_entries' \
+            jq -ce 'map({key:.Id,value:{os:.Os,architecture:.Architecture,variant:.Variant,digests:(.RepoDigests // [])}}) | from_entries' \
                 > "$work/images.json" 2>/dev/null ||
             die 'Docker image inspection failed. Any previous cache was retained.'
-        jq -r --slurpfile images "$work/images.json" '
+        jq -r --slurpfile images "$work/images.json" "$platform_filter"'
             def normalize:
                 (split("/")[0]) as $first |
                 if contains("/") and ($first == "localhost" or ($first | test("[.:]"))) then .
@@ -575,15 +585,9 @@ run_updates() {
                 if startswith("docker.io/") and (split("/") | length == 2)
                 then sub("^docker.io/"; "docker.io/library/") else . end;
             def without_tag: sub(":[^/:]+$"; "");
-            def platform:
-                (.os + "/" + .arch) as $base |
-                if .variant == "" or [$base,.variant] == ["linux/amd64","v1"] or
-                    [$base,.variant] == ["linux/arm64","v8"] then $base else $base + "/" + .variant end;
             def sanitize: gsub("[^A-Za-z0-9_./@:-]"; "?");
             .[] | . as $container | $images[0][.local_id] as $image |
-            ((if .deployed_platform != null then
-                {os:.deployed_platform.os,arch:.deployed_platform.architecture,variant:(.deployed_platform.variant // "")}
-              else $image end) | platform) as $platform |
+            ((.deployed_platform // $image) | platform_key) as $platform |
             (.reference | normalize | if (split("/")[-1] | contains(":")) then . else . + ":latest" end) as $ref |
             ($ref | without_tag) as $repo |
             ([$container.deployed_manifest] + [$image.digests[] | split("@") |
@@ -676,11 +680,10 @@ run_updates() {
 
     checked=$(date +%s)
     max_age=$(jq -r '.max_age_seconds // 43200' "$work/config.json")
-    update_pending=$(mktemp -- "$state/.updates.XXXXXXXX")
-    jq -s --argjson checked "$checked" --argjson expires "$((checked + max_age))" \
-        '{version:1,checked_at:$checked,expires_at:$expires,results:.}' "$work/results" > "$update_pending"
-    mv -fT -- "$update_pending" "$update_cache"
-    update_pending=''
+    # shellcheck disable=SC2016
+    write_state "$update_cache" jq -s --argjson checked "$checked" --argjson expires "$((checked + max_age))" \
+        '{version:1,checked_at:$checked,expires_at:$expires,results:.}' "$work/results" ||
+        die 'Could not publish the update cache. Any previous cache was retained.'
     read_update_cache || die 'Could not read the new cache.'
     show_updates || failed=1
     if jq -e '.email.enabled == true' "$work/config.json" >/dev/null; then
@@ -700,8 +703,7 @@ if [[ $mode == health ]]; then
 fi
 printf '[]\n' > "$work/previous.json"
 if [[ -e $expected || -L $expected ]]; then
-    [[ -f $expected && ! -L $expected && -O $expected && $(stat -c %a -- "$expected") == 600 ]] ||
-        die 'Expected a private root-owned expectation file.'
+    private_state_file "$expected" || die 'Expected a private root-owned expectation file.'
     jq -se 'if length == 1 and (.[0] | type == "array" and
         all(.[]; type == "string" and test("^[a-z0-9][a-z0-9_-]*$")))
         then .[0] else error("invalid expectation state") end' "$expected" > "$work/previous.json" 2>/dev/null ||
@@ -773,12 +775,10 @@ elif [[ -n $ids ]]; then
 fi
 
 if [[ $mode == health ]]; then
-    next=$(mktemp -- "$state/.health-expected.XXXXXXXX")
-    trap 'rm -f -- "$next"; rm -rf -- "$work"' EXIT
-    jq -n --slurpfile previous "$work/previous.json" --slurpfile models "$work/models" '
+    # shellcheck disable=SC2016
+    write_state "$expected" jq -n --slurpfile previous "$work/previous.json" --slurpfile models "$work/models" '
         ($previous[0] + [$models[].stack]) | unique
-    ' > "$next"
-    mv -fT -- "$next" "$expected"
+    ' || die 'Could not publish the health expectations.'
 fi
 
 printf 'null\n' > "$work/cached.json"

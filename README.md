@@ -21,6 +21,7 @@ While the repository is private, clone it with your GitHub credentials and run t
 ```bash
 git clone git@github.com:bobapplemac/docker-kit.git
 cd docker-kit
+sudo ./install.sh --tools-only
 sudo ./install.sh --dry-run
 sudo ./install.sh
 ```
@@ -34,6 +35,8 @@ Use [docker-monitor](docs/monitor.md) to check Compose health, push to Uptime Ku
 The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks remote backups, monitoring, and upgrades.
 
 The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.
+
+The [release readiness review](docs/release-readiness.md) records the tested release scope and the decisions to resolve before implementing `docker-upgrade`.
 
 Docker Kit is available under the [0BSD license](LICENSE).
 
