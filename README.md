@@ -16,7 +16,7 @@ The bootstrap installs any missing Toolkit prerequisites, including `jq`, then i
 sudo docker-host install
 ```
 
-Use `docker-host update --check` to compare installed scripts with `main` and `sudo docker-host update` to refresh them without reconfiguring or restarting Docker. If you edited an installed command, the updater stops and tells you which file to review. If your installed `docker-host` predates the update command, rerun the quick-start bootstrap once.
+Use `/usr/local/sbin/docker-host update --check` to compare installed scripts with `main` and `sudo docker-host update` to refresh them without reconfiguring or restarting Docker. If you edited an installed command, the updater stops and tells you which file to review. If your installed `docker-host` predates the update command, rerun the quick-start bootstrap once.
 
 To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
 

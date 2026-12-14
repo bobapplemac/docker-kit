@@ -35,11 +35,11 @@ Use `--profile regular` or `--profile networkless` to override detection on a ne
 ## Update Docker Kit
 
 ```bash
-docker-host update --check
+/usr/local/sbin/docker-host update --check
 sudo docker-host update
 ```
 
-Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. A check can run as an ordinary user. It compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
+Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. The check can run as an ordinary user. The full path works even when `/usr/local/sbin` is absent from the user's `PATH`. The check compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
 
 The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
 
