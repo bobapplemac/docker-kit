@@ -29,7 +29,7 @@ The [host guide](docs/host.md) covers prerequisites, profile selection, Docker a
 
 Use [docker-backup and docker-restore](docs/backup-restore.md) to archive a Compose stack, optionally send it over SSH, and restore it from a local copy.
 
-Use [docker-monitor](docs/monitor.md) to check Compose health, push results to Uptime Kuma, and see whether running container images differ from their registry tags.
+Use [docker-monitor](docs/monitor.md) to check Compose health, push to Uptime Kuma, and report image updates with optional release suggestions and SMTP notifications.
 
 The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks remote backups, monitoring, and upgrades.
 

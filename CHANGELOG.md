@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-monitor`](bin/docker-monitor) | `r3` | Add opt-in numeric release suggestions and TLS SMTP notifications with delivery deduplication. |
+| [`tests/monitor-notify-vm.sh`](tests/monitor-notify-vm.sh) | `r1` | Verify real SMTP delivery, retry, deduplication, and platform-aware release suggestions in a disposable VM. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-monitor`](bin/docker-monitor) | `r2` | Check same-tag platform updates with Buildx, report the cache offline, and optionally include cached counts in health pushes. |
 | [`tests/monitor-updates-vm.sh`](tests/monitor-updates-vm.sh) | `r1` | Verify registry updates, platform selection, cache freshness, and health independence in a disposable VM. |
 

@@ -107,8 +107,59 @@ On a fresh disposable Debian 13 amd64 VM with Docker Kit's regular profile, inst
 
 Milestone 5a passed on Debian 13 amd64 with Docker Engine 29.10.2, Buildx 0.39.1, and Docker Distribution 2.8.3. The amd64 replicas remained current after the arm64 manifest changed. Both showed an update when the amd64 image changed and stayed outdated after a manual pull. Redeploying cleared the update. Cache reads and health pushes completed while a registry refresh held its lock and waited on the registry. The real-Kuma and minute-cron health suite also passed with the updated command.
 
-## Later registry and notification features
+## Suggest newer version tags
 
-Newer-version discovery, pinned-version suggestions, and upstream checks for local builds remain future work. See the [upgrade contract](upgrade.md) for version policies.
+Install `skopeo` to opt into release discovery. Add a `versions` object under `updates`. It queries the repository's tags over verified HTTPS and uses the invoking user's registry credentials. Buildx verifies the selected platform manifest. The existing same-tag report runs independently of release discovery. [Skopeo tag listing](https://github.com/podman-container-tools/skopeo/blob/main/docs/skopeo-list-tags.1.md)
 
-Optional SMTP (e.g. msmtp) with server, port, TLS mode, username/password or password_file, sender and recipients. Root-only config, no credentials in output; validate certs. Default on-change notifications for new outstanding target identity; optional daily/weekly digest, always or disabled. Failed sends must not mark notification delivered. Cache remains useful with email disabled. Include host, stack/service, current reference and available update, suggested manual commands. Explicit excludes for images/services/stacks. No need for SMTP dependency if disabled.
+```json
+{
+  "updates": {
+    "versions": {
+      "policy": "same-minor",
+      "repositories": ["docker.io/library/nextcloud"],
+      "variants": ["apache"]
+    }
+  }
+}
+```
+
+- `same-minor` suggests higher patch releases. `same-major` also considers newer minor releases. `latest-stable` can suggest a newer major release.
+- The monitor compares numeric `MAJOR.MINOR.PATCH` components and preserves the deployed tag's optional `v` prefix. For tags like `32.0.3-apache`, list the suffix `apache` in `variants`. Candidates must use that exact suffix. The default considers suffix-free stable tags. Digest-pinned references stay in the skipped category. [Semantic Versioning](https://semver.org/)
+- `repositories` optionally limits discovery to fully qualified repositories. An omitted or empty list allows discovery for all registry-proven numeric tags. The monitor checks up to 12 newer candidate tags for the deployed platform. When the highest tag only supports another platform, it continues through the compatible candidates.
+- `updates` and `outdated` display a `SUGGEST` entry with the candidate tag. A failed tag lookup is reported separately, and the current same-tag result stays in the cache. Review the application's upgrade path before using a suggestion. See the [upgrade contract](upgrade.md).
+
+## Send update notifications by email
+
+Install `msmtp` and add an `email` object under `updates`. The SMTP account can use STARTTLS on port 587 or implicit TLS on port 465, with certificate verification enabled. Set `port` for a different submission port and `ca_file` for a private CA. System trust is the default. [msmtp TLS and authentication settings](https://marlam.de/msmtp/msmtp.html)
+
+```json
+{
+  "updates": {
+    "email": {
+      "enabled": true,
+      "mode": "on-change",
+      "host": "smtp.example.com",
+      "tls": "starttls",
+      "from": "docker-kit@example.com",
+      "recipients": ["ops@example.com"],
+      "username": "docker-kit@example.com",
+      "password_file": "/etc/docker-kit/smtp-password"
+    }
+  }
+}
+```
+
+Store the password on one line in a regular root-owned file with mode `0600` or `0400`. You can instead set `password` in the protected JSON config. Omit both credentials for a relay that permits unauthenticated submission over TLS. Enable notifications explicitly with `enabled: true`. Notifications use the `updates` schedule.
+
+- `on-change` sends newly outstanding same-tag updates and version suggestions. Replicas of a Compose service sharing the same deployed image and target are grouped. A newly observed target or a new workload can produce another email.
+- `daily` and `weekly` send a digest of outstanding changes on the first eligible check after 24 hours or seven days since delivery. `always` sends the outstanding report at every check. All modes send only when there is something to report.
+- `exclude` optionally accepts arrays named `images`, `stacks`, and `services`. Use image references as displayed by `updates`, exact stack names, and `stack/service` pairs. These exclusions apply to notifications. The reports still show the affected images.
+- The message identifies the host, workload, deployed image and suggested target. Review a target with the included Buildx inspection command.
+
+Registry results are cached before SMTP delivery. A failed send returns nonzero and leaves the changes eligible for retry. Successful delivery is tracked in the root-only `/var/lib/docker-kit/monitor/email-delivered.json`. A successful SMTP submission followed by an interruption before the local state write can result in a retry. Passwords and raw SMTP responses stay out of monitor output.
+
+### SMTP and version VM acceptance
+
+On a fresh disposable Debian 13 amd64 VM with the regular profile, install `docker-registry`, `busybox-static`, `python3-aiosmtpd`, `msmtp`, `skopeo`, `openssl`, and `apache2-utils`. Run `sudo tests/monitor-notify-vm.sh --disposable-vm` from the checkout. The fixture uses a local hostname, temporary CA, authenticated TLS registry, and loopback SMTP receiver. It checks actual messages, certificate rejection, retry after SMTP rejection, replica grouping, digest and version changes, and version filtering across prefix, suffix, numeric policy and platform.
+
+Milestone 5b passed on Debian 13 amd64 with Docker Engine 29.10.2, Buildx 0.39.1, Skopeo 1.18.0, and msmtp 1.8.28. The suite delivered authenticated STARTTLS and implicit TLS messages, retried a temporary SMTP rejection, and confirmed that repeated on-change checks did not resend alerts. It verified daily digests, notification exclusions, and a compatible amd64 suggestion when a higher tag was arm64-only. The Milestone 5a registry, cache and health-independence suite also passed.

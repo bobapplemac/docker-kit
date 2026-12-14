@@ -3,9 +3,9 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
+# Revision:    r3
 # Modified:    2026-12-14
-# Description: Report Compose health and same-tag container image updates.
+# Description: Report Compose health and image updates, with optional alerts.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -24,7 +24,7 @@ Usage: docker-monitor health [--config FILE]
 
 Health checks local Compose projects under /opt and sends configured Kuma pushes.
 Status shows the same checks without pushing or updating saved expectations.
-Updates checks running container images against registry metadata.
+Updates checks registry metadata and can discover release tags and send mail.
 Outdated reads the last update check without using Docker or the network.
 The default config is /etc/docker-kit/monitor.json.
 Health and status exit nonzero for health, discovery, or delivery failures.
@@ -95,9 +95,13 @@ show_updates() {
     printf 'Checked at %s\n' "$(date -u -d "@$checked" '+%Y-%m-%d %H:%M:%S UTC')"
     jq -r '
         if .results == [] then "No containers matched"
-        else .results[] | "\(.status) \(.container) | \(.reference)\(if .platform != "" then " (" + .platform + ")" else "" end) | \(.reason)"
+        else .results[] |
+            "\(.status) \(.container) | \(.reference)\(if .platform != "" then " (" + .platform + ")" else "" end) | \(.reason)",
+            (if .suggestion != null then "SUGGEST \(.container) | \(.reference) -> \(.suggestion.reference)"
+             elif .version_error != null then "VERSION ERROR \(.container) | \(.reference) | \(.version_error)"
+             else empty end)
         end' "$work/cached.json"
-    jq -e 'all(.results[]; .status != "ERROR")' "$work/cached.json" >/dev/null || failed=1
+    jq -e 'all(.results[]; .status != "ERROR" and .version_error == null)' "$work/cached.json" >/dev/null || failed=1
     return "$failed"
 }
 
@@ -117,10 +121,43 @@ fi
 if [[ $mode == updates ]]; then
     jq -se '
         def optional($key; $default): if has($key) then .[$key] else $default end;
+        def keys_only($keys): type == "object" and ((keys - $keys) == []);
+        def token($pattern): type == "string" and test("\\A(" + $pattern + ")\\z");
+        def tokens($pattern): type == "array" and all(.[]; token($pattern));
+        def address: token("[A-Za-z0-9][A-Za-z0-9._+%-]*@[A-Za-z0-9][A-Za-z0-9.-]*");
+        def path: token("/[A-Za-z0-9_/.-]+");
+        def versions:
+            keys_only(["policy","variants","repositories"]) and
+            (.policy == "same-minor" or .policy == "same-major" or .policy == "latest-stable") and
+            (optional("variants"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._-]*")) and
+            (optional("repositories"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._:/-]*/[A-Za-z0-9._-]+"));
+        def email:
+            keys_only(["enabled","mode","host","port","tls","ca_file","from","recipients","username","password","password_file","exclude"]) and
+            (optional("enabled"; false) | type == "boolean") and
+            (optional("mode"; "on-change") | . == "on-change" or . == "daily" or . == "weekly" or . == "always") and
+            (optional("tls"; "starttls") | . == "starttls" or . == "implicit") and
+            (optional("port"; 587) | type == "number" and floor == . and . > 0 and . <= 65535) and
+            (optional("exclude"; {}) | keys_only(["images","stacks","services"]) and
+                (optional("images"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._:/-]*")) and
+                (optional("stacks"; []) | tokens("[a-z0-9][a-z0-9_-]*")) and
+                (optional("services"; []) | tokens("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+"))) and
+            (if .enabled == true then
+                (.host | token("[A-Za-z0-9][A-Za-z0-9.-]*")) and (.from | address) and
+                (.recipients | type == "array" and length > 0 and length == (unique|length) and all(.[]; address)) and
+                (if has("ca_file") then .ca_file | path else true end) and
+                (if has("username") then
+                    (.username | token("[A-Za-z0-9][A-Za-z0-9._+@%-]*")) and
+                    ((has("password") and (.password | type == "string" and length > 0 and
+                        (test("[[:cntrl:]]") | not)) and (has("password_file") | not)) or
+                     (has("password_file") and (.password_file | path) and (has("password") | not)))
+                 else (has("password") or has("password_file")) | not end)
+            else true end);
         select(length == 1) | .[0] | select(type == "object" and ((keys - ["health","updates"]) == [])) |
-        optional("updates"; {}) | select(type == "object" and ((keys - ["include_stopped","max_age_seconds"]) == []) and
+        optional("updates"; {}) | select(keys_only(["include_stopped","max_age_seconds","versions","email"]) and
             (optional("include_stopped"; false) | type == "boolean") and
-            (optional("max_age_seconds"; 43200) | type == "number" and floor == . and . >= 60 and . <= 604800))
+            (optional("max_age_seconds"; 43200) | type == "number" and floor == . and . >= 60 and . <= 604800) and
+            (if has("versions") then .versions | versions else true end) and
+            (optional("email"; {}) | email))
     ' "$work/input.json" > "$work/config.json" 2>/dev/null || die 'Invalid updates config. See the monitor guide.'
 else
 jq -se '
@@ -152,12 +189,8 @@ jq -se '
     die 'Invalid monitor config. Check the health schema and push URL format.'
 fi
 
-registry_inspect() {
-    local output=$1 status=0
-    shift
-    timeout -k 1 12 docker --host unix:///var/run/docker.sock buildx --builder default \
-        imagetools inspect "$@" > "$output" 2> "$work/registry-error" || status=$?
-    (( status != 0 )) || return 0
+classify_registry_error() {
+    local status=$1
     if (( status == 124 || status == 137 )); then
         registry_error='registry request timed out'
     elif grep -Eiq '(^|[^0-9])429([^0-9]|$)|too many requests|toomanyrequests|rate.limit' "$work/registry-error"; then
@@ -171,11 +204,20 @@ registry_inspect() {
     else
         registry_error='registry request failed'
     fi
+}
+
+registry_inspect() {
+    local output=$1 status=0
+    shift
+    timeout -k 1 12 docker --host unix:///var/run/docker.sock buildx --builder default \
+        imagetools inspect "$@" > "$output" 2> "$work/registry-error" || status=$?
+    (( status != 0 )) || return 0
+    classify_registry_error "$status"
     return 1
 }
 
 resolve_target() {
-    local reference=$1 platform=$2 key=$1@$2 repo manifest hash child
+    local reference=$1 platform=$2 key=$1@$2 repo manifest hash child matches
     if [[ $reference == *@* ]]; then repo=${reference%@*}; else repo=${reference%:*}; fi
     remote_id=''
     remote_manifest=''
@@ -214,7 +256,7 @@ resolve_target() {
     # Match the deployed platform exactly. OCI's baseline arm64/v8 and
     # amd64/v1 spellings also appear in registries without a variant.
     if jq -e 'type == "object" and (.manifests | type == "array")' "$manifest" >/dev/null 2>&1; then
-        child=$(jq -er --arg platform "$platform" '
+        matches=$(jq -ce --arg platform "$platform" '
             def normalized:
                 (.os + "/" + .architecture) as $base |
                 (.variant // "") as $variant |
@@ -223,9 +265,14 @@ resolve_target() {
             [.manifests[] |
                 select(.mediaType == "application/vnd.oci.image.manifest.v1+json" or
                        .mediaType == "application/vnd.docker.distribution.manifest.v2+json") |
-                select(.platform != null and (.platform | normalized) == $platform) | .digest] | unique |
-            select(length == 1) | .[0] | select(type == "string" and test("\\Asha256:[a-f0-9]{64}\\z"))
-        ' "$manifest" 2>/dev/null) || registry_error='registry index has no unique manifest for the deployed platform'
+                select(.platform != null and (.platform | normalized) == $platform) | .digest] | unique
+        ' "$manifest" 2>/dev/null) || registry_error='invalid registry index'
+        if [[ $matches == '[]' ]]; then
+            registry_error='registry index has no manifest for the deployed platform'
+        elif [[ -z $registry_error ]]; then
+            child=$(jq -er 'select(length == 1) | .[0] | select(type == "string" and test("\\Asha256:[a-f0-9]{64}\\z"))' <<< "$matches") ||
+                registry_error='registry index has no unique valid manifest for the deployed platform'
+        fi
         if [[ -z $registry_error ]]; then
             manifest=$work/child-$child
             if registry_inspect "$manifest" --raw "$repo@$child"; then
@@ -263,8 +310,234 @@ resolve_target() {
     target_manifests[$key]=$remote_manifest
 }
 
+find_suggestion() {
+    local reference=$1 platform=$2 repo=${1%:*} tag=${1##*:} key=$1@$2
+    local pattern parsed listing status=0 candidate checked=0
+    local -a credentials=()
+    suggestion=null
+    version_checked=false
+    version_error=null
+    [[ -n $version_policy ]] || return 0
+    if [[ ${version_results[$key]+set} ]]; then
+        suggestion=${version_results[$key]}
+        version_checked=${version_complete[$key]}
+        version_error=${version_errors[$key]}
+        return 0
+    fi
+
+    pattern='\A(?<prefix>v?)(?<major>0|[1-9][0-9]{0,8})\.(?<minor>0|[1-9][0-9]{0,8})\.(?<patch>0|[1-9][0-9]{0,8})(?:-(?<variant>[A-Za-z0-9][A-Za-z0-9._-]*))?\z'
+    parsed=$(jq -cn --arg tag "$tag" --arg pattern "$pattern" '$tag | capture($pattern)')
+    [[ -n $parsed ]] || return 0
+    jq -e --arg repo "$repo" --argjson source "$parsed" '
+        ((.versions.repositories // []) | length == 0 or index($repo) != null) and
+        ($source.variant == null or ((.versions.variants // []) | index($source.variant) != null))
+    ' "$work/config.json" >/dev/null || return 0
+
+    if [[ ! ${repo_lists[$repo]+set} && ! ${repo_errors[$repo]+set} ]]; then
+        listing=$(mktemp -- "$work/tags.XXXXXXXX")
+        if [[ -f ${DOCKER_CONFIG:-$HOME/.docker}/config.json ]]; then
+            credentials=(--authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json")
+        fi
+        if ! command -v skopeo >/dev/null; then
+            repo_errors[$repo]='install skopeo to discover version tags'
+        else
+            timeout -k 1 15 skopeo list-tags --tls-verify=true "${credentials[@]}" "docker://$repo" \
+                > "$listing" 2> "$work/registry-error" || status=$?
+            if (( status != 0 )); then
+                classify_registry_error "$status"
+                repo_errors[$repo]=$registry_error
+            elif jq -e '(.Tags | type == "array" or . == null)' "$listing" >/dev/null 2>&1; then
+                repo_lists[$repo]=$listing
+            else
+                repo_errors[$repo]='invalid registry tag listing'
+            fi
+        fi
+    fi
+    if [[ ${repo_errors[$repo]+set} ]]; then
+        version_error=$(jq -cn --arg error "${repo_errors[$repo]}" '$error')
+    else
+        jq -r --arg pattern "$pattern" --arg policy "$version_policy" --argjson source "$parsed" '
+            def numbers: [.major,.minor,.patch] | map(tonumber);
+            ($source | numbers) as $current |
+            [.Tags[]? | strings | . as $tag | capture($pattern) |
+                select(.prefix == $source.prefix and .variant == $source.variant) |
+                (numbers) as $version | select($version > $current) |
+                select($policy == "latest-stable" or
+                    ($version[0] == $current[0] and ($policy == "same-major" or $version[1] == $current[1]))) |
+                {tag:$tag,version:$version}] | unique_by(.tag) | sort_by(.version) | reverse | .[].tag
+        ' "${repo_lists[$repo]}" > "$work/candidates"
+        version_checked=true
+        while IFS= read -r candidate; do
+            if (( checked == 12 )); then
+                version_error='"version candidate limit reached before finding a compatible image"'
+                break
+            fi
+            checked=$((checked + 1))
+            if resolve_target "$repo:$candidate" "$platform"; then
+                suggestion=$(jq -cn --arg reference "$repo:$candidate" \
+                    --arg image_id "$remote_id" --arg manifest "$remote_manifest" '$ARGS.named')
+                break
+            fi
+            case $registry_error in
+                'registry index has no manifest for the deployed platform'|\
+                'remote image config does not match the deployed platform'|'registry image or tag not found') ;;
+                *) version_error=$(jq -cn --arg error "$registry_error" '$error'); break ;;
+            esac
+        done < "$work/candidates"
+    fi
+    if [[ $version_error != null ]]; then version_checked=false; fi
+    version_results[$key]=$suggestion
+    version_complete[$key]=$version_checked
+    version_errors[$key]=$version_error
+}
+
+send_update_mail() {
+    local host port tls sender ca username password_file mail_host
+    local -a recipients
+    command -v msmtp >/dev/null || { printf 'docker-monitor: Install msmtp to send update notifications.\n' >&2; return 1; }
+    jq -r '.email | .host, (.port // (if .tls == "implicit" then 465 else 587 end)),
+        (if .tls == "implicit" then "off" else "on" end), .from, (.ca_file // "system"),
+        (.username // ""), (.password_file // ""), .recipients[]' "$work/config.json" > "$work/mail-settings" || return 1
+    {
+        read -r host
+        read -r port
+        read -r tls
+        read -r sender
+        read -r ca
+        read -r username
+        read -r password_file
+        mapfile -t recipients
+    } < "$work/mail-settings"
+    if [[ -n $username ]]; then
+        if [[ -n $password_file ]]; then
+            if [[ ! -f $password_file || -L $password_file || ! -O $password_file ||
+                  ! $(stat -c %a -- "$password_file") =~ ^[46]00$ ||
+                  $(stat -c %s -- "$password_file") -gt 4096 ]]; then
+                printf 'docker-monitor: Use a private root-owned SMTP password file.\n' >&2
+                return 1
+            fi
+            cp -- "$password_file" "$work/smtp-secret" 2>/dev/null || return 1
+        else
+            jq -r '.email.password' "$work/config.json" > "$work/smtp-secret" || return 1
+        fi
+        if ! jq -eRs 'rtrimstr("\n") | length > 0 and (test("[[:cntrl:]]") | not)' \
+            "$work/smtp-secret" >/dev/null 2>&1; then
+            printf 'docker-monitor: The SMTP password must be one nonempty line.\n' >&2
+            return 1
+        fi
+    fi
+
+    {
+        printf '%s\n' 'account monitor' 'tls on' 'tls_certcheck on' 'timeout 10'
+        printf 'host %s\nport %s\ntls_starttls %s\ntls_trust_file %s\nfrom %s\n' "$host" "$port" "$tls" "$ca" "$sender"
+        if [[ -n $username ]]; then
+            printf 'auth on\nuser %s\n' "$username"
+            printf '%s\n' "passwordeval cat -- \"\$DOCKER_MONITOR_SMTP_SECRET\""
+        else
+            printf '%s\n' 'auth off'
+        fi
+    } > "$work/msmtp.conf" || return 1
+
+    mail_host=$(hostname -s | tr -cd 'A-Za-z0-9_.-')
+    {
+        printf 'From: %s\nTo: %s' "$sender" "${recipients[0]}"
+        if (( ${#recipients[@]} > 1 )); then printf ',\n %s' "${recipients[@]:1}"; fi
+        printf '\nSubject: Docker Kit image updates on %s\n\n' "${mail_host:-host}"
+        jq -r '.send[] |
+            "\(.label) (\(.platform))",
+            "  Deployed: \(.reference) [\(.deployed)]",
+            "  \(.kind): \(.target) [\(.manifest)]",
+            "  Review: docker buildx imagetools inspect \(.target | sub(":[^/:]+$"; ""))@\(.manifest)",
+            ""' "$work/notification.json"
+    } > "$work/mail.txt" || return 1
+
+    if ! DOCKER_MONITOR_SMTP_SECRET="$work/smtp-secret" timeout -k 1 20 \
+        msmtp --file="$work/msmtp.conf" --account=monitor -- "${recipients[@]}" \
+        < "$work/mail.txt" > /dev/null 2>&1; then
+        printf 'docker-monitor: SMTP delivery failed. Check the SMTP endpoint, certificate and credentials.\n' >&2
+        return 1
+    fi
+}
+
+notify_updates() {
+    local delivered_file=$state/email-delivered.json destination now sent=false count
+    destination=$(jq -cS '.email | {host,tls:(.tls // "starttls"),
+        port:(.port // (if .tls == "implicit" then 465 else 587 end)),from,recipients:(.recipients|sort)}' \
+        "$work/config.json" | sha256sum) || return 1
+    printf '{}\n' > "$work/delivered.json"
+    if [[ -e $delivered_file || -L $delivered_file ]]; then
+        if [[ ! -f $delivered_file || -L $delivered_file || ! -O $delivered_file ||
+              $(stat -c %a -- "$delivered_file") != 600 ]] || ! jq -se '
+            select(length == 1) | .[0] | select(.version == 1 and (.destination | type == "string") and
+                (.sent_at | type == "number" and floor == .) and
+                (.delivered | type == "array" and all(.[]; type == "object" and
+                    (.source | type == "array" and all(.[]; type == "string")) and
+                    (.kind == "Same-tag update" or .kind == "Version suggestion") and (.key | type == "array"))))
+        ' "$delivered_file" > "$work/delivered.json" 2>/dev/null; then
+            printf 'docker-monitor: Invalid notification state. Review email-delivered.json before retrying.\n' >&2
+            return 1
+        fi
+    fi
+
+    now=$(date +%s)
+    jq -n --arg destination "${destination%% *}" --argjson now "$now" \
+        --slurpfile config "$work/config.json" --slurpfile snapshot "$work/cached.json" \
+        --slurpfile previous "$work/delivered.json" '
+        def deployed: if .deployed_manifest != "" then .deployed_manifest else .local_id end;
+        def source:
+            (if .stack != "" and .service != "" then [.stack,.service] else ["",.container] end) +
+            [.reference,.platform,deployed];
+        def candidate($kind; $target; $image; $manifest):
+            (if .stack != "" and .service != "" then .stack + "/" + .service else .container end) as $label |
+            (deployed) as $deployed |
+            {source:source, kind:$kind, key:(source + [$kind,$target,$image]),
+             label:$label, platform:.platform, reference:.reference, deployed:$deployed, target:$target, manifest:$manifest};
+        def included($exclude):
+            . as $row |
+            (($exclude.images // []) | index($row.reference) == null) and
+            (($exclude.stacks // []) | index($row.stack) == null) and
+            (($exclude.services // []) | index($row.stack + "/" + $row.service) == null);
+        $config[0].email as $email |
+        ($snapshot[0].results | map(select(included($email.exclude)))) as $rows |
+        (if $previous[0].destination == $destination then $previous[0] else {sent_at:0,delivered:[]} end) as $prior |
+        ([$rows[] |
+            (if .status == "UPDATE" then candidate("Same-tag update"; .reference; .remote_id; .remote_manifest) else empty end),
+            (if .suggestion != null then
+                candidate("Version suggestion"; .suggestion.reference; .suggestion.image_id; .suggestion.manifest)
+             else empty end)] |
+            unique_by(.key)) as $active |
+        [$prior.delivered[] as $old |
+            select(any($active[]; .key == $old.key) or
+                (any($rows[]; source == $old.source) and
+                 (any($rows[]; source == $old.source and
+                    (if $old.kind == "Same-tag update" then .status == "CURRENT" or .status == "UPDATE"
+                     else .version_checked == true end)) | not))) | $old] as $keep |
+        ($email.mode // "on-change") as $mode |
+        {destination:$destination, checked_at:$now, sent_at:$prior.sent_at, keep:$keep,
+         send:(if $mode == "always" then $active
+               elif $mode == "daily" or $mode == "weekly" then
+                   if $prior.sent_at == 0 or $now - $prior.sent_at >= (if $mode == "daily" then 86400 else 604800 end)
+                   then $active else [] end
+               else [$active[] as $new | select(any($keep[]; .key == $new.key) | not) | $new] end)}
+    ' > "$work/notification.json" || return 1
+
+    count=$(jq -r '.send | length' "$work/notification.json") || return 1
+    if (( count > 0 )); then
+        send_update_mail || return 1
+        sent=true
+    fi
+    update_pending=$(mktemp -- "$state/.email.XXXXXXXX") || return 1
+    jq --argjson sent "$sent" '
+        {version:1,destination,sent_at:(if $sent then .checked_at else .sent_at end),
+         delivered:(.keep + (if $sent then (.send | map({source,kind,key})) else [] end) | unique_by(.key))}
+    ' "$work/notification.json" > "$update_pending" || return 1
+    mv -fT -- "$update_pending" "$delivered_file" || return 1
+    update_pending=''
+    if [[ $sent == true ]]; then printf 'Sent SMTP notification for %s outstanding image changes.\n' "$count"; fi
+}
+
 run_updates() {
-    local lock=$state/updates.lock ids checked max_age
+    local lock=$state/updates.lock ids checked max_age version_policy failed=0
     [[ ! -L $lock && ( ! -e $lock || ( -f $lock && -O $lock ) ) ]] || die 'Invalid updates lock file.'
     exec {update_lock}>>"$lock"
     flock -xn "$update_lock" || die 'Another registry update check is active.'
@@ -275,11 +548,14 @@ run_updates() {
     ids=$(timeout -k 1 8 docker --host unix:///var/run/docker.sock container ls "${list_options[@]}" \
         --no-trunc --format '{{.ID}}' 2>/dev/null) || die 'Docker inventory unavailable. Any previous cache was retained.'
 
+    version_policy=$(jq -r '.versions.policy // ""' "$work/config.json")
     : > "$work/results"
     if [[ -n $ids ]]; then
         mapfile -t containers <<< "$ids"
         timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
             jq -ce 'map({container:(.Name | ltrimstr("/")), reference:.Config.Image, local_id:.Image,
+                stack:(.Config.Labels["com.docker.compose.project"] // ""),
+                service:(.Config.Labels["com.docker.compose.service"] // ""),
                 deployed_manifest:(.ImageManifestDescriptor.digest // ""),
                 deployed_platform:(.ImageManifestDescriptor.platform // null)})' \
                 > "$work/deployed.json" 2>/dev/null ||
@@ -324,16 +600,22 @@ run_updates() {
             elif (.reference | contains("/") | not) and all($provenance[]; . == $container.local_id)
                 then ["SKIP","short image name may be local; use a qualified registry reference",$ref]
             else ["QUERY","",$ref] end) as $check |
-            [(.container | sanitize), ($check[2] | sanitize), ($platform | sanitize), .local_id,
+            [(.container | sanitize), (.stack | sanitize), (.service | sanitize),
+             ($check[2] | sanitize), ($platform | sanitize), .local_id,
              .deployed_manifest, $check[0], $check[1], ($provenance | join(","))] | join("|")
         ' "$work/deployed.json" > "$work/targets"
-        local container reference platform local_id deployed_manifest decision reason remote_id remote_manifest registry_error
+        local container stack service reference platform local_id deployed_manifest decision reason remote_id remote_manifest registry_error
         local digests deployed_digest tag_id tag_manifest proof_error
+        local suggestion version_checked version_error
         local -a proofs
         local -A tag_files=() tag_issues=() target_ids=() target_manifests=() target_issues=()
-        while IFS='|' read -r container reference platform local_id deployed_manifest decision reason digests; do
+        local -A repo_lists=() repo_errors=() version_results=() version_complete=() version_errors=()
+        while IFS='|' read -r container stack service reference platform local_id deployed_manifest decision reason digests; do
             remote_id=''
             remote_manifest=''
+            suggestion=null
+            version_checked=false
+            version_error=null
             if [[ $decision == QUERY ]]; then
                 if ! resolve_target "$reference" "$platform"; then
                     decision=ERROR
@@ -375,10 +657,19 @@ run_updates() {
                     remote_manifest=$tag_manifest
                 fi
             fi
-            jq -cn --arg container "$container" --arg reference "$reference" --arg platform "$platform" \
+            if [[ $decision == CURRENT || $decision == UPDATE ]]; then
+                tag_id=$remote_id
+                tag_manifest=$remote_manifest
+                find_suggestion "$reference" "$platform"
+                remote_id=$tag_id
+                remote_manifest=$tag_manifest
+            fi
+            jq -cn --arg container "$container" --arg stack "$stack" --arg service "$service" \
+                --arg reference "$reference" --arg platform "$platform" \
                 --arg local_id "$local_id" --arg deployed_manifest "$deployed_manifest" \
                 --arg remote_id "$remote_id" --arg remote_manifest "$remote_manifest" \
                 --arg status "$decision" --arg reason "$reason" \
+                --argjson suggestion "$suggestion" --argjson version_checked "$version_checked" --argjson version_error "$version_error" \
                 '$ARGS.named' >> "$work/results"
         done < "$work/targets"
     fi
@@ -391,7 +682,11 @@ run_updates() {
     mv -fT -- "$update_pending" "$update_cache"
     update_pending=''
     read_update_cache || die 'Could not read the new cache.'
-    show_updates
+    show_updates || failed=1
+    if jq -e '.email.enabled == true' "$work/config.json" >/dev/null; then
+        notify_updates || failed=1
+    fi
+    return "$failed"
 }
 
 if [[ $mode == updates ]]; then
