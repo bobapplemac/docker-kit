@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+dry_run=0
+yes=0
+images=0
+cache=0
+declare -a keep=() image_plan=() cache_plan=()
+declare -A protected=() reviewed_images=() reclaimable=()
+
+die() { printf 'docker-cleanup: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'docker-cleanup: %s\n' "$*" >&2; }
+
+usage() {
+    cat <<'HELP'
+Usage: docker-cleanup [--dry-run | --yes] [--images] [--build-cache] [--keep IMAGE]...
+
+Review unused local Docker images and default-builder cache before removing them.
+  --dry-run      Print the plan without deleting resources.
+  --yes          Apply without an interactive confirmation.
+  --images       Limit cleanup to images unless --build-cache is also given.
+  --build-cache  Limit cleanup to build cache unless --images is also given.
+  --keep IMAGE   Protect an additional local image by tag, digest or ID. Repeatable.
+  -h, --help     Show this help.
+HELP
+}
+
+while (( $# )); do
+    case $1 in
+        --dry-run) dry_run=1; shift ;;
+        --yes) yes=1; shift ;;
+        --images) images=1; shift ;;
+        --build-cache) cache=1; shift ;;
+        --keep)
+            if (( $# < 2 )) || [[ -z $2 || $2 == -* ]]; then die '--keep requires an image reference.'; fi
+            keep+=("$2")
+            shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "Unknown option: $1. See --help." ;;
+    esac
+done
+if (( dry_run && yes )); then die 'Choose either --dry-run or --yes.'; fi
+if (( ! images && ! cache )); then images=1; cache=1; fi
+if (( ! images && ${#keep[@]} )); then die '--keep is only used when reviewing images.'; fi
+(( EUID == 0 )) || die 'Run as root to inspect every stack under /opt.'
+[[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] ||
+    die 'Unset DOCKER_HOST and DOCKER_CONTEXT to clean up the local Docker Engine.'
+for tool in docker jq flock timeout unshare numfmt; do
+    command -v "$tool" >/dev/null || die "Required command missing: $tool."
+done
+
+# Share the host-maintenance lock with docker-host and with other cleanup runs.
+exec {lock_fd}</var/lib
+flock -xn "$lock_fd" || die 'Another Docker Kit host operation is running.'
+scratch=$(mktemp -d)
+trap 'rm -r -- "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+local_docker() { timeout 30 docker --context default "$@"; }
+image_id() { [[ $1 =~ ^sha256:[a-f0-9]{64}$ ]]; }
+human_size() { numfmt --to=iec --suffix=B "$1"; }
+
+endpoint=$(local_docker context inspect default --format '{{.Endpoints.docker.Host}}') ||
+    die 'Could not inspect the default Docker context.'
+[[ $endpoint == unix:///var/run/docker.sock || $endpoint == unix:///run/docker.sock ]] ||
+    die 'The default Docker context must point to the local rootful socket.'
+local_docker info --format '{{.ServerVersion}}' >/dev/null ||
+    die 'The local Docker Engine did not respond.'
+
+protect_reference() {
+    local reference=$1 origin=$2 id
+    if id=$(local_docker image inspect --format '{{.Id}}' -- "$reference" 2>&1); then
+        image_id "$id" || die "Docker returned an unexpected image ID for $origin."
+        protected[$id]=1
+        return
+    fi
+    case ${id#$'\n'} in
+        'Error response from daemon: No such image: '*|'Error: No such image: '*)
+            [[ $origin != --keep ]] || die "The image selected with --keep is not present: $reference." ;;
+        *) die "Could not resolve a local image reference from $origin." ;;
+    esac
+}
+
+protect_stacks() {
+    local stack compose_file rendered reference
+    [[ -d /opt && -r /opt && -x /opt ]] || die 'Could not read the stack directory /opt.'
+    for stack in /opt/* /opt/.[!.]* /opt/..?*; do
+        compose_file=$stack/compose.yaml
+        [[ -e $compose_file || -L $compose_file ]] || continue
+        [[ -f $compose_file && -r $compose_file ]] || die "Could not read $compose_file."
+        # Compose config needs neither a Docker daemon nor network access.
+        # Keep warnings private and fail closed on unresolved interpolation.
+        if ! rendered=$(cd -- "$stack" &&
+            unshare --net timeout 30 docker --host unix:///dev/null compose \
+                --project-directory "$stack" -f "$compose_file" --profile '*' \
+                config --no-env-resolution --images 2>"$scratch/compose.err") ||
+            [[ -s $scratch/compose.err || -z $rendered ]]; then
+            die "Could not resolve every image in $compose_file. Check its Compose configuration and environment."
+        fi
+        while IFS= read -r reference; do
+            [[ -n $reference ]] || continue
+            protect_reference "$reference" "$compose_file"
+        done <<< "$rendered"
+    done
+}
+
+discover_protected_images() {
+    local containers container id reference
+    protected=()
+    containers=$(local_docker container ls --all --no-trunc --quiet) ||
+        die 'Could not list all containers.'
+    while IFS= read -r container; do
+        [[ -n $container ]] || continue
+        # The saved image ID protects stopped containers even after a tag changes.
+        id=$(local_docker container inspect --format '{{.Image}}' -- "$container") ||
+            die 'A container changed during discovery. Run cleanup again.'
+        image_id "$id" || die 'Docker returned an unexpected container image ID.'
+        protected[$id]=1
+    done <<< "$containers"
+    protect_stacks
+    for reference in "${keep[@]}"; do protect_reference "$reference" --keep; done
+}
+
+image_record() {
+    local image=$1
+    local_docker image inspect --format '{{json .}}' -- "$image" |
+        jq -ce --arg image "$image" '
+            select(.Id == $image and (.Size | type) == "number") |
+            {tags: ((.RepoTags // []) | sort), digests: ((.RepoDigests // []) | sort), size: .Size}'
+}
+
+review_images() {
+    local listed image record tags digests refs size
+    discover_protected_images
+    listed=$({
+        local_docker image ls --no-trunc --quiet &&
+            local_docker image ls --filter dangling=true --no-trunc --quiet
+    } | sort -u) ||
+        die 'Could not list local images.'
+    printf 'Image candidates (sizes can include shared layers)\n'
+    while IFS= read -r image; do
+        [[ -n $image ]] || continue
+        image_id "$image" || die 'Docker returned an unexpected image ID.'
+        [[ -z ${protected[$image]+yes} ]] || continue
+        record=$(image_record "$image") || die 'An image changed during review. Run cleanup again.'
+        tags=$(jq -r '.tags | length' <<< "$record")
+        digests=$(jq -r '.digests | length' <<< "$record")
+        # Immutable-ID removal is conservative when several names refer to one image.
+        if (( tags > 1 || digests > 1 )); then
+            printf '  Keep %s (multiple tags or digest references)\n' "$image"
+            continue
+        fi
+        refs=$(jq -r '(.tags + .digests) | join(", ")' <<< "$record")
+        size=$(jq -r '.size' <<< "$record")
+        printf '  %s  %s  %s\n' "$image" "${refs:-<untagged>}" "$(human_size "$size")"
+        image_plan+=("$image")
+        reviewed_images[$image]=$record
+    done <<< "$listed"
+    printf '  %d image(s) selected\n' "${#image_plan[@]}"
+}
+
+check_builder() {
+    local builder
+    builder=$(local_docker buildx inspect default) ||
+        die 'Could not inspect the default Buildx builder. Use --images for image-only cleanup.'
+    if ! awk '
+        $1 == "Driver:" && $2 == "docker" { drivers++ }
+        $1 == "Endpoint:" {
+            endpoints++
+            if ($2 ~ /^(default|unix:\/\/\/(var\/)?run\/docker\.sock)$/) local_endpoints++
+        }
+        END { exit !(drivers == 1 && endpoints == 1 && local_endpoints == 1) }
+    ' <<< "$builder"; then
+        die 'Build cache cleanup requires the default single-node builder on the local Docker Engine.'
+    fi
+}
+
+discover_reclaimable_cache() {
+    local usage records id size
+    reclaimable=()
+    usage=$(local_docker buildx du --builder default --format=json) ||
+        die 'Could not list build cache. Use --images for image-only cleanup.'
+    records=$(jq -rs '
+        if all(.[]; (.ID | type) == "string" and (.Reclaimable | type) == "boolean" and
+                    (.Shared | type) == "boolean" and (.Type | type) == "string")
+        then .[] | select(.Reclaimable and (.Shared | not) and .Type != "internal" and .Type != "frontend") |
+            [.ID, (.Size | tostring)] | @tsv
+        else error("Unexpected cache records") end
+    ' <<< "$usage") || die 'Buildx returned unexpected cache information.'
+    while IFS=$'\t' read -r id size; do
+        [[ -n $id ]] || continue
+        [[ $id =~ ^[[:alnum:]][[:alnum:]_.:-]*$ && $size =~ ^[0-9]+(\.[0-9]+)?([[:alpha:]]+\*?)?$ ]] ||
+            die 'Buildx returned an unexpected cache ID or size.'
+        if [[ $size =~ ^[0-9]+$ ]]; then size=$(human_size "$size"); fi
+        reclaimable[$id]=$size
+    done <<< "$records"
+}
+
+review_cache() {
+    local id
+    check_builder
+    discover_reclaimable_cache
+    printf 'Private, unused build cache candidates (default local builder)\n'
+    for id in "${!reclaimable[@]}"; do
+        printf '  %s  %s\n' "$id" "${reclaimable[$id]}"
+        cache_plan+=("$id")
+    done
+    printf '  %d cache record(s) selected\n' "${#cache_plan[@]}"
+}
+
+if (( images )); then review_images; fi
+if (( cache )); then review_cache; fi
+if (( dry_run )); then
+    printf 'Dry run complete. No resources were removed.\n'
+    exit 0
+fi
+if (( ! ${#image_plan[@]} && ! ${#cache_plan[@]} )); then
+    printf 'Nothing to remove.\n'
+    exit 0
+fi
+if (( ! yes )); then
+    [[ -t 0 ]] || die 'Review --dry-run and use --yes to apply without a terminal.'
+    read -r -p 'Remove the listed candidates? [y/N] ' answer || answer=
+    case $answer in
+        y|Y|yes|YES) ;;
+        *) printf 'Cleanup cancelled.\n'; exit 0 ;;
+    esac
+fi
+
+failed=0
+removed=0
+image_bytes=0
+for image in "${image_plan[@]}"; do
+    discover_protected_images
+    if [[ -n ${protected[$image]+yes} ]]; then
+        warn "Kept $image because it is now protected."
+        failed=1
+        continue
+    fi
+    if ! record=$(image_record "$image" 2>/dev/null) || [[ $record != "${reviewed_images[$image]}" ]]; then
+        warn "Kept $image because it changed or disappeared after review."
+        failed=1
+        continue
+    fi
+    if local_docker image rm --no-prune -- "$image"; then
+        removed=$((removed + 1))
+        size=$(jq -r '.size' <<< "$record")
+        image_bytes=$((image_bytes + size))
+    else
+        warn "Docker refused to remove $image."
+        failed=1
+    fi
+done
+if (( images )); then
+    printf 'Removed %d image(s), %s in summed image sizes before layer sharing.\n' \
+        "$removed" "$(human_size "$image_bytes")"
+fi
+
+if (( ${#cache_plan[@]} )); then
+    check_builder
+    attempted_cache=()
+    for id in "${cache_plan[@]}"; do
+        discover_reclaimable_cache
+        if [[ -z ${reclaimable[$id]+yes} ]]; then
+            warn "Skipped cache $id because it is no longer eligible."
+            failed=1
+            continue
+        fi
+        printf 'Pruning reviewed cache record %s\n' "$id"
+        if timeout 120 docker --context default buildx prune --builder default --force --filter "id=$id"; then
+            attempted_cache+=("$id")
+        else
+            warn "Buildx could not prune cache record $id."
+            failed=1
+        fi
+    done
+    remaining_cache=$(local_docker buildx du --builder default --format '{{.ID}}') ||
+        die 'Could not verify the cache removals.'
+    for id in "${attempted_cache[@]}"; do
+        if grep -Fxq "$id" <<< "$remaining_cache"; then
+            warn "Buildx kept cache record $id."
+            failed=1
+        fi
+    done
+fi
+exit "$failed"
