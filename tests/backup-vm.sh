@@ -3,7 +3,7 @@
 # File:        tests/backup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Verify cold backup, staged restore, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
@@ -27,6 +27,10 @@ if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
 network_id=$(docker network inspect -f '{{.Id}}' docker-internal)
 work=$(mktemp -d)
 trap 'rm -f -- "$docker_wrapper" "$tar_wrapper"; printf "Fixture directory: %s\n" "$work"' EXIT
+host=$(hostname -s)
+default_dir=/var/backups/docker/${stack##*/}
+legacy_dir=/var/backups/docker/$host/${stack##*/}
+[[ ! -e $default_dir && ! -L $default_dir && ! -e $legacy_dir && ! -L $legacy_dir ]]
 backup() { "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/archives" "$@"; }
 restore() { "$kit/bin/docker-restore" "$@"; }
 compose() { docker compose --project-directory "$stack" -f "$stack/compose.yaml" "$@"; }
@@ -106,10 +110,20 @@ reject backup --symlinks include
 rm -- "$stack/data/cycle"
 [[ $(state "$app") == running && -z $(inventory) ]]
 
-backup
-preserved=$(find "$work/archives" -type f -name '*.tar.gz')
+"$kit/bin/docker-backup" "${stack##*/}" --destination "$legacy_dir"
+legacy_archive=$(find "$legacy_dir" -type f -name '*.tar.gz')
+legacy_listing=$(ls -A -- "$legacy_dir")
+legacy_sums=$(sha256sum -- "$legacy_archive" "$legacy_archive.sha256")
+"$kit/bin/docker-backup" "${stack##*/}" --dry-run > "$work/default-plan"
+grep -Fq "Destination: $default_dir/${host}_${stack##*/}_" "$work/default-plan"
+[[ ! -e $default_dir && $(state "$app") == running ]]
+"$kit/bin/docker-backup" "${stack##*/}"
+preserved=$(find "$default_dir" -maxdepth 1 -type f -name '*.tar.gz')
+[[ ${preserved##*/} == "${host}_${stack##*/}_"*.tar.gz ]]
 [[ $(stat -c %a "$preserved") == 600 && $(stat -c %a "$preserved.sha256") == 600 ]]
-(cd "$work/archives" && sha256sum --check -- "$(basename "$preserved").sha256")
+(cd "$default_dir" && sha256sum --check -- "$(basename "$preserved").sha256")
+[[ $(ls -A -- "$legacy_dir") == "$legacy_listing" &&
+   $(sha256sum -- "$legacy_archive" "$legacy_archive.sha256") == "$legacy_sums" ]]
 tar -tzf "$preserved" > "$work/tar-list"
 grep -Fxq "${stack##*/}/settings.yml" "$work/tar-list"
 if grep -Fq '/external/nested/value' "$work/tar-list"; then exit 1; fi

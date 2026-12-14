@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-backup`](bin/docker-backup) | `r3` | Default to `/var/backups/docker/<stack>/` and keep the hostname in the filename. |
+| [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r2` | Verify the new default path and that archives in the previous path stay intact. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-backup`](bin/docker-backup) | `r2` | Upload a completed archive with rsync over SSH, verify on the receiver, and retry without accessing Docker. |
 | [`tests/backup-remote-vm.sh`](tests/backup-remote-vm.sh) | `r1` | Exercise interrupted transfer, receiver verification, retry, and restore between disposable VMs. |
 

@@ -15,7 +15,7 @@ sudo docker-backup my-stack --dry-run
 sudo docker-backup my-stack
 ```
 
-The default destination is `/var/backups/docker/<host>/<stack>`. Use `--destination /path/to/backups` to write directly into another directory. Each run prints the archive path, which includes a UTC timestamp. The archive and sidecar are root-only. Store both on trusted storage because the archive can contain secrets, including `.env`. A checksum detects corruption. Use a trusted source to establish authenticity.
+The default destination is `/var/backups/docker/<stack>/`. The archive filename is `<host>_<stack>_<UTC timestamp>.tar.gz`. Use `--destination /path/to/backups` to write directly into another directory. To restore or upload an existing backup under the previous `/var/backups/docker/<host>/<stack>/` default, use its original file path. The archive and sidecar are root-only. Store both on trusted storage because the archive can contain secrets, including `.env`. A checksum detects corruption. Use a trusted source to establish authenticity.
 
 Backup estimates space, checks the Compose bind sources, and stops the exact containers running at the start, including active replicas. It restarts those same containers after writing the archive. Intentionally stopped containers and stopped stacks remain stopped. No containers are recreated. After restart, the command verifies the archive and publishes the checksummed result. Expect service downtime while the files are archived. The commands lock out concurrent Docker Kit backup and restore operations. Keep native Compose changes and any other writers idle throughout the operation.
 
@@ -34,7 +34,7 @@ An ordinary failure or interruption after stopping containers triggers a restart
 
 ## Send a completed backup over SSH
 
-Install OpenSSH and rsync on the sender and receiver. The receiver uses Bash, GNU coreutils, and `flock` from `util-linux`. Docker Kit and Docker are only needed on the sender. Set up a dedicated unprivileged SSH account on the receiver with an existing real destination directory that it owns, for example `/srv/docker-backups` with mode `0700`.
+Install OpenSSH and rsync on the sender and receiver. The receiver uses Bash, GNU coreutils, and `flock` from `util-linux`. Docker Kit and Docker are only needed on the sender. Set up a dedicated unprivileged SSH account on the receiver with an existing real destination directory that it owns, for example `/srv/docker-backups/my-host` with mode `0700`.
 
 Use an SSH alias so the identity, hostname, and port live in standard OpenSSH configuration. For `sudo docker-backup`, configure the alias and known host key for root on the sender. Obtain the receiver host key from a trusted source. The upload uses batch mode and requires a known host key. [OpenSSH client configuration](https://man.openbsd.org/ssh_config)
 
@@ -47,18 +47,18 @@ Host backup-vault
 ```
 
 ```bash
-sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups --dry-run
-sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups
+sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups/my-host --dry-run
+sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups/my-host
 ```
 
-Remote transport is opt-in. The stack resumes and the local archive and checksum are published before SSH connects. Dry run prints the destinations without making a network connection. Use an alias made of letters, digits, dots, underscores, or dashes, beginning with a letter or digit. Use an absolute receiver directory path containing the same characters, with no trailing slash or dot segments.
+Remote transport is opt-in. `--remote` uses the exact receiver directory you supply. On a shared receiver, give each sender its own directory, such as `/srv/docker-backups/<host>`. The stack resumes and the local archive and checksum are published before SSH connects. Dry run prints the destinations without making a network connection. Use an alias made of letters, digits, dots, underscores, or dashes, beginning with a letter or digit. Use an absolute receiver directory path containing the same characters, with no trailing slash or dot segments.
 
 The receiver stores incomplete uploads in its private `.docker-kit-incoming` directory. Rsync reuses retained partial data on retry. The receiver hashes the staged archive against the SHA-256 sidecar and the sender's expected digest, then renames the directory containing both files into place. The final directory is named after the archive without its `.tar.gz` suffix. The incoming directory and final directory must be on the same filesystem. An existing valid copy can be verified again. A conflicting published copy is left intact. [rsync partial transfer behavior](https://download.samba.org/pub/rsync/rsync.1#opt--partial-dir)
 
 If the upload fails, the exit status is nonzero and the local archive and sidecar remain available. Retry the exact pair using the command printed in the failure message.
 
 ```bash
-sudo docker-backup --upload /path/to/backup.tar.gz --remote backup-vault:/srv/docker-backups
+sudo docker-backup --upload /path/to/backup.tar.gz --remote backup-vault:/srv/docker-backups/my-host
 ```
 
 `--upload` takes the original archive filename and matching sidecar. It can also ship an earlier local-only backup and can run under any account that can read the pair and authenticate with SSH. It does not access Docker or take the stack lock. For restore, download both files from the published remote directory with rsync or another trusted copy mechanism and pass the local archive to `docker-restore`.
@@ -83,7 +83,7 @@ Use `--no-start` to inspect or edit the restored files, repoint preserved symlin
 
 ## Disposable VM acceptance
 
-On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3`, `acl`, `attr`, and `busybox-static`, then run `sudo tests/backup-vm.sh --disposable-vm` from the checkout. The test builds a local fixture image, runs a real Compose project, and exercises both symlink modes, including nested links, a missing mount, cycles, and destination recursion. It checks data, link targets, hardlinks, ownership, modes, timestamps, ACLs, and extended attributes after restore. It verifies recovery from a real tar write failure and an interruption, reports an injected restart failure, and checks that already-stopped containers stay stopped. Restore tests reject a checksum mismatch, truncated archives, unsafe paths and links, special files, invalid Compose, wrong project names, and an existing destination.
+On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3`, `acl`, `attr`, and `busybox-static`, then run `sudo tests/backup-vm.sh --disposable-vm` from the checkout. The test builds a local fixture image, runs a real Compose project, and exercises both symlink modes, including nested links, a missing mount, cycles, and destination recursion. It checks the stack-only default path, the hostname in the new filename, and preservation of a backup under the previous host-based path. It checks data, link targets, hardlinks, ownership, modes, timestamps, ACLs, and extended attributes after restore. It verifies recovery from a real tar write failure and an interruption, reports an injected restart failure, and checks that already-stopped containers stay stopped. Restore tests reject a checksum mismatch, truncated archives, unsafe paths and links, special files, invalid Compose, wrong project names, and an existing destination.
 
 Milestone 3a passed on a disposable Debian 13 amd64 VM with Docker Engine 29.10.2 and Compose 5.8.1. Both restored projects served the original data through their bind mounts. The included archive restored external data after the original link target was moved away. The tests confirmed that a deliberately stopped replica stayed stopped during backup and that the local image and external network kept their IDs. A local download fixture also verified installation of both new commands through the streamed bootstrap.
 

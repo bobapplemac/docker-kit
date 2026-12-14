@@ -3,7 +3,7 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
+# Revision:    r3
 # Modified:    2026-12-14
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
@@ -24,7 +24,7 @@ Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|includ
        docker-backup --upload ARCHIVE.tar.gz --remote SSH_ALIAS:/DIRECTORY [--dry-run]
 
 Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
-The default directory is /var/backups/docker/HOST/STACK.
+The default directory is /var/backups/docker/STACK.
 Preserve symlinks by default. Include follows links and archives their contents.
 Use --require-mount for each filesystem that must be mounted before backup.
 Dry run shows the plan and estimated space without stopping containers.
@@ -203,7 +203,7 @@ flock -xn "$lock_fd" || die 'Another Docker Kit backup or restore is running.'
 
 host=$(hostname -s)
 [[ $host =~ ^[A-Za-z0-9._-]+$ && $host != . && $host != .. ]] || die 'Unsupported local hostname.'
-destination=$(realpath -m -- "${destination:-/var/backups/docker/$host/$stack}") ||
+destination=$(realpath -m -- "${destination:-/var/backups/docker/$stack}") ||
     die 'Could not resolve the destination.'
 check_mounts() {
     local mount
