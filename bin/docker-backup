@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        bin/docker-backup
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Revision:    r1
+# Modified:    2026-12-14
+# Description: Make a cold local archive of a Docker Compose stack.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset DOCKER_CONTEXT DOCKER_HOST TAR_OPTIONS GZIP
+
+die() { printf 'docker-backup: %s\n' "$*" >&2; exit 1; }
+docker_local() { timeout "$1" docker --host unix:///var/run/docker.sock "${@:2}"; }
+
+usage() {
+    cat <<'HELP'
+Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|include]
+                          [--require-mount PATH]... [--dry-run]
+
+Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
+The default directory is /var/backups/docker/HOST/STACK.
+Preserve symlinks by default. Include follows links and archives their contents.
+Use --require-mount for each filesystem that must be mounted before backup.
+Dry run shows the plan and estimated space without stopping containers.
+HELP
+}
+
+stack=''
+destination=''
+symlinks=preserve
+dry=0
+declare -a mounts=()
+while (( $# )); do
+    case $1 in
+        -h|--help) usage; exit ;;
+        --destination|--symlinks|--require-mount)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
+            case $1 in
+                --destination) destination=$2 ;;
+                --symlinks) symlinks=$2 ;;
+                --require-mount) mounts+=("$2") ;;
+            esac
+            shift ;;
+        --dry-run) dry=1 ;;
+        -*) die "Unknown option: $1" ;;
+        *) [[ -z $stack ]] || die 'Supply exactly one stack.'; stack=$1 ;;
+    esac
+    shift
+done
+[[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under /opt. See --help.'
+[[ $symlinks == preserve || $symlinks == include ]] || die 'Choose preserve or include for --symlinks.'
+(( EUID == 0 )) || die 'Run as root.'
+for command in docker jq python3; do
+    command -v "$command" >/dev/null || die "Install the prerequisite: $command."
+done
+
+source=/opt/$stack
+[[ $(realpath -e -- "$source") == "$source" && -d $source && -f $source/compose.yaml && ! -L $source/compose.yaml ]] ||
+    die "Expected a real stack directory with a regular compose.yaml at $source."
+exec {lock_fd}</opt
+flock -xn "$lock_fd" || die 'Another Docker Kit backup or restore is running.'
+
+host=$(hostname -s)
+[[ $host =~ ^[A-Za-z0-9._-]+$ && $host != . && $host != .. ]] || die 'Unsupported local hostname.'
+destination=$(realpath -m -- "${destination:-/var/backups/docker/$host/$stack}") ||
+    die 'Could not resolve the destination.'
+check_mounts() {
+    local mount
+    for mount in "${mounts[@]}"; do
+        if [[ $mount != /* ]] || ! mountpoint -q -- "$mount"; then
+            die "Required mount is unavailable: $mount"
+        fi
+    done
+}
+check_mounts
+
+work=$(mktemp -d)
+stage=
+needs_restart=0
+declare -a running=()
+resume() {
+    local states
+    printf 'Resuming %d previously running container(s).\n' "${#running[@]}" >&2
+    if ! docker_local 300 container start "${running[@]}" >/dev/null ||
+        ! states=$(docker_local 30 container inspect "${running[@]}") ||
+        ! jq -e 'all(.[]; .State.Status == "running")' <<< "$states" >/dev/null; then
+        needs_restart=0
+        printf 'docker-backup: Restart failed. Check Docker and recover with: sudo docker start %s\n' "${running[*]}" >&2
+        return 1
+    fi
+    needs_restart=0
+}
+cleanup() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    if (( needs_restart )); then resume || status=1; fi
+    if [[ -n $stage ]]; then
+        # A sidecar published before a failed archive link belongs to this run only.
+        if [[ $sidecar -ef $stage/checksum && ! $archive -ef $stage/archive ]]; then
+            rm -f -- "$sidecar" || status=1
+        fi
+        rm -rf -- "$stage" || status=1
+    fi
+    rm -rf -- "$work" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
+jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
+# Render without network access. Keep interpolated values and Compose errors private.
+timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
+    --file "$source/compose.yaml" --profile '*' config --format json > "$work/compose.json" 2>/dev/null ||
+    die 'Cannot render compose.yaml in an isolated network namespace. Check the configuration locally.'
+jq -e --arg stack "$stack" '
+    .name == $stack and (.services | type == "object" and length > 0) and
+    all(.services[];
+        ((.volumes_from // []) | length == 0) and
+        all(.volumes[]?; .type == "bind" or .type == "tmpfs"))
+' "$work/compose.json" >/dev/null || die 'Compose project name must match the stack and storage must use bind mounts or tmpfs.'
+
+# Check both the declared paths and the mounts of existing containers.
+jq -j '.services[].volumes[]? | select(.type == "bind") | .source, "\u0000"' "$work/compose.json" > "$work/binds"
+ids=$(docker_local 30 container ls --all --no-trunc --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}') ||
+    die 'Cannot enumerate existing project containers.'
+if [[ -n $ids ]]; then
+    mapfile -t containers <<< "$ids"
+    docker_local 30 container inspect "${containers[@]}" > "$work/containers.json" || die 'Cannot inspect project containers.'
+    jq -e --arg source "$source" '
+        all(.[]; .Config.Labels["com.docker.compose.project.working_dir"] == $source and
+                 .Config.Labels["com.docker.compose.project.config_files"] == ($source + "/compose.yaml") and
+                 (.State.Status == "running" or .State.Status == "exited" or .State.Status == "created") and
+                 all(.Mounts[]; .Type == "bind" or .Type == "tmpfs"))
+    ' "$work/containers.json" >/dev/null || die 'A project container has unsupported storage, configuration files, or runtime state.'
+    jq -j '.[].Mounts[] | select(.Type == "bind") | .Source, "\u0000"' "$work/containers.json" >> "$work/binds"
+    jq -r '.[] | select(.State.Status == "running") | .Id' "$work/containers.json" > "$work/running"
+    mapfile -t running < "$work/running"
+fi
+while IFS= read -r -d '' bind; do
+    case $bind in
+        "$source"|"$source/"*|/etc/localtime|/var/run/docker.sock|/run/docker.sock|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*) ;;
+        *) die "Bind storage outside the stack must use a symlink under $source." ;;
+    esac
+    [[ -e $bind ]] || die "A bind source is unavailable: $bind"
+done < "$work/binds"
+
+if [[ $symlinks == include ]]; then
+    printf '%s\n' 'Include follows links and may archive large external stores. Ensure outside writers are quiesced.' >&2
+fi
+archive_size() {
+    python3 -I - "$source" "$destination" "$symlinks" "$1" <<'PY'
+import json
+import os
+import stat
+import sys
+
+source, destination, policy, phase = sys.argv[1:]
+seen_dirs = set()
+seen_files = set()
+size = 1024 * 1024
+# Detect aliases even when the destination is reached through a bind mount.
+existing = destination
+while not os.path.isdir(existing):
+    existing = os.path.dirname(existing)
+destination_stat = os.stat(existing)
+destination_inode = (destination_stat.st_dev, destination_stat.st_ino)
+
+
+def walk(path):
+    global size
+    info = os.lstat(path)
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        raise ValueError("control characters in archive paths are unsupported")
+    if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(path)
+        if any(ord(char) < 32 or ord(char) == 127 for char in target):
+            raise ValueError("control characters in symlink targets are unsupported")
+        if policy == "preserve":
+            size += 2048
+            return
+        resolved = os.path.realpath(path, strict=True)
+        if phase == "plan":
+            print(f"Include {json.dumps(path)} -> {json.dumps(resolved)}", file=sys.stderr)
+        info = os.stat(path)
+
+    size += 2048
+    inode = (info.st_dev, info.st_ino)
+    if stat.S_ISDIR(info.st_mode):
+        real = os.path.realpath(path, strict=True)
+        if os.path.commonpath((real, destination)) == real or inode == destination_inode:
+            raise ValueError("the destination is inside the archived tree")
+        if inode in seen_dirs:
+            raise ValueError("a directory or symlink cycle was found")
+        seen_dirs.add(inode)
+        with os.scandir(path) as entries:
+            for entry in entries:
+                walk(entry.path)
+        seen_dirs.remove(inode)
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            raise ValueError("setuid and setgid files are unsupported")
+        if inode not in seen_files:
+            seen_files.add(inode)
+            size += info.st_size
+    else:
+        raise ValueError(f"unsupported file type at {json.dumps(path)}")
+
+
+try:
+    walk(source)
+    print(size + size // 20)
+except (OSError, ValueError, RecursionError) as error:
+    sys.exit(f"docker-backup: Preflight failed: {error}")
+PY
+}
+
+check_capacity() {
+    local existing=$destination available
+    while [[ ! -d $existing ]]; do
+        [[ ! -e $existing ]] || die "A destination component is not a directory: $existing"
+        existing=$(dirname -- "$existing")
+    done
+    available=$(df -B1 --output=avail -- "$existing" | awk 'END {print $1}')
+    if [[ ! $available =~ ^[0-9]+$ ]] || (( available < estimate )); then
+        die "Destination lacks estimated capacity ($estimate bytes needed)."
+    fi
+}
+
+estimate=$(archive_size plan) || die 'Archive contents failed preflight.'
+check_capacity
+
+stamp=$(date -u +%Y%m%dT%H%M%S%NZ)
+filename=${host}_${stack}_${stamp}.tar.gz
+archive=$destination/$filename
+sidecar=$archive.sha256
+printf 'Cold backup of %s with symlinks=%s\nDestination: %s\nEstimated space: %s bytes\nContainers to stop and resume: %d\n' \
+    "$stack" "$symlinks" "$archive" "$estimate" "${#running[@]}"
+(( ! dry )) || exit 0
+
+mkdir -p -- "$destination"
+stage=$(mktemp -d -- "$destination/.docker-kit-backup.XXXXXXXX")
+if (( ${#running[@]} )); then
+    needs_restart=1
+    docker_local 300 container stop "${running[@]}" >/dev/null || die 'Could not stop every running container.'
+fi
+if [[ -n $ids ]]; then
+    states=$(docker_local 30 container inspect "${containers[@]}") || die 'Could not confirm the stack is stopped.'
+    jq -e 'all(.[]; .State.Status == "exited" or .State.Status == "created")' <<< "$states" >/dev/null ||
+        die 'The stack is not fully stopped.'
+fi
+check_mounts
+estimate=$(archive_size cold) || die 'Archive contents changed or became unavailable after stopping the stack.'
+check_capacity
+
+tar_options=(--format=pax --acls --xattrs '--xattrs-include=user.*' --numeric-owner)
+if [[ $symlinks == include ]]; then tar_options+=(--dereference); fi
+tar "${tar_options[@]}" -C /opt -czf "$stage/archive" -- "$stack" ||
+    die 'Tar failed. No archive was published.'
+if (( needs_restart )); then
+    resume || die 'No archive was published because containers did not resume.'
+fi
+
+if ! gzip -t -- "$stage/archive" || ! tar -tzf "$stage/archive" > /dev/null; then
+    die 'Archive verification failed.'
+fi
+digest=$(sha256sum < "$stage/archive")
+printf '%s  %s\n' "${digest%% *}" "$filename" > "$stage/checksum"
+if ! ln -T -- "$stage/checksum" "$sidecar" || ! ln -T -- "$stage/archive" "$archive"; then
+    die 'Could not publish the archive and checksum.'
+fi
+printf 'Backup complete: %s\n' "$archive"

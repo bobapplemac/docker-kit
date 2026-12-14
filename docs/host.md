@@ -8,7 +8,7 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
 
-The [README quick start](../README.md#quick-start) installs the commands before configuring Docker with `sudo docker-host install`. Its streamed bootstrap downloads both commands from a single `main` archive and reuses identical installed copies. If either destination contains a different file or symlink, review it before retrying. Host uninstall removes the managed `docker-host` command and leaves the standalone `docker-cleanup` utility available. From a trusted checkout use the following commands.
+The [README quick start](../README.md#quick-start) installs the commands before configuring Docker with `sudo docker-host install`. Its streamed bootstrap downloads the commands from a single `main` archive and reuses identical installed copies. If a destination contains a different file or symlink, review it before retrying. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, and restore commands remain available. From a trusted checkout use the following commands.
 
 ```bash
 sudo ./install.sh --dry-run

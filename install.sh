@@ -3,7 +3,7 @@
 # File:        install.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Install Docker Kit commands, or configure Docker from a checkout.
 # SPDX-License-Identifier: 0BSD
@@ -35,7 +35,7 @@ bootstrap() (
     trap 'exit 143' TERM
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
         -o "$work/main.tar.gz" https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main
-    for tool in docker-host docker-cleanup; do
+    for tool in docker-host docker-cleanup docker-backup docker-restore; do
         tar -xOzf "$work/main.tar.gz" -- "docker-kit-main/bin/$tool" > "$work/$tool"
         [[ -s $work/$tool ]] || { printf 'install.sh: Downloaded %s is empty.\n' "$tool" >&2; exit 1; }
         bash -n "$work/$tool"
@@ -45,7 +45,7 @@ bootstrap() (
 set -euo pipefail
 work=$1
 destination=/usr/local/sbin
-tools=(docker-host docker-cleanup)
+tools=(docker-host docker-cleanup docker-backup docker-restore)
 
 # Share docker-host's lock so its install and uninstall cannot race this step.
 exec {lock_fd}</var/lib

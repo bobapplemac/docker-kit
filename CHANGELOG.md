@@ -4,6 +4,13 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 ## 2026-12-14
 
+| Script | Revision | Change |
+| --- | --- | --- |
+| [`install.sh`](install.sh) | `r2` | Install the local backup and restore commands in the streamed bootstrap. |
+| [`bin/docker-backup`](bin/docker-backup) | `r1` | Create a cold local archive and resume the original running containers. |
+| [`bin/docker-restore`](bin/docker-restore) | `r1` | Validate, stage, and restore a local stack archive. |
+| [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r1` | Exercise round trips and failure recovery in a disposable VM. |
+
 Started revision tracking and added author, repository, and modification date to the script headers.
 
 | Script | Revision |

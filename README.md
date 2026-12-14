@@ -10,7 +10,7 @@ With Bash, curl, CA certificates and sudo (or a root shell), stream the installe
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
 
-This installs `docker-host` and `docker-cleanup` in `/usr/local/sbin`. The installer then prints the command to configure Docker. Install the host prerequisites and use `sudo docker-host install --dry-run` if you want to preview the changes first.
+This installs `docker-host`, `docker-cleanup`, `docker-backup`, and `docker-restore` in `/usr/local/sbin`. The installer then prints the command to configure Docker. Install the host prerequisites and use `sudo docker-host install --dry-run` if you want to preview the changes first.
 
 ```bash
 sudo docker-host install
@@ -27,7 +27,9 @@ sudo ./install.sh
 
 The [host guide](docs/host.md) covers prerequisites, profile selection, Docker adoption, doctor, repair, uninstall, and VM test results. Use [docker-cleanup](docs/cleanup.md) to review and remove unused images and build cache after an upgrade.
 
-The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks planned utilities for backups, monitoring, and upgrades.
+Use [docker-backup and docker-restore](docs/backup-restore.md) to make and restore a local archive of a Compose stack.
+
+The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks remote backups, monitoring, and upgrades.
 
 The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.
 
