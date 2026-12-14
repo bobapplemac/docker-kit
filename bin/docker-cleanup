@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # -----------------------------------------------------------------------------
 # File:        bin/docker-cleanup
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Revision:    r1
+# Modified:    2026-12-14
 # Description: Review and remove unused Docker images and build cache.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------

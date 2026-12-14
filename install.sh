@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # -----------------------------------------------------------------------------
 # File:        install.sh
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Revision:    r1
+# Modified:    2026-12-14
 # Description: Install Docker Kit commands, or configure Docker from a checkout.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------

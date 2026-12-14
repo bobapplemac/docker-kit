@@ -32,3 +32,5 @@ The [deployment specification](docs/specification.md) defines the host and Compo
 The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.
 
 Docker Kit is available under the [0BSD license](LICENSE).
+
+Compare a script's header revision with its latest entry in the [changelog](CHANGELOG.md).
