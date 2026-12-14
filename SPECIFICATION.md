@@ -1,6 +1,6 @@
 # Docker Kit — host and deployment standard
 
-Status: initial owner-aligned specification; implementation not yet validated. MUST/SHOULD/MAY have their usual normative meanings. See docs for utility behavior and open decisions.
+MUST, SHOULD, and MAY have their usual normative meanings. See the [host guide](docs/host.md#acceptance) for tested installer behavior and the utility contracts for open decisions.
 
 ## 1. Scope and philosophy
 
@@ -16,7 +16,7 @@ Host owns networking, storage and administration; Compose describes and manages 
 - HOST-001: Debian 13 (Trixie) is the primary supported OS. Support compatible Debian 13 derivatives such as LMDE and PVE after validation. Resolve underlying Debian release, not just derivative codename. Older releases, Ubuntu, Docker Desktop and other OSes are not initial targets.
 - HOST-002: Rootful Docker Engine; servers normally have one interactive administrative user (root), and are dedicated to one or a few related stacks. Rootless Docker is out of scope. Root administration does not require overriding an upstream image's intended UID/GID; document ownership where non-root images require it. Owner generally runs containers as root; do not force `user: 0:0` when it breaks upstream assumptions.
 - HOST-003: Installer MUST be idempotent and support install, uninstall, doctor and repair. See host contract.
-- HOST-004: Two profiles: regular and networkless. Both run prebuilt images, pull updates, support Compose and bind mounts. Regular provides normal Docker networking and a shared `docker-internal` bridge. Networkless is deliberately for using containers like AppImage/Flatpak on hosts such as PVE and desktops, without Docker taking over host networking. General-purpose builds are not a networkless requirement.
+- HOST-004: Two profiles: regular and networkless. When no profile is specified, managed hosts reuse their recorded profile. New installations default to networkless on detected Proxmox VE hosts, prompt on graphical desktops, and default to regular on console-only Debian. Both profiles run prebuilt images, pull updates, support Compose and bind mounts. Regular provides normal Docker networking and a shared `docker-internal` bridge. Networkless is deliberately for using containers like AppImage/Flatpak on hosts such as PVE and desktops, without Docker taking over host networking. General-purpose builds are not a networkless requirement.
 - HOST-005: Networkless MUST NOT create Docker bridges, Docker firewall/NAT rules or alter host forwarding. Host networking is the normal mode; disconnected `none` is acceptable. No Docker DNS aliases, published port translation or custom bridge networks. Docker binaries include networking code; disable its automatic infrastructure rather than pretending it is a separately removable package. Verify real behavior on supported hosts; never remove unrelated bridges, firewall rules or routes.
 - HOST-006: Bounded `json-file` logs; suggested default 10m x 3 files per container. Docker/containerd may use vendor systemd units; no per-stack systemd service by default.
 

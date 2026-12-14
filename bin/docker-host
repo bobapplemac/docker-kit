@@ -1,0 +1,1021 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+state=/var/lib/docker-kit/host
+source_dir=/etc/apt/sources.list.d
+legacy=$source_dir/docker.list
+source_file=$source_dir/docker.sources
+key=/etc/apt/keyrings/docker.asc
+repo=https://download.docker.com/linux/debian
+daemon=/etc/docker/daemon.json
+entry=/usr/local/sbin/docker-host
+block=$state/block-start
+packages=(docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin)
+native_packages=(docker.io docker-cli docker-compose docker-doc docker-buildx containerd runc)
+source_script=$(readlink -f -- "${BASH_SOURCE[0]}")
+dry=0
+yes=0
+allow_restart=0
+defer_restart=0
+profile=
+subnet=
+tmp=
+
+die() { printf 'docker-host: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*"; }
+
+usage() {
+    cat <<'HELP'
+Usage:
+  ./install.sh [INSTALL OPTIONS]
+  docker-host install [INSTALL OPTIONS]
+  docker-host doctor
+  docker-host repair [--dry-run] [--allow-restart|--defer-restart]
+  docker-host uninstall [--dry-run] [--yes]
+  docker-host help
+  docker-host COMMAND --help
+
+Options:
+  --profile regular|networkless  Select the profile for install.
+  --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
+  --dry-run                      Preview install, repair, or uninstall without changes.
+  --allow-restart                Approve replacement, restart, or recovery (install/repair).
+  --defer-restart                Stage settings for a planned restart (install/repair).
+                                 Cannot be combined with --allow-restart.
+  --yes                          Approve uninstall without an interactive prompt.
+  -h, --help                     Show all commands and options.
+
+With no --profile, managed hosts reuse their recorded profile. On new installs,
+Proxmox VE defaults to networkless, desktops prompt for a profile, and headless
+Debian defaults to regular. Unattended desktop installs require --profile.
+Regular install automatically adopts official Docker packages or replaces Debian
+Docker packages. Networkless requires a clean host.
+HELP
+}
+
+operation=${1:-help}
+case $operation in
+    --help|-h|help) usage; exit 0 ;;
+    install|doctor|repair|uninstall) shift ;;
+    *) usage >&2; die "Unknown operation: $operation" ;;
+esac
+while (( $# )); do
+    case $1 in
+        --help|-h) usage; exit 0 ;;
+        --dry-run) dry=1; shift ;;
+        --allow-restart) allow_restart=1; shift ;;
+        --defer-restart) defer_restart=1; shift ;;
+        --yes) yes=1; shift ;;
+        --profile|--subnet)
+            if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then die "$1 requires a value."; fi
+            if [[ $1 == --profile ]]; then profile=$2; else subnet=$2; fi
+            shift 2 ;;
+        *) die "Unknown option: $1" ;;
+    esac
+done
+
+if [[ $operation == install ]]; then
+    [[ -z $profile || $profile == regular || $profile == networkless ]] ||
+        die 'Choose --profile regular or networkless.'
+else
+    [[ -z $profile && -z $subnet ]] || die 'Profile and subnet are install options.'
+fi
+[[ $operation == uninstall || $yes == 0 ]] || die '--yes is an uninstall option.'
+[[ $operation == install || $operation == repair || ( $allow_restart == 0 && $defer_restart == 0 ) ]] ||
+    die 'Restart options require install or repair.'
+(( ! allow_restart || ! defer_restart )) || die 'Choose only one restart option.'
+[[ $operation != doctor || $dry == 0 ]] || die 'Doctor is already read-only.'
+
+(( EUID == 0 )) || die 'Run as root (for example, sudo ./install.sh --help).'
+# shellcheck source=/dev/null
+. /etc/os-release
+[[ $ID == debian && ${VERSION_ID:-} == 13 && ${VERSION_CODENAME:-} == trixie ]] ||
+    die 'Only Debian 13 Trixie is supported.'
+[[ -d /run/systemd/system ]] || die 'A running systemd system manager is required.'
+for dependency in jq ip flock apt-get dpkg-query timeout; do
+    command -v "$dependency" >/dev/null || die "Install the prerequisite: $dependency."
+done
+arch=$(dpkg --print-architecture)
+case $arch in amd64|arm64|armhf|ppc64el) ;; *) die "Unsupported Debian architecture: $arch" ;; esac
+
+# Lock an existing, root-owned directory. Preview and doctor create no lock file.
+exec {lock_fd}</var/lib
+if (( dry )) || [[ $operation == doctor ]]; then
+    flock -sn "$lock_fd" || die 'Another docker-host operation is running.'
+else
+    flock -xn "$lock_fd" || die 'Another docker-host operation is running.'
+fi
+
+available() { [[ -e $1 || -L $1 ]]; }
+regular_file() {
+    if available "$1"; then
+        [[ -f $1 && ! -L $1 ]] || die "Expected a regular file at $1."
+    fi
+}
+checksum() { sha256sum < "$1" | cut -d ' ' -f 1; }
+atomic_write() {
+    local target=$1 mode=$2
+    tmp=$(mktemp -- "${target%/*}/.docker-kit.XXXXXXXX")
+    cat > "$tmp"
+    if [[ -f $target ]]; then chown --reference="$target" "$tmp"; fi
+    chmod "$mode" "$tmp"
+    mv -fT -- "$tmp" "$target"
+    tmp=
+}
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+active() { timeout 15 systemctl is-active --quiet docker.service; }
+unit_property() { timeout 15 systemctl show --property="$2" --value "$1"; }
+local_docker() { timeout 30 /usr/bin/docker --host unix:///var/run/docker.sock "$@"; }
+check_context() {
+    [[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] ||
+        die 'Unset DOCKER_HOST and DOCKER_CONTEXT before managing this local host.'
+    if [[ -x /usr/bin/docker ]]; then
+        local endpoint
+        endpoint=$(timeout 10 /usr/bin/docker context inspect --format '{{.Endpoints.docker.Host}}') ||
+            die 'The configured Docker context could not be read.'
+        [[ $endpoint == unix:///var/run/docker.sock || $endpoint == unix:///run/docker.sock ]] ||
+            die 'Select a local rootful Docker context first.'
+    fi
+}
+
+check_unit() {
+    local command
+    command=$(unit_property docker.service ExecStart)
+    # Accept vendor arguments. Unrelated drop-ins (for example resource limits) can remain.
+    case $command in
+        *'argv[]=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ;'*|*'argv[]=/usr/bin/dockerd -H fd:// --containerd=/var/run/containerd/containerd.sock ;'*) ;;
+        *) die 'Docker has a nonstandard ExecStart. Review its effective config and unit before proceeding.' ;;
+    esac
+}
+
+check_native_unit() {
+    local command pid expected
+    local -a actual
+    command=$(unit_property docker.service ExecStart)
+    expected="argv[]=/usr/sbin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock \$DOCKER_OPTS ;"
+    [[ $command == *"$expected"* ]] ||
+        die 'The Debian Docker unit has a nonstandard ExecStart. Review it before replacement.'
+    pid=$(unit_property docker.service MainPID)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || die 'Cannot identify the running Debian Docker daemon.'
+    mapfile -d '' -t actual < "/proc/$pid/cmdline"
+    if [[ ${#actual[@]} != 4 || ${actual[*]} != '/usr/sbin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock' ]]; then
+        die 'The Debian Docker daemon has extra arguments. Review its DOCKER_OPTS before replacement.'
+    fi
+}
+
+pkg_status() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || :; }
+pkg_present() {
+    case $(pkg_status "$1") in ''|not-installed|config-files) return 1 ;; *) return 0 ;; esac
+}
+pkg_installed() { [[ $(pkg_status "$1") == installed ]]; }
+
+proxmox_host() {
+    if pkg_present pve-manager; then return 0; fi
+    local targets
+    # Read enabled sources even before apt update has fetched their indexes.
+    targets=$(timeout 10 apt-get indextargets --no-release-info --format "\$(REPO_URI)" \
+        'Created-By: Packages' 2>/dev/null) || return 1
+    grep -Eq '^https?://(download|enterprise)\.proxmox\.com/debian/pve/?$' <<< "$targets"
+}
+
+graphical_host() {
+    local sessions session properties
+    if [[ $(unit_property display-manager.service LoadState 2>/dev/null) == loaded ]]; then
+        return 0
+    fi
+    sessions=$(timeout 5 loginctl list-sessions --no-legend --no-pager 2>/dev/null) || return 1
+    while read -r session _; do
+        [[ -n $session ]] || continue
+        properties=$(timeout 5 loginctl show-session --property=Type --property=Remote -- "$session" \
+            2>/dev/null) || continue
+        if grep -qx 'Remote=no' <<< "$properties" &&
+            grep -Eq '^Type=(x11|wayland)$' <<< "$properties"; then
+            return 0
+        fi
+    done <<< "$sessions"
+    return 1
+}
+
+choose_profile() {
+    local answer
+    if proxmox_host; then
+        note 'Proxmox VE detected. Using the networkless profile.'
+        profile=networkless
+    elif graphical_host; then
+        [[ -t 0 ]] || die 'Desktop detected. Specify --profile regular or --profile networkless for unattended install.'
+        note 'Desktop detected. Choose a Docker networking profile.'
+        note '  1) regular      Standard Docker networking and the docker-internal bridge'
+        note '  2) networkless  Host or disconnected container networking'
+        while read -r -p 'Profile [1/2, q to cancel]: ' answer; do
+            case $answer in
+                1|regular) profile=regular; return ;;
+                2|networkless) profile=networkless; return ;;
+                q) break ;;
+                *) note 'Choose 1 (regular) or 2 (networkless).' ;;
+            esac
+        done
+        die 'Profile selection cancelled.'
+    else
+        profile=regular
+    fi
+}
+
+check_conflicts() {
+    local package
+    native_installed=()
+    if pkg_present podman-docker; then die 'Conflicting package: podman-docker.'; fi
+    for package in "${native_packages[@]}"; do
+        if pkg_present "$package"; then native_installed+=("$package"); fi
+    done
+    if [[ $kind != replaced ]] && (( ${#native_installed[@]} )); then
+        die "Conflicting Debian packages found: ${native_installed[*]}. Review the package configuration first."
+    fi
+}
+check_adopt_packages() {
+    local package maintainer
+    for package in docker-ce docker-ce-cli containerd.io; do
+        pkg_installed "$package" || die "Adoption requires a configured official $package package."
+    done
+    for package in "${packages[@]}" docker-ce-rootless-extras; do
+        pkg_present "$package" || continue
+        pkg_installed "$package" || die "Package $package is partially configured."
+        maintainer=$(dpkg-query -W -f='${Maintainer}' "$package")
+        if [[ $package == containerd.io && $maintainer == 'Containerd team <help@containerd.io>' ]]; then
+            continue
+        fi
+        [[ $maintainer == 'Docker <support@docker.com>' ]] ||
+            die "Package provenance could not be established for $package."
+    done
+}
+
+source_text() {
+    cat <<SOURCE
+Types: deb
+URIs: $repo
+Suites: trixie
+Components: stable
+Architectures: $arch
+Signed-By: $key
+SOURCE
+}
+
+known_source() {
+    awk -v repo="$repo" -v arch="$arch" -v key="$key" '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            name = $1
+            sub(/^[^:]*:[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            if (seen[name]++) exit 1
+            if (name == "Types:" && $0 == "deb") count++
+            else if (name == "URIs:" && ($0 == repo || $0 == repo "/")) count++
+            else if (name == "Suites:" && $0 == "trixie") count++
+            else if (name == "Components:" && $0 == "stable") count++
+            else if (name == "Architectures:" && $0 == arch) count++
+            else if (name == "Signed-By:" && $0 == key) count++
+            else if (name != "Enabled:" || $0 != "yes") exit 1
+        }
+        END { if (count != 6) exit 1 }
+    ' "$1"
+}
+
+known_legacy() {
+    local line
+    line=$(awk '!/^[[:space:]]*(#|$)/' "$1" |
+        sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; s/arch= /arch=/')
+    [[ $line == "deb [arch=$arch signed-by=$key] $repo trixie stable" ||
+       $line == "deb [arch=$arch signed-by=$key] $repo/ trixie stable" ]]
+}
+
+check_repo() {
+    local file
+    repo_action=keep
+    for file in /etc/apt/sources.list "$source_dir"/*.list "$source_dir"/*.sources; do
+        [[ -f $file ]] || continue
+        [[ $file == "$source_file" || $file == "$legacy" ]] && continue
+        if grep -Eq '^[[:space:]]*[^#[:space:]].*download\.docker\.com' "$file"; then
+            die "Another Docker APT entry exists at $file. Review source precedence."
+        fi
+    done
+    regular_file "$legacy"
+    regular_file "$source_file"
+    regular_file "$key"
+    if [[ -f $source_file ]]; then
+        known_source "$source_file" || die "Unsupported Docker source at $source_file."
+        [[ ! -f $legacy ]] || die 'Both docker.sources and docker.list exist. Resolve the duplicate.'
+    elif [[ -f $legacy || -f $state/docker.list.original ]]; then
+        [[ $kind != fresh ]] || die 'A legacy APT source exists without a recognized Docker installation. Review it first.'
+        known_legacy "$legacy" 2>/dev/null || {
+            [[ ! -e $legacy ]] && known_legacy "$state/docker.list.original"
+        } || die "Unrecognized legacy entry at $legacy."
+        if [[ -f $legacy && -f $state/docker.list.original ]]; then
+            cmp -s "$legacy" "$state/docker.list.original" ||
+                die 'The legacy source changed since the migration backup.'
+        fi
+        repo_action=convert
+    else
+        repo_action=create
+    fi
+    if [[ $repo_action != create ]]; then
+        [[ -s $key && -r $key ]] || die "The existing source needs its readable key at $key."
+    fi
+}
+
+apply_repo() {
+    case $repo_action in
+        create)
+            if [[ ! -s $key ]]; then
+                command -v curl >/dev/null || die 'Install curl and ca-certificates for a fresh install.'
+                local contents
+                contents=$(curl --fail --silent --show-error --location --proto '=https' \
+                    --proto-redir '=https' --connect-timeout 10 --max-time 60 "$repo/gpg")
+                [[ $contents == '-----BEGIN PGP PUBLIC KEY BLOCK-----'* ]] ||
+                    die 'Docker did not return an armored APT key.'
+                install -d -m 0755 -- "${key%/*}"
+                printf '%s\n' "$contents" | atomic_write "$key" 0644
+            fi
+            source_text | atomic_write "$source_file" 0644 ;;
+        convert)
+            if [[ -f $legacy ]]; then
+                if [[ ! -f $state/docker.list.original ]]; then
+                    atomic_write "$state/docker.list.original" 0600 < "$legacy"
+                fi
+                rm -- "$legacy"
+            fi
+            source_text | atomic_write "$source_file" 0644 ;;
+    esac
+    apt-get indextargets >/dev/null || die 'APT sources could not be parsed. Repair them and retry.'
+}
+
+baseline() {
+    if [[ $profile == networkless ]]; then
+        printf '%s\n' '{"bridge":"none","iptables":false,"ip6tables":false,"ip-forward":false,"ip-masq":false,"userland-proxy":false,"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+    else
+        printf '%s\n' '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+    fi
+}
+
+plan_daemon() {
+    local current wanted
+    regular_file "$daemon"
+    wanted=$(baseline)
+    if [[ -n $snapshotter ]]; then
+        wanted=$(jq -c --argjson mode "$snapshotter" '.features."containerd-snapshotter" = $mode' <<< "$wanted")
+    fi
+    if [[ -f $daemon ]]; then
+        current=$(jq -ces 'if length == 1 and (.[0] | type == "object") and
+            (.[0] | if has("log-opts") then ."log-opts" | type == "object" else true end)
+            then .[0] else error("Expected one daemon configuration object") end' "$daemon" 2>/dev/null) ||
+            die "Cannot safely read $daemon."
+    else
+        current='{}'
+    fi
+    if [[ -f $state/daemon-keys.json ]]; then
+        owned=$(cat "$state/daemon-keys.json")
+        if [[ ! -f $daemon && ! -f $state/daemon-was-absent ]]; then
+            die "Restore $daemon from your backup before continuing; it contained administrator settings."
+        fi
+    else
+        owned=$(jq -c --argjson wanted "$wanted" '. as $current |
+            ($wanted | del(."log-opts", .features) | with_entries(select(.key as $k | $current | has($k) | not))) *
+            {"log-opts": ($wanted."log-opts" | with_entries(select(.key as $k |
+                ($current."log-opts" // {}) | has($k) | not)))} |
+            if ."log-opts" == {} then del(."log-opts") else . end |
+            if ($wanted.features | has("containerd-snapshotter")?) and
+                (($current.features // {}) | has("containerd-snapshotter") | not)
+            then .features."containerd-snapshotter" = $wanted.features."containerd-snapshotter"
+            else . end' <<< "$current")
+    fi
+    candidate=$(jq -c --argjson owned "$owned" '. * $owned' <<< "$current")
+    if ! jq -e --argjson wanted "$wanted" '. as $actual |
+        ($wanted | del(."log-opts", .features) | to_entries | all(. as $entry | $actual[$entry.key] == $entry.value)) and
+        ($wanted.features == null or $wanted.features."containerd-snapshotter" == $actual.features."containerd-snapshotter") and
+        ($wanted."log-opts" | to_entries | all(. as $entry | $actual."log-opts"[$entry.key] == $entry.value))' \
+        <<< "$candidate" >/dev/null; then
+        die "Settings in $daemon conflict with the $profile profile. Review the existing logging or networking options."
+    fi
+    if [[ $profile == regular ]]; then
+        jq -e '(.bridge != "none") and (.iptables != false) and (.ip6tables != false)' \
+            <<< "$candidate" >/dev/null || die 'Current daemon network settings are incompatible with regular adoption.'
+    else
+        jq -e '(."firewall-backend" // "iptables") == "iptables"' \
+            <<< "$candidate" >/dev/null || die 'Networkless requires the default Docker firewall backend.'
+    fi
+    daemon_change=0
+    [[ $candidate == "$current" && -f $daemon ]] || daemon_change=1
+}
+
+validate_daemon() {
+    local executable=/usr/bin/dockerd
+    if [[ $kind == replaced && -x /usr/sbin/dockerd && ! -x $executable ]]; then
+        executable=/usr/sbin/dockerd
+    fi
+    [[ -x $executable ]] || die 'The dockerd binary is missing.'
+    # Include the accepted unit flags to detect settings specified in both places.
+    printf '%s\n' "$candidate" |
+        timeout 20 "$executable" --validate --config-file=/dev/stdin -H fd:// \
+            --containerd=/run/containerd/containerd.sock >/dev/null 2>&1 ||
+        die 'dockerd rejected the configuration. Check the daemon JSON and the effective unit flags.'
+}
+
+invocation() { unit_property docker.service InvocationID; }
+pending_restart() {
+    [[ -f $state/restart-from ]] || return 1
+    [[ -f $state/daemon-target && -f $daemon && $(checksum "$daemon") == "$(cat "$state/daemon-target")" ]] ||
+        return 0
+    local current
+    current=$(invocation) || return 0
+    [[ -z $current || $current == "$(cat "$state/restart-from")" ]] || ! active
+}
+
+need_restart() {
+    pending_restart || { (( daemon_change )) && active; }
+}
+
+require_restart_choice() {
+    if [[ $operation == install && $kind == adopted ]]; then return 0; fi
+    if (( daemon_change )) && active && (( ! allow_restart && ! defer_restart )); then
+        die 'Approve activation with --allow-restart or stage it with --defer-restart.'
+    fi
+}
+
+write_daemon() {
+    (( daemon_change )) || return 0
+    if [[ -f $daemon && ! -f $state/daemon.json.original ]]; then
+        atomic_write "$state/daemon.json.original" 0600 < "$daemon"
+    fi
+    install -d -m 0755 -- "${daemon%/*}"
+    local formatted mode=0600
+    if [[ -f $daemon ]]; then mode=$(stat -c '%a' "$daemon"); fi
+    formatted=$(jq . <<< "$candidate")
+    if active; then
+        printf '%s\n' "$formatted" | sha256sum | cut -d ' ' -f 1 |
+            atomic_write "$state/daemon-target" 0600
+        local current
+        current=$(invocation)
+        [[ -n $current ]] || die 'Cannot determine the active Docker service invocation.'
+        printf '%s\n' "$current" | atomic_write "$state/restart-from" 0600
+    fi
+    printf '%s\n' "$formatted" | atomic_write "$daemon" "$mode"
+}
+
+guard_file() { printf '/etc/systemd/system/%s.d/50-docker-kit-first-start.conf\n' "$1"; }
+guard_contents() { printf '[Unit]\nConditionPathExists=!%s\n' "$block"; }
+check_guard_files() {
+    local unit path
+    for unit in docker.service docker.socket; do
+        path=$(guard_file "$unit")
+        regular_file "$path"
+        if [[ -f $path ]]; then
+            if [[ ! -f $state/identity ]] || ! guard_contents | cmp -s - "$path"; then
+                die "Unrecognized startup guard at $path."
+            fi
+        fi
+    done
+}
+place_guard() {
+    local unit path
+    : > "$block"
+    for unit in docker.service docker.socket; do
+        path=$(guard_file "$unit")
+        install -d -m 0755 -- "${path%/*}"
+        guard_contents | atomic_write "$path" 0644
+    done
+    timeout 30 systemctl daemon-reload
+}
+clear_guard() {
+    local unit path
+    if [[ ! -f $block ]]; then return 0; fi
+    # The daemon configuration has already been validated and published.
+    for unit in docker.service docker.socket; do
+        path=$(guard_file "$unit")
+        if [[ -f $path ]]; then rm -- "$path"; fi
+    done
+    timeout 30 systemctl daemon-reload
+    rm -- "$block"
+}
+
+subnet_range() {
+    local -a fields
+    local address=0 octet prefix size
+    [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] ||
+        return 1
+    fields=("${BASH_REMATCH[@]:1:4}")
+    prefix=$((10#${BASH_REMATCH[5]}))
+    (( prefix <= 32 )) || return 1
+    for octet in "${fields[@]}"; do
+        (( 10#$octet <= 255 )) || return 1
+        address=$((address * 256 + 10#$octet))
+    done
+    size=$((1 << (32 - prefix)))
+    range_start=$((address / size * size))
+    range_end=$((range_start + size - 1))
+}
+
+check_subnet() {
+    [[ -n $subnet ]] || return 0
+    local range_start range_end first last routes route
+    subnet_range "$subnet" || die 'Supply an IPv4 subnet in CIDR notation.'
+    first=$range_start last=$range_end
+    routes=$(ip -j -4 route show table all | jq -r '.[] | .dst // empty | select(. != "default")')
+    while IFS= read -r route; do
+        [[ -n $route ]] || continue
+        [[ $route == */* ]] || route=$route/32
+        subnet_range "$route" || die 'Could not check the host IPv4 routing table.'
+        if (( range_start <= last && range_end >= first )); then
+            die "Requested subnet $subnet overlaps the host route $route."
+        fi
+    done <<< "$routes"
+}
+
+plan_network() {
+    local matches network
+    matches=$(local_docker network ls --filter name='^docker-internal$' --format '{{.ID}}') ||
+        die 'Cannot inspect Docker networks.'
+    if [[ -z $matches ]]; then
+        check_subnet
+        network_action=create
+        return
+    fi
+    [[ $matches != *$'\n'* ]] || die 'More than one network is named docker-internal.'
+    network=$(local_docker network inspect "$matches") || die 'Cannot inspect docker-internal.'
+    jq -e --arg subnet "$subnet" '.[0] | .Driver == "bridge" and .Scope == "local" and
+        .Internal == false and ($subnet == "" or any(.IPAM.Config[]?; .Subnet == $subnet))' \
+        <<< "$network" >/dev/null || die 'Existing docker-internal has incompatible settings.'
+    network_action=keep
+}
+
+networkless_check() {
+    local networks
+    networks=$(local_docker network ls --format '{{.Driver}}') || return 1
+    if grep -Evq '^(host|null)?$' <<< "$networks" || ip link show dev docker0 >/dev/null 2>&1; then
+        return 1
+    fi
+}
+
+apt_run() {
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30 \
+        -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+}
+
+install_packages() {
+    local package versions version transaction
+    local -a needed=()
+    for package in "${packages[@]}"; do
+        if ! pkg_installed "$package"; then needed+=("$package"); fi
+    done
+    (( ${#needed[@]} || ${#native_installed[@]} )) || return 0
+    apt_run -o APT::Update::Error-Mode=any update
+    local -a requests=()
+    for package in "${needed[@]}"; do
+        versions=$(apt-cache madison "$package")
+        version=$(awk -F '|' -v repo="$repo" '{
+            field = $3
+            sub(/^[[:space:]]+/, "", field)
+            split(field, origin, /[[:space:]]+/)
+            if ((origin[1] == repo || origin[1] == repo "/") && origin[2] == "trixie/stable") {
+                gsub(/[[:space:]]/, "", $2); print $2; exit
+            }
+        }' <<< "$versions")
+        [[ -n $version ]] || die "No stable Docker repository version found for $package."
+        requests+=("$package=$version")
+    done
+    local -a removal_policy=(--no-remove)
+    if (( ${#native_installed[@]} )); then
+        removal_policy=()
+        for package in "${native_installed[@]}"; do requests+=("$package-"); done
+    fi
+    transaction=$(apt_run -s "${removal_policy[@]}" --no-install-recommends install "${requests[@]}") ||
+        die 'APT could not plan the requested Docker installation.'
+    if grep -Eq '^Inst [^ ]+ \[' <<< "$transaction"; then
+        die 'Installing Docker would change an installed package version. Resolve prerequisites separately.'
+    fi
+    check_removals "$transaction" "${native_installed[@]}"
+    if [[ $kind == replaced && ! -f $state/complete ]]; then place_guard; fi
+    apt_run -y "${removal_policy[@]}" --no-install-recommends \
+        -o Dpkg::Options::=--force-confold install "${requests[@]}"
+    check_adopt_packages
+}
+
+check_removals() {
+    local transaction=$1 package
+    shift
+    while IFS= read -r package; do
+        [[ -n $package ]] || continue
+        [[ " $* " == *" ${package%%:*} "* ]] ||
+            die "APT would also remove $package. Resolve this manually."
+    done < <(awk '/^(Remv|Purg) / {print $2}' <<< "$transaction")
+}
+
+engine_storage() {
+    local info
+    info=$(local_docker info --format '{{json .}}') || die 'Cannot inspect local Docker storage.'
+    jq -ce '{root: .DockerRootDir, driver: .Driver, snapshotter:
+        any(.DriverStatus[]?; .[1] == "io.containerd.snapshotter.v1")} |
+        select((.root | type == "string" and startswith("/")) and
+        ((.driver == "overlay2" and .snapshotter == false) or
+         (.driver == "overlayfs" and .snapshotter == true)))' <<< "$info" ||
+        die 'Package replacement supports overlay2 or the containerd overlayfs image store.'
+}
+
+prepare_replacement() {
+    local unit mode namespaces current_storage
+    if [[ -f $state/replacement.json ]]; then
+        replacement=$(cat "$state/replacement.json")
+    elif [[ -f $state/complete ]]; then
+        die 'Missing replacement metadata.'
+    else
+        if ! pkg_installed docker.io || ! pkg_installed docker-cli || pkg_present docker-ce; then
+            die 'Replacement requires the Debian docker.io and docker-cli packages.'
+        fi
+        active || die 'Start the existing Debian Docker daemon before replacement so storage can be verified.'
+    fi
+    if pkg_installed docker.io && active; then
+        check_native_unit
+        namespaces=$(timeout 15 ctr --address /run/containerd/containerd.sock namespaces list -q) ||
+            die 'Could not inspect the existing containerd namespaces.'
+        if grep -Evq '^(moby|plugins\.moby)?$' <<< "$namespaces"; then
+            die 'Containerd has namespaces outside Docker. Review its other workloads before replacement.'
+        fi
+        current_storage=$(engine_storage)
+        if [[ -n $replacement ]]; then
+            [[ $current_storage == "$(jq -c 'del(.units)' <<< "$replacement")" ]] ||
+                die 'Debian Docker storage changed since the first replacement attempt.'
+        else
+            replacement=$current_storage
+        fi
+        for unit in docker.service docker.socket containerd.service; do
+            mode=$(timeout 15 systemctl is-enabled "$unit") || [[ $mode == disabled ]] ||
+                die "Unsupported unit enablement for $unit."
+            [[ $mode == enabled || $mode == disabled ]] || die "Unsupported unit enablement for $unit."
+            if [[ -f $state/replacement.json ]]; then
+                [[ $mode == "$(jq -er --arg unit "$unit" '.units[$unit]' <<< "$replacement")" ]] ||
+                    die "Enablement of $unit changed since the first replacement attempt."
+            fi
+            replacement=$(jq -c --arg unit "$unit" --arg mode "$mode" '.units[$unit] = $mode' <<< "$replacement")
+        done
+    fi
+    snapshotter=$(jq -er 'if .snapshotter then "true" else "false" end' <<< "$replacement")
+}
+
+restore_enablement() {
+    local unit mode current
+    for unit in docker.service docker.socket containerd.service; do
+        mode=$(jq -er --arg unit "$unit" '.units[$unit]' <<< "$replacement")
+        current=$(timeout 15 systemctl is-enabled "$unit") || [[ $current == disabled ]] ||
+            die "Cannot read enablement for $unit."
+        [[ $mode == "$current" ]] && continue
+        case $mode in
+            enabled) timeout 30 systemctl enable "$unit" ;;
+            disabled) timeout 30 systemctl disable "$unit" ;;
+            *) die "Invalid recorded enablement for $unit." ;;
+        esac
+    done
+}
+
+guard_start_units() {
+    [[ $(unit_property docker.service ActiveState) == inactive &&
+       $(unit_property docker.socket ActiveState) == inactive ]] ||
+        die 'Docker service or socket is already active or failed. Review the startup policy.'
+}
+
+check_fresh_host() {
+    local unit path listeners
+    if [[ -f $state/identity ]]; then return; fi
+    if available /usr/bin/dockerd || available /usr/sbin/dockerd; then
+        die 'An existing dockerd binary is outside the supported Docker packages. Review its installation first.'
+    fi
+    for unit in docker.service docker.socket containerd.service; do
+        [[ $(unit_property "$unit" LoadState) == not-found ]] ||
+            die "A pre-existing $unit requires administrator review."
+    done
+    if available /run/docker.sock; then
+        [[ -S /run/docker.sock && ! -L /run/docker.sock ]] ||
+            die 'An unexpected file at /run/docker.sock requires administrator review.'
+        listeners=$(ss -H -xl)
+        if grep -Eq '[[:space:]]/(var/)?run/docker\.sock[[:space:]]' <<< "$listeners"; then
+            die 'An existing Docker socket listener is outside the supported Docker packages. Review its installation first.'
+        fi
+    fi
+    if [[ $profile == networkless ]]; then
+        [[ ! -e $daemon ]] || die 'Networkless setup requires a clean Docker configuration.'
+        for path in /var/lib/docker /var/lib/containerd; do
+            [[ ! -e $path ]] || die "Networkless setup found existing data at $path."
+        done
+        ! ip link show dev docker0 >/dev/null 2>&1 || die 'A pre-existing docker0 requires administrator review.'
+    fi
+}
+
+verify_daemon() {
+    local elapsed
+    for ((elapsed=0; elapsed<10; elapsed++)); do
+        if timeout 3 /usr/bin/docker --host unix:///var/run/docker.sock info --format '{{.ServerVersion}}' \
+            >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    die 'Docker did not answer on the local socket. Check systemctl status and journalctl -u docker.service.'
+}
+
+install_entry() {
+    if [[ -f $entry ]]; then
+        [[ $entry_digest == "$(checksum "$entry")" ]] ||
+            die "The installed command differs from the selected release at $entry."
+        return
+    fi
+    printf '%s\n' "$entry_digest" | atomic_write "$state/entry.sha256" 0600
+    atomic_write "$entry" 0755 < "$source_script"
+}
+
+entry_digest=$(checksum "$source_script")
+regular_file "$entry"
+[[ ! -L $state && ! -L ${state%/*} ]] || die 'The Docker Kit state path must not be a symlink.'
+managed=0
+recorded_subnet=
+if [[ -f $state/identity ]]; then
+    managed=1
+    mapfile -t identity < "$state/identity"
+    [[ ${#identity[@]} == 3 ]] || die 'Invalid Docker Kit host metadata.'
+    kind=${identity[0]}
+    recorded_profile=${identity[1]}
+    recorded_subnet=${identity[2]}
+    [[ $kind == fresh || $kind == adopted || $kind == replaced ]] || die 'Invalid host origin in Docker Kit state.'
+    [[ $recorded_profile == regular || $recorded_profile == networkless ]] ||
+        die 'Invalid profile in Docker Kit state.'
+    if [[ $operation == install ]]; then
+        [[ -z $profile || $profile == "$recorded_profile" ]] ||
+            die 'Changing a managed host profile is unsupported.'
+        [[ ! -f $state/complete || -z $subnet || $subnet == "$recorded_subnet" ]] ||
+            die 'Changing a managed subnet requires administrator review.'
+    fi
+    profile=$recorded_profile
+    subnet=${subnet:-$recorded_subnet}
+else
+    [[ $operation == install ]] || die 'Docker Kit has no managed host state.'
+    if [[ -z $profile ]]; then choose_profile; fi
+    kind=fresh
+    if pkg_present docker-ce; then
+        kind=adopted
+    elif pkg_present docker.io; then
+        kind=replaced
+    fi
+    [[ $kind == fresh || $profile == regular ]] ||
+        die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
+    [[ ! -e $entry ]] || die "$entry already exists and is not toolkit-owned."
+fi
+
+if [[ -n $subnet ]]; then
+    [[ $profile == regular ]] || die '--subnet requires the regular profile.'
+    subnet_range "$subnet" || die 'Supply an IPv4 subnet in CIDR notation.'
+    [[ $subnet == "$((range_start >> 24)).$(((range_start >> 16) & 255)).$(((range_start >> 8) & 255)).$((range_start & 255))/$((10#${subnet#*/}))" ]] ||
+        die 'Supply the network address in canonical IPv4/CIDR form.'
+fi
+check_context
+check_guard_files
+snapshotter=
+replacement=
+if [[ $kind == replaced && -f $state/replacement.json ]]; then
+    replacement=$(cat "$state/replacement.json")
+    snapshotter=$(jq -er 'if .snapshotter then "true" else "false" end' <<< "$replacement")
+fi
+
+doctor() {
+    local package
+    note "Profile: $profile ($kind)"
+    check_repo
+    [[ $repo_action == keep ]] || die "APT source needs $repo_action."
+    for package in docker-ce docker-ce-cli containerd.io docker-compose-plugin; do
+        pkg_installed "$package" || die "Required package is missing or unconfigured: $package."
+    done
+    pkg_installed docker-buildx-plugin || die 'Buildx is missing.'
+    [[ -x $entry && -f $state/entry.sha256 && $(checksum "$entry") == "$(cat "$state/entry.sha256")" ]] ||
+        die 'The installed docker-host command is missing or changed.'
+    [[ -f $state/complete && ! -f $block ]] || die 'Installation is incomplete. Review and retry the installer.'
+    check_unit
+    plan_daemon
+    validate_daemon
+    (( daemon_change == 0 )) || die 'Managed daemon settings have drifted. Preview repair.'
+    ! pending_restart || die 'Daemon configuration is staged and awaits a restart.'
+    active || die 'docker.service is inactive. Inspect systemctl status docker.service.'
+    local_docker info --format 'Docker Engine: {{.ServerVersion}}'
+    local_docker compose version
+    if [[ $profile == regular ]]; then
+        plan_network
+        [[ $network_action == keep ]] || die 'docker-internal is missing. Preview repair.'
+    else
+        networkless_check || die 'Unexpected Docker networking on this networkless host.'
+    fi
+    note 'Host checks passed.'
+}
+
+uninstall() {
+    local package transaction answer
+    local -a installed=()
+    [[ $kind != replaced || -f $state/complete ]] ||
+        die 'Package replacement is incomplete. Finish or recover the migration before uninstalling.'
+    for package in "${packages[@]}" docker-ce-rootless-extras; do
+        if pkg_present "$package"; then installed+=("$package"); fi
+    done
+    if (( ${#installed[@]} )); then
+        transaction=$(apt_run -s -o APT::Get::AutomaticRemove=false remove "${installed[@]}") ||
+            die 'APT could not plan removal.'
+        check_removals "$transaction" "${installed[@]}"
+        note "APT package removal will stop Docker and remove: ${installed[*]}."
+    else
+        note 'No official Docker packages remain.'
+    fi
+    if [[ -f $entry ]]; then
+        [[ -f $state/entry.sha256 && $(checksum "$entry") == "$(cat "$state/entry.sha256")" ]] ||
+            die "The installed command at $entry was modified. Review it before uninstall."
+    fi
+    note 'Remove toolkit command and management state. Keep daemon settings, APT source/key and all workload data.'
+    if [[ -f $state/docker.list.original || -f $state/daemon.json.original ]]; then
+        note "Original configuration backups will remain under $state."
+    fi
+    (( ! dry )) || return 0
+    if (( ! yes )); then
+        [[ -t 0 ]] || die 'Review uninstall --dry-run and use --yes for noninteractive removal.'
+        read -r -p 'Type uninstall to proceed: ' answer
+        [[ $answer == uninstall ]] || die 'Uninstall cancelled.'
+    fi
+    if (( ${#installed[@]} )); then
+        apt_run -y -o APT::Get::AutomaticRemove=false remove "${installed[@]}"
+    fi
+    clear_guard
+    if [[ -f $entry ]]; then rm -- "$entry"; fi
+    rm -f -- "$state"/{complete,daemon-keys.json,daemon-was-absent,daemon-target,restart-from,entry.sha256,identity,replacement.json}
+    if [[ -f $state/docker.list.original ]]; then
+        # Archive separately from active migration state.
+        mv -- "$state/docker.list.original" "$(mktemp -- "$state/docker.list.backup.XXXXXXXX")"
+    fi
+    if [[ -f $state/daemon.json.original ]]; then
+        mv -- "$state/daemon.json.original" "$(mktemp -- "$state/daemon.json.backup.XXXXXXXX")"
+    fi
+    note 'Docker Kit host management removed.'
+}
+
+case $operation in
+    doctor) doctor; exit ;;
+    uninstall) uninstall; exit ;;
+esac
+
+check_conflicts
+if [[ $operation == repair && ! -f $state/complete ]]; then
+    die 'Installation was interrupted. Retry install with the same original options.'
+fi
+if [[ $kind == adopted ]]; then
+    check_adopt_packages
+    check_unit
+    if ! active && [[ ! -f $state/restart-from ]]; then
+        die 'Start the existing Docker service under your current policy before adoption or repair.'
+    fi
+elif [[ $kind == replaced ]]; then
+    prepare_replacement
+    if pkg_installed docker-ce; then check_unit; fi
+else
+    check_fresh_host
+    if [[ -x /usr/bin/dockerd ]]; then check_unit; fi
+fi
+
+if [[ -f $entry && $entry_digest != "$(checksum "$entry")" ]]; then
+    die "The existing command differs from this release at $entry."
+fi
+
+check_repo
+plan_daemon
+if [[ -x /usr/bin/dockerd || ( $kind == replaced && -x /usr/sbin/dockerd ) ]]; then validate_daemon; fi
+if [[ $profile == regular ]]; then
+    if active; then
+        plan_network
+    else
+        network_action=check-after-start
+        if (( ! managed )); then check_subnet; fi
+    fi
+fi
+if [[ $profile == networkless ]] && active; then
+    networkless_check || die 'Unexpected Docker networking on this networkless host.'
+fi
+
+note "Plan: $operation $profile ($kind)."
+case $repo_action in
+    convert) note "Back up $legacy and convert the Docker APT source to deb822." ;;
+    create) note 'Set up the Docker stable APT source for Debian Trixie.' ;;
+    keep) note 'Reuse the Docker stable APT source.' ;;
+esac
+if [[ $kind == adopted ]]; then
+    note 'Keep official Docker packages at their installed versions.'
+    for package in docker-compose-plugin docker-buildx-plugin; do
+        if ! pkg_installed "$package"; then note "Install missing $package."; fi
+    done
+elif [[ $kind == replaced && ! -f $state/complete ]]; then
+    note "Replace Debian Docker packages with the official packages and restart Docker."
+    if (( ${#native_installed[@]} )); then note "Debian packages to remove: ${native_installed[*]}."; fi
+    note 'APT will reject the replacement if unrelated packages would be removed.'
+else
+    note 'Install missing official Docker packages when required.'
+fi
+if (( daemon_change )); then note "Set managed daemon defaults in $daemon."; fi
+if need_restart; then
+    if [[ $operation == install && $kind == adopted && $allow_restart == 0 ]]; then
+        note 'Stage daemon settings for the next planned Docker restart.'
+    else
+        note 'Activating these settings requires restarting Docker and may interrupt running containers.'
+    fi
+fi
+if [[ $profile == regular ]]; then note "docker-internal: $network_action."; fi
+if [[ ! -f $entry ]]; then note "Install the command at $entry."; fi
+(( ! dry )) || exit 0
+
+if [[ $kind == replaced && ! -f $state/complete ]] && (( ! allow_restart )); then
+    (( ! defer_restart )) || die 'Debian package replacement requires a maintenance window and cannot defer restart.'
+    [[ -t 0 ]] || die 'Package replacement requires downtime. For unattended installation, use --allow-restart.'
+    read -r -p 'Replace Debian Docker packages and restart Docker? [y/N] ' answer ||
+        die 'Installation cancelled.'
+    case $answer in y|Y|yes|YES) allow_restart=1 ;; *) die 'Installation cancelled.' ;; esac
+fi
+require_restart_choice
+if ! active && [[ -f $state/complete || -f $state/restart-from ]] && (( ! allow_restart )); then
+    die 'Docker is inactive. Review its status and approve a recovery start with --allow-restart.'
+fi
+
+if (( ! managed )); then
+    install -d -m 0700 -- "$state"
+    if [[ $kind == replaced ]]; then
+        printf '%s\n' "$replacement" | atomic_write "$state/replacement.json" 0600
+    fi
+fi
+if (( ! managed )) || [[ $subnet != "$recorded_subnet" ]]; then
+    printf '%s\n' "$kind" "$profile" "$subnet" | atomic_write "$state/identity" 0600
+fi
+apply_repo
+
+if [[ $kind == fresh ]] && ! pkg_installed docker-ce; then
+    guard_start_units
+    place_guard
+fi
+if [[ $kind == fresh ]]; then
+    if [[ -f $block ]]; then guard_start_units; fi
+    install_packages
+    if [[ -f $block ]]; then guard_start_units; fi
+fi
+if [[ $kind == adopted ]]; then install_packages; fi
+if [[ $kind == replaced && ! -f $state/complete ]]; then
+    install_packages
+    if [[ -f $block ]]; then guard_start_units; fi
+    restore_enablement
+fi
+
+check_unit
+plan_daemon
+require_restart_choice
+validate_daemon
+if [[ ! -f $state/daemon-keys.json ]]; then
+    if [[ ! -f $daemon ]]; then : > "$state/daemon-was-absent"; fi
+    printf '%s\n' "$owned" | atomic_write "$state/daemon-keys.json" 0600
+fi
+write_daemon
+clear_guard
+
+if pending_restart; then
+    if (( allow_restart )); then
+        checksum "$daemon" | atomic_write "$state/daemon-target" 0600
+        timeout 120 systemctl restart docker.service ||
+            die 'Docker restart failed. Inspect the journal, then retry the operation.'
+    elif ! active; then
+        die 'Docker is down with staged settings. Review the failure and approve a recovery start.'
+    else
+        note 'Daemon defaults are staged. Apply them at the next planned Docker restart.'
+    fi
+elif ! active; then
+    if [[ -f $state/complete ]]; then
+        (( allow_restart )) || die 'Docker is inactive. Approve a recovery start with --allow-restart.'
+    fi
+    timeout 120 systemctl start docker.service || die 'Docker service failed to start. Check the journal.'
+fi
+verify_daemon
+if [[ $kind == replaced && ! -f $state/complete ]]; then
+    expected_storage=$(jq -c 'del(.units)' <<< "$replacement")
+    [[ $(engine_storage) == "$expected_storage" ]] ||
+        die 'The new daemon reports different storage. Inspect both layouts before starting or recreating workloads.'
+fi
+if ! pending_restart; then rm -f -- "$state/restart-from" "$state/daemon-target"; fi
+
+if [[ $profile == regular ]]; then
+    plan_network
+    if [[ $network_action == create ]]; then
+        network_args=(--driver bridge)
+        if [[ -n $subnet ]]; then network_args+=(--subnet "$subnet"); fi
+        local_docker network create "${network_args[@]}" docker-internal >/dev/null
+    fi
+else
+    networkless_check || die 'Unexpected Docker networking on this networkless host.'
+fi
+
+install_entry
+: > "$state/complete"
+note "Docker Kit $profile profile is configured. Run docker-host doctor to check it."

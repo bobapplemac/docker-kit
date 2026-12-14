@@ -1,7 +1,9 @@
-# Docker Kit — specification starter
+# Docker Kit
 
-An opinionated collection of lightweight Docker installation and administration utilities for Debian and Debian-based hosts. Standardizes Compose deployments, supports regular and networkless Docker installations, and adds portable backups/restores, cleanup, health and image-update monitoring, and eventually an interactive upgrade wizard.
+Docker Kit installs and manages rootful Docker on Debian 13 with systemd and documents conventions for native Compose deployments. It supports regular and networkless installations.
 
-This is a **design starter**, not implemented software. Copy these files into a new `docker-kit` repository. Start Codex with `CODEX-START.md`. The normative deployment standard is `SPECIFICATION.md`; utility contracts are in `docs/`; implementation order and release gates are in `ROADMAP.md`. `AGENTS.md` governs agent work. Examples are illustrative, not production-ready deployments.
+Run `sudo ./install.sh --dry-run` to preview an install. The [host guide](docs/host.md) covers prerequisites, Docker adoption, doctor, repair, uninstall, and VM test results. The [roadmap](ROADMAP.md) tracks planned utilities for backups, cleanup, monitoring, and upgrades.
 
-The core idea: GNU coreutils for an opinionated Docker environment, not Portainer. Native Docker and Compose remain sufficient to operate every stack.
+Native Docker and Compose remain sufficient to operate every stack.
+
+The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.

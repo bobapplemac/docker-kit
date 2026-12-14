@@ -2,11 +2,26 @@
 
 ## Starting point
 
-Owner's existing Debian installer: https://gist.github.com/bobapplemac/ed4ec692bb8363fc32f658f181eeebac . Fetch and inspect the actual current script during implementation, record revision, and retain useful behavior. This starter does not bundle or independently verify the gist. Prior discussion identified official Docker packages/APT repo and Mike Farah yq for x-setup; verify rather than assume. Avoid blanket console logging changes, blind conflict removals and architecture-specific downloads without checks.
+The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J. Moore’s Debian installer, its behavior, and the proposed implementation and test plan for this contract.
 
-## Interface
+## Install on Debian 13
 
-`install.sh --profile regular|networkless` bootstrap; installed `docker-host install --profile ...`, `doctor`, `repair`, `uninstall`, optionally `status`. `--dry-run`, `--yes`, engine version and data-root options are proposed where useful. Toolkit upgrade and engine upgrade should be distinct explicit actions, not incidental to reinstall. No automatic profile switching on an existing host.
+Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. The bootstrap installs `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`. Run it from a trusted checkout.
+
+```bash
+sudo ./install.sh --dry-run
+sudo ./install.sh
+sudo docker-host doctor
+```
+
+When you omit `--profile`, the installer chooses in this order.
+
+1. A Docker Kit host keeps its recorded profile and subnet.
+2. A Proxmox VE host defaults to networkless. The installer checks for an enabled official Proxmox VE APT source or the `pve-manager` package. Repository detection reads local configuration without refreshing APT. [Proxmox VE repository formats and URLs](https://github.com/proxmox/pve-docs/blob/master/pve-package-repos.adoc)
+3. A desktop prompts for regular or networkless. A configured systemd display manager or a local X11 or Wayland login counts as a desktop. For unattended desktop installs, supply `--profile`. [systemd display manager unit](https://freedesktop.org/software/systemd/man/latest/systemd.special.html#display-manager.service) · [systemd login session properties](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html)
+4. A console-only Debian host defaults to regular.
+
+Use `--profile regular` or `--profile networkless` to override detection on a new installation. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-host --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
 
 ## Installation requirements
 
@@ -26,6 +41,53 @@ Networkless baseline candidate (must be tested against installed Engine/firewall
 ```
 Prevent package installation from starting Docker with default bridge settings before config is applied. Preserve pre-existing service startup policy and host forwarding. Do not disable host networking, or delete arbitrary bridges/firewall rules. Networkless is a supported usage constraint, not a security sandbox preventing root from issuing conflicting Docker commands. Do not promise arbitrary builds; networkless prebuilt app runtime only.
 
+## Adopt existing Docker
+
+The same regular install command handles fresh hosts, installs provisioned by the old gist, and hosts running Debian’s Docker packages. Use `--dry-run` to see which path the installer detects.
+
+When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. The host installer reuses or creates `docker-internal` without changing existing attachments or Compose files.
+
+On an already-running official installation, new daemon defaults are staged for the next scheduled restart by default. Doctor reports the pending change until Docker starts a new invocation. Use `--allow-restart` during a maintenance window to activate settings now. A daemon restart can disrupt containers and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
+
+When Debian’s `docker.io` and `docker-cli` packages are present, the installer plans to replace them with Docker’s official packages. Confirm the restart at the prompt. For unattended runs, approve downtime in the install command.
+
+```bash
+sudo ./install.sh --allow-restart
+```
+
+The preview lists the intended package replacement. During apply, Docker Kit refreshes package metadata and simulates the exact APT transaction before removing installed packages. The transaction selects Docker’s stable packages and refuses additional removals or changes to other installed package versions. This path requires downtime. Docker Kit records the active Docker storage path and image store and checks both after the upgrade. It supports the legacy `overlay2` and containerd `overlayfs` stores. Review application restart policies and have a recovery snapshot or backup before a package replacement. Containers, images, volumes, config, and Compose files remain on disk throughout the transaction. A custom daemon command line, ambiguous package or repository setup, or incompatible storage configuration requires administrator review.
+
+## Repair and uninstall
+
+```bash
+sudo docker-host doctor
+sudo docker-host repair --dry-run
+sudo docker-host repair --allow-restart
+sudo docker-host uninstall --dry-run
+sudo docker-host uninstall --yes
+```
+
+Doctor exits nonzero on the first actionable problem. Repair reconciles tracked daemon defaults and recreates a missing regular bridge. Use `--defer-restart` to stage changed daemon settings. Repair preserves unrelated keys and reports conflicts in administrator-owned values.
+
+Uninstall stops Docker and removes the official Docker packages, including on adopted hosts. It removes the toolkit command and its active management state. Docker and containerd data, `/opt` stacks, daemon settings, repository configuration, and original configuration backups are retained for recovery. Uninstall does not downgrade or reinstall previous packages.
+
+## Recover from a failed run
+
+- Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the bootstrap with the original profile after correcting the problem.
+- If installation stopped after writing a first-start guard, leave the toolkit’s systemd drop-ins in place until the retry has validated and published the daemon config. They keep package or boot activation from starting Docker with the wrong profile. A failed package transaction may need administrator recovery before retrying. For replacement, check `dpkg --audit` and review the package transaction before using native APT recovery commands.
+- Adoption backs up the original legacy source to `/var/lib/docker-kit/host/docker.list.original` before conversion. If interrupted in between, rerunning uses that backup to finish the conversion. A backup of an existing changed daemon config is stored as `daemon.json.original` in the same directory.
+- Replacement retains the previous storage settings and checks the active store on the new daemon. If it reports a mismatch, inspect the recorded and active paths before recreating workloads. Recover using the host snapshot or the original configuration and matching packages.
+
 ## Acceptance
 
-Disposable Debian 13 VM: clean install and repeat, existing config adoption/refusal, doctor drift, repair, uninstall preservation, Compose smoke test and pull. Networkless: capture before/after links/routes/forwarding/firewall/NAT; no Docker-created bridges/rules or forwarding changes; host-mode app works, no accidental default networks; confirm before declaring PVE/LMDE supported. Test Docker daemon down and package failures. Explicit profile migration may be deferred; refuse unsafe transitions. Doctor can later report toolkit config, cron, missing mounts, stack conventions, backup/update status without rewriting application files.
+Disposable Debian 13 VM: clean install and repeat, adopt a running gist-style installation and repeat, confirm preview is read-only, check package and workload preservation through adoption and uninstall, and test interrupted adoption and refusal of ambiguous legacy configurations. See the [Milestone 1 acceptance matrix](milestone-0.md#milestone-1-acceptance) for the adoption fixtures. Also test doctor drift, repair, daemon down, package failures, Compose smoke test and pull. Networkless: capture before/after links/routes/forwarding/firewall/NAT; no Docker-created bridges/rules or forwarding changes; host-mode app works, no accidental default networks; confirm before declaring PVE/LMDE supported. Explicit profile migration may be deferred; refuse unsafe transitions. Doctor can later report toolkit config, cron, missing mounts, stack conventions, backup/update status without rewriting application files.
+
+Run `sudo tests/host-vm.sh --disposable-vm CASE` from a checkout in a separate disposable Debian 13 VM for each case. Use `regular`, `networkless`, `adopt`, or `replace` to test installation through uninstall. Install the host prerequisites and `iptables` and `nftables`, and allow registry access for the BusyBox probe image. Use `profiles` on a clean console-only VM to test simulated Proxmox APT sources, display manager and login sessions, interactive selection, and unattended refusal with dry runs.
+
+Milestone 1 was tested on Debian 13.8 amd64 VMs with Docker Engine 29.10.2, Compose 5.8.1, and the default Docker iptables backend. All four smoke cases passed. The two takeover cases were rerun with automatic detection, including plugin installation without daemon restart and interactive approval of package replacement. Package replacement upgraded Debian Docker 26.1.5 while preserving the legacy `overlay2` store and test workloads. Additional checks covered a networkless reboot with forwarding enabled, refusal to remove an unrelated APT dependent, recovery from a failed APT update and a staged interruption of legacy source conversion, retry after a conflicting subnet, and doctor with the daemon down. Derivatives, other architectures, native nftables, and replacement of a Debian installation using the containerd image store were outside this run.
+
+A separate test on a disposable Proxmox VE 9.3.1 amd64 VM running `7.0.14-33-pve` verified that `sudo ./install.sh` selected networkless without flags. Before and after installation and container smoke tests, the VM had the same `vmbr0` bridge and port, routes, Proxmox-managed firewall rules, independent nftables rules, and IPv4 and IPv6 forwarding settings. IPv4 forwarding started and stayed enabled, while IPv6 forwarding started and stayed disabled. Docker reported only the `host` and `none` networks, and both worked with a pulled image. This run used Proxmox’s `pve-firewall` service and an independent nftables test table.
+
+A disposable Debian 13.8 amd64 desktop VM using XFCE 4.20, LightDM, and X.Org was tested from two independent clones of the same Docker-free snapshot. Running `sudo ./install.sh` from a graphical terminal displayed the profile prompt in both clones. Selecting regular created `docker-internal` and ran a container on it. Selecting networkless left the links, routes, firewall rules, and forwarding settings unchanged and ran containers in both `host` and `none` modes. Doctor passed and the XFCE session remained active in both clones.
+
+The same test passed on Debian 13.8 amd64 with Sway 1.10.1 and a native Wayland terminal. Both clones used the same Docker-free snapshot. Logind reported an active local Wayland session, and the generic `display-manager.service` unit was absent. The installer displayed the profile prompt in both clones. Regular created `docker-internal`, and networkless preserved links, routes, firewall rules, and forwarding. Each profile ran test containers, and doctor passed in both.
