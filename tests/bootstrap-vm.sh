@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -115,8 +115,7 @@ after_packages=$(package_status)
 [[ $(package_status) == "$after_packages" ]]
 if grep -Fq 'Installing missing Docker Kit prerequisites' "$work/repeat"; then exit 1; fi
 
-# Publish a changed archive on a VM with commands from an older bootstrap.
-rm -r -- /var/lib/docker-kit/tools
+# Publish a changed archive after the bootstrap has recorded the installed commands.
 printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-host"
 printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-cleanup"
 tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main/bin

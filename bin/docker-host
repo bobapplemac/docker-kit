@@ -3,7 +3,7 @@
 # File:        bin/docker-host
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Install, inspect, repair, and uninstall Docker on Debian hosts.
 # SPDX-License-Identifier: 0BSD
@@ -62,6 +62,8 @@ Proxmox VE defaults to networkless, desktops prompt for a profile, and headless
 Debian defaults to regular. Unattended desktop installs require --profile.
 Regular install automatically adopts official Docker packages or replaces Debian
 Docker packages. Networkless requires a clean host.
+Interactive installs prompt before restarting a running Docker service to
+apply daemon settings. The default answer is to defer the restart.
 HELP
 }
 
@@ -448,8 +450,19 @@ need_restart() {
 }
 
 require_restart_choice() {
+    local answer
+    if (( allow_restart || defer_restart )); then return 0; fi
+    if [[ $operation == install && -t 0 ]] && active && need_restart; then
+        note 'Restarting Docker may interrupt running containers.'
+        read -r -p 'Restart Docker now to apply daemon settings? [y/N] ' answer || answer=
+        case ${answer,,} in
+            y|yes) allow_restart=1 ;;
+            *) defer_restart=1 ;;
+        esac
+        return 0
+    fi
     if [[ $operation == install && $kind == adopted ]]; then return 0; fi
-    if (( daemon_change )) && active && (( ! allow_restart && ! defer_restart )); then
+    if (( daemon_change )) && active; then
         die 'Approve activation with --allow-restart or stage it with --defer-restart.'
     fi
 }
@@ -933,7 +946,8 @@ else
 fi
 if (( daemon_change )); then note "Set managed daemon defaults in $daemon."; fi
 if need_restart; then
-    if [[ $operation == install && $kind == adopted && $allow_restart == 0 ]]; then
+    if (( defer_restart )) ||
+        [[ $operation == install && $kind == adopted && $allow_restart == 0 && ! -t 0 ]]; then
         note 'Stage daemon settings for the next planned Docker restart.'
     else
         note 'Activating these settings requires restarting Docker and may interrupt running containers.'
@@ -995,6 +1009,7 @@ clear_guard
 
 if pending_restart; then
     if (( allow_restart )); then
+        note 'Restarting Docker to apply daemon settings.'
         checksum "$daemon" | atomic_write "$state/daemon-target" 0600
         timeout 120 systemctl restart docker.service ||
             die 'Docker restart failed. Inspect the journal, then retry the operation.'

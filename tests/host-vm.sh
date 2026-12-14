@@ -3,7 +3,7 @@
 # File:        tests/host-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Verify Docker host profiles, takeover, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
@@ -244,20 +244,31 @@ COMPOSE
         dpkg -r docker-buildx-plugin
         invocation=$(systemctl show docker.service -p InvocationID --value)
         version=$(dpkg-query -W -f='${Version}' docker-ce)
-        plan=$(install_host --dry-run)
+        plan=$(script -qec './install.sh --dry-run' /dev/null </dev/null)
         grep -F 'Keep official Docker packages at their installed versions.' <<< "$plan"
         grep -F 'Install missing docker-buildx-plugin.' <<< "$plan"
-        [[ -f /etc/apt/sources.list.d/docker.list && ! -e $state ]]
+        if grep -Fq 'Restart Docker now' <<< "$plan"; then exit 1; fi
+        [[ -f /etc/apt/sources.list.d/docker.list && ! -e $state && ! -e /etc/docker/daemon.json ]]
         reject ./install.sh --profile networkless --dry-run
-        install_host
+        output=$(printf '\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
+        grep -F 'Daemon defaults are staged.' <<< "$output"
         [[ $(dpkg-query -W -f='${db:Status-Status}' docker-buildx-plugin) == installed ]]
         reject "$entry" doctor
-        install_host
+        output=$("$entry" install </dev/null)
+        if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
+        output=$(script -qec '/usr/local/sbin/docker-host install --defer-restart' /dev/null </dev/null)
+        if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(dpkg-query -W -f='${Version}' docker-ce) == "$version" ]]
         check_workloads
-        "$entry" repair --allow-restart
+        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-host install' /dev/null)
+        grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
+        grep -F 'Restarting Docker to apply daemon settings.' <<< "$output"
+        [[ $(systemctl show docker.service -p InvocationID --value) != "$invocation" ]]
         "$entry" doctor
+        output=$(script -qec '/usr/local/sbin/docker-host install' /dev/null </dev/null)
+        if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         check_workloads
         ;;
     replace)
