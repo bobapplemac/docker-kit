@@ -6,17 +6,29 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-kit`](bin/docker-kit) | `r4` | Rename `docker-host` to `docker-kit` and add Compose validation for checkouts and Docker hosts. |
+| [`bin/docker-backup`](bin/docker-backup) | `r4` | Share project, storage, and deployed mount checks with the Compose validator. |
+| [`bin/docker-restore`](bin/docker-restore) | `r2` | Use the shared project and storage checks on staged Compose files. |
+| [`bin/docker-monitor`](bin/docker-monitor) | `r5` | Share model validation and report standards warnings separately from health. |
+| [`install.sh`](install.sh) | `r8` | Install docker-kit and retire recognized copies of docker-host without reconfiguring Docker. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r7` | Exercise bootstrap and update through the renamed command. |
+| [`tests/host-vm.sh`](tests/host-vm.sh) | `r3` | Test host management through the renamed command. |
+| [`tests/monitor-vm.sh`](tests/monitor-vm.sh) | `r2` | Verify that validation warnings leave health and Kuma status independent. |
+| [`tests/validate-vm.sh`](tests/validate-vm.sh) | `r1` | Exercise Compose validation, deployed inventory, mount drift, and backup preflight. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`install.sh`](install.sh) | `r7` | Report each installed or updated script with its revision and identify already-current runs. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r6` | Verify update summaries for changed, missing, and already-current scripts. |
 
 | Script | Revision | Change |
 | --- | --- | --- |
-| [`bin/docker-host`](bin/docker-host) | `r3` | Add a read-only update check and a command to refresh Docker Kit from one snapshot of main. |
+| [`bin/docker-host`](https://github.com/bobapplemac/docker-kit/blob/eaea95c/bin/docker-host) | `r3` | Add a read-only update check and a command to refresh Docker Kit from one snapshot of main. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r5` | Verify script comparison, one-archive self-update, and failed-update recovery. |
 
 | Script | Revision | Change |
 | --- | --- | --- |
-| [`bin/docker-host`](bin/docker-host) | `r2` | Ask whether to restart Docker during interactive installs with daemon settings ready to apply. |
+| [`bin/docker-host`](https://github.com/bobapplemac/docker-kit/blob/f2c0e96/bin/docker-host) | `r2` | Ask whether to restart Docker during interactive installs with daemon settings ready to apply. |
 | [`tests/host-vm.sh`](tests/host-vm.sh) | `r2` | Verify the restart prompt, deferred settings, and activation after approval on an adopted host. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r4` | Test refreshing a command from its recorded revision as the toolkit gains new script revisions. |
 
@@ -74,7 +86,7 @@ Started revision tracking and added author, repository, and modification date to
 | Script | Revision |
 | --- | --- |
 | [`install.sh`](install.sh) | `r1` |
-| [`bin/docker-host`](bin/docker-host) | `r1` |
+| [`bin/docker-host`](https://github.com/bobapplemac/docker-kit/blob/4531c9f/bin/docker-host) | `r1` |
 | [`bin/docker-cleanup`](bin/docker-cleanup) | `r1` |
 | [`tests/host-vm.sh`](tests/host-vm.sh) | `r1` |
 | [`tests/cleanup-vm.sh`](tests/cleanup-vm.sh) | `r1` |

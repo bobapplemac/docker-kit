@@ -3,7 +3,7 @@
 # File:        bin/docker-restore
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Safely stage and restore a local Docker Compose stack archive.
 # SPDX-License-Identifier: 0BSD
@@ -218,14 +218,12 @@ for command in docker jq; do
 done
 
 timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-    --file "$source/compose.yaml" --profile '*' config --format json > "$work/compose.json" 2>/dev/null ||
+    --file "$source/compose.yaml" --profile '*' config --no-env-resolution --format json > "$work/compose.json" 2>/dev/null ||
     die 'Cannot render staged compose.yaml in an isolated network namespace. Check it locally.'
-jq -e --arg stack "$stack" '
-    .name == $stack and (.services | type == "object" and length > 0) and
-    all(.services[];
-        ((.volumes_from // []) | length == 0) and
-        all(.volumes[]?; .type == "bind" or .type == "tmpfs"))
-' "$work/compose.json" >/dev/null || die 'Compose project name must match the stack and storage must use bind mounts or tmpfs.'
+validator=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/docker-kit
+[[ -x $validator ]] || die 'Install docker-kit alongside docker-restore.'
+"$validator" validate-model staged-storage "$stack" "$work/compose.json" "$source" > "$work/findings" ||
+    die 'Compose project name must match the stack, storage must use bind mounts or tmpfs, and inputs must be under the stack.'
 
 if (( ! no_start )); then
     for mount in "${mounts[@]}"; do

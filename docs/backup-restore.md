@@ -3,7 +3,7 @@
 Docker Kit backs up one native Compose project under `/opt/<stack>` as an ordinary `tar.gz` with a SHA-256 sidecar. Install the commands with the [Quick Start](../README.md#quick-start) or from a checkout.
 
 ```bash
-sudo install -m 0755 -t /usr/local/sbin bin/docker-backup bin/docker-restore
+sudo install -m 0755 -t /usr/local/sbin bin/docker-kit bin/docker-backup bin/docker-restore
 ```
 
 Use Debian 13 with Bash, Python 3, GNU tar and coreutils, `jq`, `util-linux` (including `unshare` with network namespace access), and the Docker Compose plugin. Restore of archives with ACLs also uses `setfacl` from the `acl` package. Run as root to read the stack and preserve numeric ownership. Compose must be in a regular `compose.yaml`, with the project name matching the stack directory.
@@ -18,6 +18,8 @@ sudo docker-backup my-stack
 The default destination is `/var/backups/docker/<stack>/`. The archive filename is `<host>_<stack>_<UTC timestamp>.tar.gz`. Use `--destination /path/to/backups` to write directly into another directory. To restore or upload an existing backup under the previous `/var/backups/docker/<host>/<stack>/` default, use its original file path. The archive and sidecar are root-only. Store both on trusted storage because the archive can contain secrets, including `.env`. A checksum detects corruption. Use a trusted source to establish authenticity.
 
 Backup estimates space, checks the Compose bind sources, and stops the exact containers running at the start, including active replicas. It restarts those same containers after writing the archive. Intentionally stopped containers and stopped stacks remain stopped. No containers are recreated. After restart, the command verifies the archive and publishes the checksummed result. Expect service downtime while the files are archived. The commands lock out concurrent Docker Kit backup and restore operations. Keep native Compose changes and any other writers idle throughout the operation.
+
+Backup and restore use the same project and storage rules as `docker-kit validate`. Backup also checks that deployed bind mounts match the current Compose configuration. Use [host validation](host.md#validate-compose-stacks) to see rule IDs and affected services or paths before preparing a backup.
 
 Use `--require-mount /mnt/storage` for each expected filesystem mount, even if that directory also exists on the root filesystem. Repeat the option for multiple mounts. Backup checks these before and after stopping the stack. It can detect a missing symlink target or bind source automatically, but it needs the mount argument to distinguish an unmounted directory from a mounted filesystem.
 

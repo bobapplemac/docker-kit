@@ -3,7 +3,7 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r4
+# Revision:    r5
 # Modified:    2026-12-14
 # Description: Report Compose health and image updates, with optional alerts.
 # SPDX-License-Identifier: 0BSD
@@ -718,6 +718,9 @@ issue() {
 }
 # Combine current Compose files, remembered projects and explicit expectations.
 shopt -s nullglob
+validator=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/docker-kit
+[[ -x $validator ]] || die 'Install docker-kit alongside docker-monitor.'
+: > "$work/validation"
 {
     for compose_file in /opt/*/compose.yaml; do
         directory=${compose_file%/*}
@@ -744,8 +747,12 @@ while IFS= read -r stack; do
         issue "$stack" 'cannot render compose.yaml'
         continue
     fi
+    if ! "$validator" validate-model monitor "$stack" "$work/compose.json" >> "$work/validation"; then
+        issue "$stack" 'invalid Compose project name or service definitions'
+        continue
+    fi
     if ! jq -ce --arg stack "$stack" '
-        select(.name == $stack) | (.services // {}) | to_entries |
+        .services | to_entries |
         map({key:.key, value:(.value.scale // .value.deploy.replicas // 1)}) |
         select(all(.[]; (.key | test("^[A-Za-z0-9_.-]+$")) and
                          (.value | type == "number" and floor == . and . >= 0))) |
@@ -875,6 +882,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
 ' > "$work/report.json"
 
 jq -r '"Host: \(.host.status | ascii_upcase) | \(.host.message)"' "$work/report.json"
+jq -r 'select(.status == "WARN") | "WARN \(.rule) \(.stack)/\(.service) | \(.message)"' "$work/validation"
 failed=0
 jq -e '.host.status == "up"' "$work/report.json" >/dev/null || failed=1
 if [[ $mode == status ]]; then

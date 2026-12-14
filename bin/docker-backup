@@ -3,7 +3,7 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-14
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
@@ -198,6 +198,8 @@ done
 source=/opt/$stack
 [[ $(realpath -e -- "$source") == "$source" && -d $source && -f $source/compose.yaml && ! -L $source/compose.yaml ]] ||
     die "Expected a real stack directory with a regular compose.yaml at $source."
+validator=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/docker-kit
+[[ -x $validator ]] || die 'Install docker-kit alongside docker-backup.'
 exec {lock_fd}</opt
 flock -xn "$lock_fd" || die 'Another Docker Kit backup or restore is running.'
 
@@ -255,14 +257,15 @@ security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'Th
 jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
 # Render without network access. Keep interpolated values and Compose errors private.
 timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-    --file "$source/compose.yaml" --profile '*' config --format json > "$work/compose.json" 2>/dev/null ||
+    --file "$source/compose.yaml" --profile '*' config --no-env-resolution --format json > "$work/compose.json" 2>/dev/null ||
     die 'Cannot render compose.yaml in an isolated network namespace. Check the configuration locally.'
-jq -e --arg stack "$stack" '
-    .name == $stack and (.services | type == "object" and length > 0) and
-    all(.services[];
-        ((.volumes_from // []) | length == 0) and
-        all(.volumes[]?; .type == "bind" or .type == "tmpfs"))
-' "$work/compose.json" >/dev/null || die 'Compose project name must match the stack and storage must use bind mounts or tmpfs.'
+"$validator" validate-model storage "$stack" "$work/compose.json" "$source" > "$work/findings" ||
+    die 'Compose project name must match the stack, storage must use bind mounts or tmpfs, and inputs must be under the stack. See docker-kit validate for details.'
+if jq -e 'any(.services[]; ((.env_file // []) | length) > 0)' "$work/compose.json" >/dev/null; then
+    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
+        --file "$source/compose.yaml" --profile '*' config --quiet >/dev/null 2>&1 ||
+        die 'Cannot resolve Compose environment files. Check the configuration locally.'
+fi
 
 # Check both the declared paths and the mounts of existing containers.
 jq -j '.services[].volumes[]? | select(.type == "bind") | .source, "\u0000"' "$work/compose.json" > "$work/binds"
@@ -271,12 +274,10 @@ ids=$(docker_local 30 container ls --all --no-trunc --filter "label=com.docker.c
 if [[ -n $ids ]]; then
     mapfile -t containers <<< "$ids"
     docker_local 30 container inspect "${containers[@]}" > "$work/containers.json" || die 'Cannot inspect project containers.'
-    jq -e --arg source "$source" '
-        all(.[]; .Config.Labels["com.docker.compose.project.working_dir"] == $source and
-                 .Config.Labels["com.docker.compose.project.config_files"] == ($source + "/compose.yaml") and
-                 (.State.Status == "running" or .State.Status == "exited" or .State.Status == "created") and
-                 all(.Mounts[]; .Type == "bind" or .Type == "tmpfs"))
-    ' "$work/containers.json" >/dev/null || die 'A project container has unsupported storage, configuration files, or runtime state.'
+    "$validator" validate-model runtime "$stack" "$work/compose.json" "$source" "$work/containers.json" > "$work/findings" ||
+        die 'Deployed containers differ from Compose or have unsupported storage. See docker-kit validate --host for details.'
+    jq -e 'all(.[]; .State.Status == "running" or .State.Status == "exited" or .State.Status == "created")' \
+        "$work/containers.json" >/dev/null || die 'A project container has an unsupported runtime state.'
     jq -j '.[].Mounts[] | select(.Type == "bind") | .Source, "\u0000"' "$work/containers.json" >> "$work/binds"
     jq -r '.[] | select(.State.Status == "running") | .Id' "$work/containers.json" > "$work/running"
     mapfile -t running < "$work/running"

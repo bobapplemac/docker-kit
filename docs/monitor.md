@@ -5,9 +5,11 @@
 Install with the [Quick Start](../README.md#quick-start) or from a checkout.
 
 ```bash
-sudo install -m 0755 bin/docker-monitor /usr/local/sbin/docker-monitor
+sudo install -m 0755 -t /usr/local/sbin bin/docker-kit bin/docker-monitor
 sudo docker-monitor status
 ```
+
+Health and status use the shared Compose model checks in `docker-kit`. Validation warnings appear in the local report and do not affect service health or Kuma status. Use [host validation](host.md#validate-compose-stacks) to review stack layout and storage.
 
 ## Expected services
 

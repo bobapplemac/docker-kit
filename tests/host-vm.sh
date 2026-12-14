@@ -3,7 +3,7 @@
 # File:        tests/host-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
+# Revision:    r3
 # Modified:    2026-12-14
 # Description: Verify Docker host profiles, takeover, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
@@ -21,7 +21,7 @@ root=$(mktemp -d)
 trap 'rm -r -- "$root"' EXIT
 profile_args=()
 if [[ $kind == networkless ]]; then profile_args=(--profile networkless); fi
-entry=/usr/local/sbin/docker-host
+entry=/usr/local/sbin/docker-kit
 state=/var/lib/docker-kit/host
 image=busybox:1.37
 
@@ -257,17 +257,17 @@ COMPOSE
         reject "$entry" doctor
         output=$("$entry" install </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
-        output=$(script -qec '/usr/local/sbin/docker-host install --defer-restart' /dev/null </dev/null)
+        output=$(script -qec '/usr/local/sbin/docker-kit install --defer-restart' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(dpkg-query -W -f='${Version}' docker-ce) == "$version" ]]
         check_workloads
-        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-host install' /dev/null)
+        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-kit install' /dev/null)
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Restarting Docker to apply daemon settings.' <<< "$output"
         [[ $(systemctl show docker.service -p InvocationID --value) != "$invocation" ]]
         "$entry" doctor
-        output=$(script -qec '/usr/local/sbin/docker-host install' /dev/null </dev/null)
+        output=$(script -qec '/usr/local/sbin/docker-kit install' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         check_workloads
         ;;

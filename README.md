@@ -10,13 +10,13 @@ With Bash, curl, CA certificates and sudo (or a root shell), stream the installe
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
 
-The bootstrap installs any missing Toolkit prerequisites, including `jq`, then installs the five Docker Kit commands in `/usr/local/sbin`. Use `sudo docker-host install --dry-run` to preview the Docker configuration, or run the install directly.
+The bootstrap installs any missing Toolkit prerequisites, including `jq`, then installs the five Docker Kit commands in `/usr/local/sbin`. Use `sudo docker-kit install --dry-run` to preview the Docker configuration, or run the install directly.
 
 ```bash
-sudo docker-host install
+sudo docker-kit install
 ```
 
-Use `/usr/local/sbin/docker-host update --check` to compare installed scripts with `main` and `sudo docker-host update` to refresh them without reconfiguring or restarting Docker. If you edited an installed command, the updater stops and tells you which file to review. If your installed `docker-host` predates the update command, rerun the quick-start bootstrap once.
+Use `/usr/local/sbin/docker-kit update --check` to compare installed scripts with `main` and `sudo docker-kit update` to refresh them without reconfiguring or restarting Docker. If you edited an installed command, the updater stops and tells you which file to review. If you still have `docker-host`, rerun the quick-start bootstrap once to switch to `docker-kit`.
 
 To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
 
@@ -24,11 +24,21 @@ To inspect the scripts or test them from a local checkout, clone `main` and run 
 git clone --branch main https://github.com/bobapplemac/docker-kit.git
 cd docker-kit
 sudo ./install.sh --tools-only
-sudo docker-host install --dry-run
-sudo docker-host install
+sudo docker-kit install --dry-run
+sudo docker-kit install
 ```
 
 To refresh from a checkout, run `git pull --ff-only` and `sudo ./install.sh --tools-only`.
+
+## Validate Compose stacks
+
+```bash
+docker-kit validate ./compose.yaml
+sudo docker-kit validate --host
+sudo docker-kit validate --host my-stack --format json
+```
+
+Validate a checkout before deployment, or check the live configuration and mounts of running and stopped Compose containers. The validator reports `PASS`, `WARN`, or `FAIL` and exits nonzero for failed checks. [Validation guide](docs/host.md#validate-compose-stacks)
 
 The [host guide](docs/host.md) covers prerequisites, profile selection, Docker adoption, doctor, repair, uninstall, and VM test results. Use [docker-cleanup](docs/cleanup.md) to review and remove unused images and build cache after an upgrade.
 

@@ -3,7 +3,7 @@
 # File:        tests/monitor-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
 # Description: Verify Compose health, scheduled checks, and real Kuma pushes.
 # SPDX-License-Identifier: 0BSD
@@ -132,6 +132,7 @@ services:
     image: kit-monitor-fixture:local
     command: ["/bin/busybox", "sleep", "86400"]
     network_mode: none
+    restart: unless-stopped
     stop_grace_period: 1s
     scale: 2
   init:
@@ -158,6 +159,7 @@ wait_state '{{.State.Status}}' "$job" exited
 monitor status > "$work/status"
 grep -Fq 'starting within grace' "$work/status"
 grep -Fq 'running without healthcheck' "$work/status"
+grep -Fq 'WARN LIFE-001 docker-kit-health-proof/plain' "$work/status"
 grep -Eq '^SKIP .*one-shot completed' "$work/status"
 if grep -Eq 'docker-kit-health-proof/(ignored|flap)' "$work/status"; then exit 1; fi
 [[ ! -e $state ]]
@@ -217,7 +219,11 @@ printf '%s\n' 'COMPOSE_PROFILES=chaos' > "$stack/.env"
 compose up -d --pull never flap
 flap=$(compose ps -aq flap)
 wait_state '{{.State.Status}}' "$flap" restarting
-reject monitor status > "$work/flap"
+# A flapping container can briefly be running when the monitor samples it.
+for _ in {1..10}; do
+    if ! monitor status > "$work/flap" && grep -Fq 'container restarting' "$work/flap"; then break; fi
+    sleep 0.25
+done
 grep -Fq 'container restarting' "$work/flap"
 compose stop flap
 rm -- "$stack/.env"

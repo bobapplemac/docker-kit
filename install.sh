@@ -3,14 +3,14 @@
 # File:        install.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r7
+# Revision:    r8
 # Modified:    2026-12-14
 # Description: Install or refresh Docker Kit commands and configure new hosts.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
-readonly -a toolkit_tools=(docker-host docker-cleanup docker-backup docker-restore docker-monitor)
+readonly -a toolkit_tools=(docker-kit docker-cleanup docker-backup docker-restore docker-monitor)
 readonly kit_state=/var/lib/docker-kit
 
 root_setup() {
@@ -39,7 +39,7 @@ hashes=()
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 lock_setup() {
-    # Share docker-host's lock with toolkit and prerequisite installation.
+    # Share docker-kit's lock with toolkit and prerequisite installation.
     exec {lock_fd}</var/lib
     flock -xn "$lock_fd" || die 'Another Docker Kit installation or host operation is running.'
 }
@@ -89,6 +89,8 @@ legacy_command() {
         docker-host:0c8e2d4f99d99b19ab4feaba6e57978a9383b3e5aa482645590a831479bc7ea3|\
         docker-host:509f5a03b71d214a8b54aec089b5a5f0e3deb80cad5fc0a23763eeaddb85ac4f|\
         docker-host:7b596e1d728845a9e120d8a8224b521229c57624448b4b47142086a12faa0a7a|\
+        docker-host:350bac90e52c14471f25b6d6701489994a049dd4edd362926aedae89462e59ac|\
+        docker-host:21f355f7e6b863628f77dab58ce5eb4ef2b6628602487f9530b9b4220e9048c9|\
         docker-cleanup:359842b841bde3a126a188530dfcdc7b1a65a8111d71c06d91eccbb4451d59ec|\
         docker-cleanup:5330b19199b19626e0e1923d66f4aaaed96bf2edceb2763fa16eb74e4013f4ed|\
         docker-cleanup:83c80bd0c925ee4ec5d7980fce0310dc0db999f49249ee2bf7dbce0d1ae0d739|\
@@ -103,6 +105,21 @@ legacy_command() {
             return 0 ;;
         *) return 1 ;;
     esac
+}
+retire_host_command() {
+    local old=$destination/docker-host record=$tool_state/docker-host.sha256 digest
+    if [[ ! -e $old && ! -L $old ]]; then return 0; fi
+    if [[ ! -L $old && -f $old && $(stat -c '%a:%u:%g' -- "$old") == 755:0:0 ]]; then
+        digest=$(checksum "$old")
+        read_hashes "$record" 2
+        if record_contains "$digest" || legacy_command docker-host "$digest"; then
+            rm -- "$old"
+            rm -f -- "$record"
+            printf '%s\n' 'Replaced the old docker-host command with docker-kit.'
+            return 0
+        fi
+    fi
+    printf 'install.sh: Review the old command at %s. Use docker-kit for host management.\n' "$old" >&2
 }
 record_contains() {
     local hash
@@ -126,7 +143,7 @@ check_destinations() {
             [[ ! -L $target && -f $target && $(stat -c '%a:%u:%g' -- "$target") == 755:0:0 ]] ||
                 die "Review the existing command at $target before retrying."
             current=$(checksum "$target")
-            if [[ $tool == docker-host && -n $host_hash ]]; then
+            if [[ $tool == docker-kit && -n $host_hash ]]; then
                 if [[ $current != "$host_hash" ]] &&
                     ! { record_contains "$current" && record_contains "$host_hash"; }; then
                     die "The managed checksum differs from $target. Review the existing command before retrying."
@@ -149,7 +166,7 @@ publish_tools() {
         current=${installed[$tool]}
         next=${incoming[$tool]}
         record=$tool_state/$tool.sha256
-        if [[ $tool == docker-host && -n $host_hash && -n $current && $host_hash != "$current" ]]; then
+        if [[ $tool == docker-kit && -n $host_hash && -n $current && $host_hash != "$current" ]]; then
             # Finish the previous refresh before recording a new pair.
             write_hashes "$host_record" "$current"
             host_hash=$current
@@ -159,7 +176,7 @@ publish_tools() {
             if [[ -n $current ]]; then old_revision=$(script_revision "$destination/$tool"); fi
             new_revision=$(script_revision "$stage/$tool")
             previous=$current
-            if [[ $tool == docker-host && -n $host_hash ]]; then previous=$host_hash; fi
+            if [[ $tool == docker-kit && -n $host_hash ]]; then previous=$host_hash; fi
             # Recognize both sides of an interrupted executable replacement.
             pending=("$next")
             if [[ -n $previous && $previous != "$next" ]]; then pending+=("$previous"); fi
@@ -169,7 +186,7 @@ publish_tools() {
             else
                 ln -T -- "$stage/$tool" "$destination/$tool"
             fi
-            if [[ $tool == docker-host && -n $host_hash && $host_hash != "$next" ]]; then
+            if [[ $tool == docker-kit && -n $host_hash && $host_hash != "$next" ]]; then
                 write_hashes "$host_record" "$next"
             fi
         fi
@@ -246,8 +263,9 @@ if [[ ! -v lock_fd ]]; then
     check_destinations "$@"
 fi
 publish_tools "$@"
+retire_host_command
 if [[ ! -f $kit_state/host/identity ]]; then
-    printf '%s\n' 'To configure Docker, run:' '  sudo docker-host install'
+    printf '%s\n' 'To configure Docker, run:' '  sudo docker-kit install'
 fi
 ROOT_SETUP
 }
@@ -288,7 +306,7 @@ main() {
     shift
     if [[ -n $script && -f $script ]]; then
         root=$(cd -- "$(dirname -- "$script")" && pwd -P)
-        [[ -x $root/bin/docker-host ]] || root=''
+        [[ -x $root/bin/docker-kit ]] || root=''
     fi
     case ${1:-} in
         --tools-only)
@@ -299,13 +317,13 @@ main() {
             install_tools "$root" ;;
         -h|--help)
             if [[ -n $root ]]; then
-                "$root/bin/docker-host" install --help
+                "$root/bin/docker-kit" install --help
                 printf '\n%s\n' 'Use ./install.sh --tools-only to install or refresh the commands from this checkout.' \
                     'With no arguments, ./install.sh refreshes the commands when Docker Kit is already installed.'
             else
                 printf '%s\n' 'Usage: bash install.sh [--tools-only]' \
                     'Install or refresh the Docker Kit commands and their prerequisites.' \
-                    'To configure Docker for the first time, run sudo docker-host install.' \
+                    'To configure Docker for the first time, run sudo docker-kit install.' \
                     'From a checkout, ./install.sh --help shows the Docker installer options.'
             fi ;;
         *)
@@ -316,15 +334,15 @@ main() {
                 fi
                 for arg; do
                     case $arg in
-                        -h|--help) exec "$root/bin/docker-host" install "$@" ;;
+                        -h|--help) exec "$root/bin/docker-kit" install "$@" ;;
                         --dry-run) action=preview ;;
                     esac
                 done
                 if (( EUID == 0 )); then root_setup "$action"; fi
-                exec "$root/bin/docker-host" install "$@"
+                exec "$root/bin/docker-kit" install "$@"
             fi
             if (( $# )); then
-                printf '%s\n' 'install.sh: Run the bootstrap without arguments, then pass options to sudo docker-host install.' >&2
+                printf '%s\n' 'install.sh: Run the bootstrap without arguments, then pass options to sudo docker-kit install.' >&2
                 exit 2
             fi
             install_tools '' ;;

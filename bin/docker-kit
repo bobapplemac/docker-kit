@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # -----------------------------------------------------------------------------
-# File:        bin/docker-host
+# File:        bin/docker-kit
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-14
-# Description: Manage Docker on Debian hosts and refresh Docker Kit commands.
+# Description: Manage Docker hosts, validate Compose stacks, and refresh Docker Kit.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -20,7 +20,7 @@ source_file=$source_dir/docker.sources
 key=/etc/apt/keyrings/docker.asc
 repo=https://download.docker.com/linux/debian
 daemon=/etc/docker/daemon.json
-entry=/usr/local/sbin/docker-host
+entry=/usr/local/sbin/docker-kit
 block=$state/block-start
 packages=(docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin)
 native_packages=(docker.io docker-cli docker-compose docker-doc docker-buildx containerd runc)
@@ -33,26 +33,31 @@ profile=
 subnet=
 tmp=
 
-die() { printf 'docker-host: %s\n' "$*" >&2; exit 1; }
+die() { printf 'docker-kit: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 
 usage() {
     cat <<'HELP'
 Usage:
   ./install.sh [INSTALL OPTIONS]
-  docker-host install [INSTALL OPTIONS]
-  docker-host update [--check]
-  docker-host doctor
-  docker-host repair [--dry-run] [--allow-restart|--defer-restart]
-  docker-host uninstall [--dry-run] [--yes]
-  docker-host help
-  docker-host COMMAND --help
+  docker-kit install [INSTALL OPTIONS]
+  docker-kit update [--check]
+  docker-kit validate [COMPOSE_FILE] [--project NAME] [--format text|json]
+  docker-kit validate --host [STACK] [--format text|json]
+  docker-kit doctor
+  docker-kit repair [--dry-run] [--allow-restart|--defer-restart]
+  docker-kit uninstall [--dry-run] [--yes]
+  docker-kit help
+  docker-kit COMMAND --help
 
 Options:
   --profile regular|networkless  Select the profile for install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --dry-run                      Preview install, repair, or uninstall without changes.
   --check                        Compare installed Docker Kit scripts with main (update only).
+  --host                         Validate deployed Compose stacks and inspect local containers.
+  --project NAME                 Set the intended project name for checkout validation.
+  --format text|json             Choose validation output (default text).
   --allow-restart                Approve replacement, restart, or recovery (install/repair).
   --defer-restart                Stage settings for a planned restart (install/repair).
                                  Cannot be combined with --allow-restart.
@@ -73,6 +78,303 @@ script_revision() {
     awk 'NR > 10 { exit } /^# Revision:[[:blank:]]+r[1-9][0-9]*[[:blank:]]*$/ { print $3; exit }' "$1"
 }
 
+model_findings() {
+    local policy=$1 project=$2 file=$3
+    jq -c --arg policy "$policy" --arg stack "$project" '
+        def finding($status; $rule; $service; $message):
+            {status:$status,rule:$rule,stack:$stack,service:$service,path:null,message:$message};
+        if .name != $stack or (.services | type != "object" or length == 0) then
+            finding("FAIL";"STACK-001";null;"The Compose project name must match the intended stack and define services.")
+        else
+            .services | to_entries[] | .key as $service | .value |
+            (if $policy != "monitor" then
+                (if ((.volumes_from // []) | length) > 0 then
+                    finding("FAIL";"STORE-001";$service;"Declare storage directly instead of using volumes_from.")
+                 else empty end),
+                (.volumes[]? | select(.type != "bind" and .type != "tmpfs") |
+                    finding("FAIL";"STORE-001";$service;"Use a bind mount or tmpfs at " + (.target // "the volume target") + "."))
+             else empty end),
+            (if $policy != "storage" and (.restart == "always" or .restart == "unless-stopped") and
+                     (.healthcheck == null or .healthcheck.disable == true) then
+                finding("WARN";"LIFE-001";$service;"Compose does not define an active health check. Verify the image supplies one.")
+             else empty end)
+        end
+    ' "$file"
+}
+
+# Backup, restore and monitoring already render their own Compose models. Apply
+# the shared rules to that exact input without invoking Compose a second time.
+validate_model() {
+    local policy=${1:-} project=${2:-} file=${3:-} root=${4:-} inventory=${5:-} findings mode
+    [[ -n $project && -n $file ]] || die 'Expected a validation policy, stack name and Compose model.'
+    case $policy in
+        storage|staged-storage)
+            [[ $# == 4 && $root == /* ]] || die 'Storage validation requires a stack directory.'
+            mode=yes
+            if [[ $policy == staged-storage ]]; then mode=stage; fi
+            findings=$(model_findings storage "$project" "$file" &&
+                input_paths "$file" | check_paths "$project" "$root" "$mode") ||
+                die 'Could not validate the Compose storage model.' ;;
+        monitor)
+            [[ $# == 3 ]] || die 'Expected a stack name and a Compose model for monitoring.'
+            findings=$(model_findings monitor "$project" "$file") || die 'Could not validate the Compose model.' ;;
+        runtime)
+            [[ $# == 5 && $root == /* ]] || die 'Runtime validation requires a stack directory and container inventory.'
+            findings=$(validate_runtime "$project" "$root" "$file" "$inventory") ||
+                die 'Could not validate the deployed Compose model.' ;;
+        *) die 'Unknown validation policy.' ;;
+    esac
+    if [[ -n $findings ]]; then printf '%s\n' "$findings"; fi
+    jq -es 'all(.[]; .status != "FAIL")' <<< "$findings" >/dev/null
+}
+
+validation_finding() {
+    jq -nc --arg status "$1" --arg rule "$2" --arg stack "$3" --arg service "$4" \
+        --arg path "$5" --arg message "$6" \
+        '{status:$status,rule:$rule,stack:$stack,service:($service | select(length > 0) // null),
+          path:($path | select(length > 0) // null),message:$message}'
+}
+
+render_validation_model() {
+    local file=$1
+    local -a isolation=(unshare --net)
+    if (( EUID != 0 )); then isolation=(unshare --user --map-root-user --net); fi
+    timeout -k 1 30 "${isolation[@]}" env -u DOCKER_CONTEXT -u DOCKER_HOST -u COMPOSE_FILE \
+        -u COMPOSE_PROJECT_NAME -u COMPOSE_ENV_FILES -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
+        docker --host unix:///dev/null compose --project-directory "${file%/*}" --file "$file" \
+        --profile '*' config --no-env-resolution --format json
+}
+
+input_paths() {
+    jq -j '
+        ((.services // {}) | to_entries[] | .key as $service | .value.env_file[]? |
+            if type == "string" then [$service,"file",.]
+            elif .required != false then [$service,"file",.path] else empty end),
+        ((.configs[]?, .secrets[]?) | select(.file != null) | ["","file",.file]) |
+        .[] | ., "\u0000"
+    ' "$1"
+}
+
+check_paths() {
+    local project=$1 root=$2 live=$3 service path kind normalized resolved
+    while IFS= read -r -d '' service && IFS= read -r -d '' kind && IFS= read -r -d '' path; do
+        if [[ $path != /* ]]; then path=$root/$path; fi
+        normalized=$(realpath -ms -- "$path") || return 1
+        if [[ $live == stage && $normalized == "/opt/$project/"* ]]; then
+            normalized=$root${normalized#"/opt/$project"}
+        fi
+        case $normalized in
+            "$root"|"$root/"*) ;;
+            /etc/localtime|/run/docker.sock|/var/run/docker.sock|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+                if [[ $kind == bind ]]; then
+                    validation_finding WARN STORE-003 "$project" "$service" "$normalized" \
+                        'Confirm this host resource is intentional and available on a restore host.'
+                else
+                    validation_finding FAIL STORE-002 "$project" "$service" "$normalized" \
+                        'Keep Compose input files under the stack directory.'
+                fi ;;
+            *) validation_finding FAIL STORE-002 "$project" "$service" "$normalized" \
+                   'Use a path under the stack directory. Represent external storage with an in-stack symlink.' ;;
+        esac
+        if [[ $live == stage ]]; then continue; fi
+        if ! resolved=$(realpath -e -- "$normalized" 2>/dev/null); then
+            if [[ $live == yes ]]; then
+                validation_finding FAIL STORE-004 "$project" "$service" "$normalized" 'A required path is unavailable.'
+            else
+                validation_finding WARN STORE-004 "$project" "$service" "$normalized" 'Provision this path before deployment.'
+            fi
+        elif [[ $normalized == "$root/"* && $resolved != "$root" && $resolved != "$root/"* ]]; then
+            validation_finding WARN STORE-004 "$project" "$service" "$normalized" \
+                'Verify the filesystem is mounted and arrange backup coverage for this external symlink target.'
+        fi
+    done
+}
+
+validate_paths() {
+    local project=$1 root=$2 model=$3 live=$4 inventory=$5
+    {
+        jq -j --arg stack "$project" --slurpfile runtime "$inventory" '
+            [
+                ((.services // {}) | to_entries[] | .key as $service | .value.volumes[]? |
+                    select(.type == "bind") | [$service,"bind",.source]),
+                ($runtime[0][] | select(.Config.Labels["com.docker.compose.project"] == $stack) |
+                    (.Config.Labels["com.docker.compose.service"] // "") as $service |
+                    .Mounts[]? | select(.Type == "bind") | [$service,"bind",.Source])
+            ] | unique[] | .[] | ., "\u0000"
+        ' "$model" || return 1
+        input_paths "$model"
+    } | check_paths "$project" "$root" "$live"
+}
+
+validate_runtime() {
+    local project=$1 root=$2 model=$3 inventory=$4
+    jq -c --arg stack "$project" --arg root "$root" --slurpfile model "$model" '
+        def compose_label($key): .Config.Labels["com.docker.compose." + $key];
+        def mount_target($prefix):
+            (.target // .source) as $target |
+            if $target | startswith("/") then $target else $prefix + $target end;
+        def finding($rule; $service; $path; $message):
+            {status:"FAIL",rule:$rule,stack:$stack,service:$service,path:$path,message:$message};
+        .[] | select(compose_label("project") == $stack) | compose_label("service") as $service |
+        (.Name | ltrimstr("/")) as $container |
+        ($model[0].services[$service // ""] // null) as $declared |
+        (if compose_label("project.working_dir") != $root or compose_label("project.config_files") != ($root + "/compose.yaml") then
+            finding("STACK-001";$service;null;"Container " + $container + " was deployed from a different Compose path.")
+         elif $declared == null then
+            finding("STACK-001";$service;null;"Container " + $container + " has no matching service in Compose.")
+         else empty end),
+        (.Mounts[]? | select(.Type != "bind" and .Type != "tmpfs") |
+            finding("STORE-001";$service;.Destination;"Container " + $container + " uses volume storage.")),
+        (.Mounts as $mounts | $declared.volumes[]? | select(.type == "bind") as $bind |
+            select(all($mounts[]?; .Type != "bind" or .Destination != $bind.target or
+                   .Source != $bind.source or .RW != ($bind.read_only != true))) |
+            finding("STORE-002";$service;$bind.target;"Container " + $container + " bind differs from Compose.")),
+        (if $declared != null then
+            [
+                $declared.volumes[]?.target,
+                ($declared.configs[]? | mount_target("/")),
+                ($declared.secrets[]? | mount_target("/run/secrets/"))
+            ] as $targets |
+            .Mounts[]? | select(.Type == "bind" and (.Destination as $target | $targets | index($target) == null)) |
+            finding("STORE-002";$service;.Destination;"Container " + $container + " has a bind missing from Compose.")
+         else empty end)
+    ' "$inventory"
+}
+
+validate_project() {
+    local project=$1 file=$2 mode=$3 inventory=$4 model=$5 rows=$6 profile=$7
+    local root=${file%/*}
+    if [[ ! -f $file || -L $file || ( $mode == yes && $(realpath -e -- "$root") != "$root" ) ]]; then
+        validation_finding FAIL STACK-001 "$project" '' "$file" 'Expected a regular Compose file in the stack directory.' >> "$rows"
+        if [[ $mode == yes ]]; then
+            jq -c --arg stack "$project" --arg expected "$file" '
+                [.[] | .Config.Labels | select(.["com.docker.compose.project"] == $stack) |
+                    .["com.docker.compose.project.config_files"] | strings | select(. != "" and . != $expected)] |
+                unique[] | {status:"FAIL",rule:"STACK-001",stack:$stack,service:null,path:.,
+                            message:"Deployed outside the canonical Compose path."}
+            ' "$inventory" >> "$rows"
+        fi
+        return
+    fi
+    if ! render_validation_model "$file" > "$model" 2>/dev/null; then
+        validation_finding FAIL STACK-001 "$project" '' "$file" \
+            'Cannot render Compose offline. Check the file, required environment, and network namespace support.' >> "$rows"
+        return
+    fi
+    model_findings all "$project" "$model" >> "$rows"
+    validate_paths "$project" "$root" "$model" "$mode" "$inventory" >> "$rows"
+    if [[ $mode == yes ]]; then validate_runtime "$project" "$root" "$model" "$inventory" >> "$rows"; fi
+    if [[ $profile == networkless ]]; then
+        jq -c --arg stack "$project" '
+            (.services // {}) | to_entries[] | select((.value.network_mode != "host" and .value.network_mode != "none") or
+                ((.value.ports // []) | length) > 0) |
+            {status:"FAIL",rule:"NET-005",stack:$stack,service:.key,path:null,
+             message:"Networkless hosts require host or none networking with no published ports."}
+        ' "$model" >> "$rows"
+    else
+        jq -c --arg stack "$project" '
+            [(.networks // {}) | to_entries[] | select(.value.external == true and .value.name == "docker-internal") | .key] as $shared |
+            (.services // {}) | to_entries[] | .key as $service | (.value.networks // {}) | to_entries[] |
+            select(.key as $network | $shared | index($network)) |
+            select(all(.value.aliases[]?;
+                . != ($stack + ".docker.internal") and . != ($stack + "-" + $service + ".docker.internal"))) |
+            {status:"FAIL",rule:"NET-002",stack:$stack,service:$service,path:null,
+             message:"Declare a Docker Kit DNS alias on the shared docker-internal network."}
+        ' "$model" >> "$rows"
+    fi
+    if [[ ! -s $rows ]]; then
+        validation_finding PASS STACK-001 "$project" '' "$file" 'All applicable checks passed.' >> "$rows"
+    fi
+}
+
+validate_stacks() (
+    local mode=no format=text argument='' project='' file path work ids profile='' requirement
+    local -a containers=()
+    unset DOCKER_CONTEXT DOCKER_HOST
+    while (( $# )); do
+        case $1 in
+            -h|--help) usage; return ;;
+            --host) mode=yes ;;
+            --format|--project)
+                [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
+                if [[ $1 == --format ]]; then format=$2; else project=$2; fi
+                shift ;;
+            -*) die 'Unknown validation option. See docker-kit validate --help.' ;;
+            *) [[ -z $argument ]] || die 'Choose one Compose file or stack.'
+                argument=$1 ;;
+        esac
+        shift
+    done
+    [[ $format == text || $format == json ]] || die 'Choose --format text or json.'
+    [[ $mode == no || -z $project ]] || die '--project applies to checkout validation.'
+    for requirement in docker jq unshare; do
+        command -v "$requirement" >/dev/null || die "Install the prerequisite: $requirement."
+    done
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    : > "$work/findings"
+    printf '[]\n' > "$work/inventory"
+    if [[ $mode == no ]]; then
+        file=$(realpath -ms -- "${argument:-compose.yaml}")
+        path=${file%/*}
+        project=${project:-${path##*/}}
+        [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a valid intended stack name with --project.'
+        : > "$work/project"
+        validate_project "$project" "$file" no "$work/inventory" "$work/model" "$work/project" ''
+        cat "$work/project" >> "$work/findings"
+    else
+        [[ -z $argument || $argument =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under /opt.'
+        if ! ids=$(timeout -k 1 15 docker --host unix:///var/run/docker.sock container ls --all --no-trunc \
+            --format '{{.ID}}' 2>/dev/null); then
+            validation_finding FAIL HOST-002 '' '' '' 'Cannot list local Docker containers. Check socket access.' >> "$work/findings"
+        elif [[ -n $ids ]]; then
+            mapfile -t containers <<< "$ids"
+            if ! timeout -k 1 30 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" \
+                > "$work/inspected" 2>/dev/null; then
+                validation_finding FAIL HOST-002 '' '' '' 'Cannot inspect local Docker containers.' >> "$work/findings"
+            else
+                mv -T -- "$work/inspected" "$work/inventory"
+            fi
+        fi
+        if [[ -f $state/identity && -r $state/identity ]]; then profile=$(sed -n '2p' "$state/identity"); fi
+        if [[ -n $argument ]]; then
+            printf '%s\0' "$argument" > "$work/projects"
+        else
+            shopt -s nullglob
+            {
+                for file in /opt/*/compose.yaml; do path=${file%/*}; printf '%s\0' "${path##*/}"; done
+                jq -j '.[].Config.Labels["com.docker.compose.project"] | strings | select(length > 0) | ., "\u0000"' "$work/inventory"
+            } | sort -zu > "$work/projects"
+            jq -c '.[] | select((.Config.Labels["com.docker.compose.project"] // "") == "") |
+                {status:"WARN",rule:"STACK-001",stack:"",service:null,path:null,
+                 message:("Standalone container " + (.Name | ltrimstr("/")) + " is outside Compose stack automation.")}' \
+                "$work/inventory" >> "$work/findings"
+        fi
+        while IFS= read -r -d '' project; do
+            if [[ ! $project =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+                validation_finding FAIL STACK-001 "$project" '' '' 'Invalid stack or Compose project name.' >> "$work/findings"
+                continue
+            fi
+            : > "$work/project"
+            validate_project "$project" "/opt/$project/compose.yaml" yes "$work/inventory" "$work/model" "$work/project" "$profile"
+            cat "$work/project" >> "$work/findings"
+        done < "$work/projects"
+    fi
+    jq -s '{version:1,status:(if any(.[];.status == "FAIL") then "FAIL" elif any(.[];.status == "WARN") then "WARN"
+                            else "PASS" end),findings:.}' "$work/findings" > "$work/report"
+    if [[ $format == json ]]; then
+        cat "$work/report"
+    else
+        jq -r '.findings[] |
+            "\(.status) \(.rule) \([.stack,.service] | map(select(. != null and . != "")) | join("/") | @json)" +
+            (if .path == null then "" else " " + (.path | @json) end) + " | " + .message' "$work/report"
+        jq -r 'if .findings == [] then "No Compose stacks found." else "Validation result \(.status)." end' "$work/report"
+    fi
+    jq -e '.status != "FAIL"' "$work/report" >/dev/null
+)
+
 update_tools() (
     local check_only=0 work listing member tool installed_file current latest status
     local -a tools=()
@@ -81,8 +383,8 @@ update_tools() (
         --help|-h) usage; return ;;
         --check) check_only=1; shift ;;
     esac
-    (( $# == 0 )) || die 'Usage: docker-host update [--check]'
-    (( check_only || EUID == 0 )) || die 'Run sudo docker-host update.'
+    (( $# == 0 )) || die 'Usage: docker-kit update [--check]'
+    (( check_only || EUID == 0 )) || die 'Run sudo docker-kit update.'
     command -v curl >/dev/null || die 'Install the prerequisite: curl.'
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
@@ -106,7 +408,7 @@ update_tools() (
         tools+=("$tool")
         revisions[$tool]=$latest
     done <<< "$listing"
-    [[ -v 'revisions[docker-host]' ]] || die 'The main archive is missing docker-host.'
+    [[ -v 'revisions[docker-kit]' ]] || die 'The main archive is missing docker-kit.'
 
     if (( check_only )); then
         for tool in "${tools[@]}"; do
@@ -133,7 +435,7 @@ update_tools() (
     tar -xOzf "$work/main.tar.gz" -- docker-kit-main/install.sh > "$work/install.sh" ||
         die 'Could not read install.sh from the main archive.'
     [[ -s $work/install.sh ]] || die 'install.sh in the main archive is empty.'
-    chmod 0755 -- "$work/bin/docker-host"
+    chmod 0755 -- "$work/bin/docker-kit"
     bash "$work/install.sh" --tools-only
 )
 
@@ -141,6 +443,8 @@ operation=${1:-help}
 case $operation in
     --help|-h|help) usage; exit 0 ;;
     update) shift; update_tools "$@"; exit ;;
+    validate) shift; validate_stacks "$@"; exit ;;
+    validate-model) shift; validate_model "$@"; exit ;;
     install|doctor|repair|uninstall) shift ;;
     *) usage >&2; die "Unknown operation: $operation" ;;
 esac
@@ -186,9 +490,9 @@ case $arch in amd64|arm64|armhf|ppc64el) ;; *) die "Unsupported Debian architect
 # Lock an existing, root-owned directory. Preview and doctor create no lock file.
 exec {lock_fd}</var/lib
 if (( dry )) || [[ $operation == doctor ]]; then
-    flock -sn "$lock_fd" || die 'Another docker-host operation is running.'
+    flock -sn "$lock_fd" || die 'Another docker-kit operation is running.'
 else
-    flock -xn "$lock_fd" || die 'Another docker-host operation is running.'
+    flock -xn "$lock_fd" || die 'Another docker-kit operation is running.'
 fi
 
 available() { [[ -e $1 || -L $1 ]]; }
@@ -889,7 +1193,7 @@ doctor() {
     done
     pkg_installed docker-buildx-plugin || die 'Buildx is missing.'
     [[ -x $entry && -f $state/entry.sha256 && $(checksum "$entry") == "$(cat "$state/entry.sha256")" ]] ||
-        die 'The installed docker-host command is missing or changed.'
+        die 'The installed docker-kit command is missing or changed.'
     [[ -f $state/complete && ! -f $block ]] || die 'Installation is incomplete. Review and retry the installer.'
     check_unit
     plan_daemon
@@ -1116,4 +1420,4 @@ fi
 
 install_entry
 : > "$state/complete"
-note "Docker Kit $profile profile is configured. Run docker-host doctor to check it."
+note "Docker Kit $profile profile is configured. Run docker-kit doctor to check it."

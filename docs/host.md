@@ -1,4 +1,4 @@
-# Installer and docker-host
+# Installer and docker-kit
 
 ## Starting point
 
@@ -6,17 +6,19 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie with systemd, root access, APT access to the configured Debian repositories, and HTTPS access to Docker’s repository. `install.sh` installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command uses Bash, curl, and CA certificates for the initial download. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
+Use Debian 13 Trixie with systemd, root access, APT access to the configured Debian repositories, and HTTPS access to Docker’s repository. `install.sh` installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command uses Bash, curl, and CA certificates for the initial download. Docker host installation registers `/usr/local/sbin/docker-kit` and keeps root-only management state under `/var/lib/docker-kit/host`.
 
 The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap installs or refreshes the commands from a single `main` archive. From a trusted checkout, `--tools-only` uses local files. Both routes leave Docker packages, daemon configuration, and running containers alone. They reuse identical executables and replace copies that match a recorded checksum. The first refresh also recognizes copies shipped before the bootstrap recorded checksums. Both routes stop before replacing any command if a destination contains unrecognized bytes or a symlink.
 
-A checkout run with no arguments configures Docker on a first run without any Docker Kit commands or state. Later runs with no arguments refresh the commands only. To configure Docker explicitly after a commands-only install, run `sudo docker-host install`. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available.
+A checkout run with no arguments configures Docker on a first run without any Docker Kit commands or state. Later runs with no arguments refresh the commands only. To configure Docker explicitly after a commands-only install, run `sudo docker-kit install`. Host uninstall removes the managed `docker-kit` command. The standalone cleanup, backup, restore, and monitor commands remain available.
+
+If the host still uses `docker-host`, rerun the [Quick Start](../README.md#quick-start) bootstrap to install `docker-kit`. The bootstrap migrates the managed executable checksum and removes recognized copies of `docker-host`. Locally modified copies are flagged for review. Use `docker-kit` in schedules and scripts after the migration. Docker packages, settings, and running containers stay in place.
 
 ```bash
 sudo ./install.sh --tools-only
-sudo docker-host install --dry-run
-sudo docker-host install
-sudo docker-host doctor
+sudo docker-kit install --dry-run
+sudo docker-kit install
+sudo docker-kit doctor
 ```
 
 Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes and self-updates. The streamed install and self-update tests use a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
@@ -30,18 +32,39 @@ When you omit `--profile`, the installer chooses in this order.
 3. A desktop prompts for regular or networkless. A configured systemd display manager or a local X11 or Wayland login counts as a desktop. For unattended desktop installs, supply `--profile`. [systemd display manager unit](https://freedesktop.org/software/systemd/man/latest/systemd.special.html#display-manager.service) · [systemd login session properties](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html)
 4. A console-only Debian host defaults to regular.
 
-Use `--profile regular` or `--profile networkless` to override detection on a new installation. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-host --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
+Use `--profile regular` or `--profile networkless` to override detection on a new installation. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-kit --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
 
 ## Update Docker Kit
 
 ```bash
-/usr/local/sbin/docker-host update --check
-sudo docker-host update
+/usr/local/sbin/docker-kit update --check
+sudo docker-kit update
 ```
 
 Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. The check can run as an ordinary user. The full path works even when `/usr/local/sbin` is absent from the user's `PATH`. The check compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
 
 The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It lists each replaced or newly installed script with its previous and new revision. When no scripts change, it reports that all scripts are already current. The updater uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
+
+## Validate Compose stacks
+
+```bash
+/usr/local/sbin/docker-kit validate ./compose.yaml
+/usr/local/sbin/docker-kit validate ./compose.yaml --project my-stack --format json
+sudo docker-kit validate --host
+sudo docker-kit validate --host my-stack
+```
+
+File validation uses the Compose plugin to render the project offline for all profiles. The checkout can be anywhere. The intended name defaults to the parent directory name. Use `--project` to supply a different intended name and ensure Compose resolves to that name. Rendering needs access to the stack files and a network namespace. Ordinary users need unprivileged user namespaces, and restricted runners need to grant namespace access. Host validation also needs access to the local Docker socket.
+
+Host validation adds the canonical `/opt/<stack>/compose.yaml` check and compares the model with running and stopped containers and their mounts. With no stack specified it also discovers Compose files without containers and flags standalone containers. Inventory can cover deleted containers only through a Compose file that remains on disk. The command runs without changing or stopping projects, and reports rule IDs and affected services or paths.
+
+- **PASS** means the applicable checks succeeded. The current checks cover project identity and layout, volume types, required local inputs, bind mount paths, bind drift, shared-network aliases, and the networkless profile on managed hosts.
+- **WARN** covers host dependencies, external symlink targets, missing checkout paths that must be provisioned, or advice such as declaring a health check. Audit external data separately, especially when a backup preserves the symlink without copying the target.
+- **FAIL** means a requirement was violated or required evidence such as local Docker inventory was unavailable. Examples include named or anonymous data volumes, external file inputs, a missing deployed bind source, and a mount that differs from Compose.
+
+The command exits zero for pass and warn, and nonzero for fail or command errors. `--format json` returns a versioned report with the overall `status` and a `findings` array. Backup and restore use the shared project and storage checks. Backup also compares deployed binds before stopping containers. Monitor reports shared model warnings separately from service health. Review external Compose includes, data in container writable layers, and filesystem mount intent separately. Use a test restore to verify recovery.
+
+Run `sudo tests/validate-vm.sh --disposable-vm` on a disposable regular Debian 13 Docker VM with access to the BusyBox image.
 
 ## Installation requirements
 
@@ -67,7 +90,7 @@ The same regular install command handles fresh hosts, installs provisioned by th
 
 When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. The host installer reuses or creates `docker-internal` without changing existing attachments or Compose files.
 
-When daemon settings require a restart and Docker is running, interactive `docker-host install` asks whether to restart Docker now. Answer yes to apply the settings immediately, including settings staged by an earlier run. Press Enter or answer no to leave the settings staged. An unattended adoption stages them by default. Use `--allow-restart` to approve a restart in advance or `--defer-restart` to stage the settings without a prompt. Doctor reports pending settings until Docker restarts. The restart can interrupt running containers, and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
+When daemon settings require a restart and Docker is running, interactive `docker-kit install` asks whether to restart Docker now. Answer yes to apply the settings immediately, including settings staged by an earlier run. Press Enter or answer no to leave the settings staged. An unattended adoption stages them by default. Use `--allow-restart` to approve a restart in advance or `--defer-restart` to stage the settings without a prompt. Doctor reports pending settings until Docker restarts. The restart can interrupt running containers, and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
 
 When Debian’s `docker.io` and `docker-cli` packages are present, the installer plans to replace them with Docker’s official packages. Confirm the restart at the prompt. For unattended runs, approve downtime in the install command.
 
@@ -80,11 +103,11 @@ The preview lists the intended package replacement. During apply, Docker Kit ref
 ## Repair and uninstall
 
 ```bash
-sudo docker-host doctor
-sudo docker-host repair --dry-run
-sudo docker-host repair --allow-restart
-sudo docker-host uninstall --dry-run
-sudo docker-host uninstall --yes
+sudo docker-kit doctor
+sudo docker-kit repair --dry-run
+sudo docker-kit repair --allow-restart
+sudo docker-kit uninstall --dry-run
+sudo docker-kit uninstall --yes
 ```
 
 Doctor exits nonzero on the first actionable problem. Repair reconciles tracked daemon defaults and recreates a missing regular bridge. Use `--defer-restart` to stage changed daemon settings. Repair preserves unrelated keys and reports conflicts in administrator-owned values.
@@ -93,7 +116,7 @@ Uninstall stops Docker and removes the official Docker packages, including on ad
 
 ## Recover from a failed run
 
-- If a script refresh stops, rerun the bootstrap after resolving the reported error. It records executable checksums under `/var/lib/docker-kit/tools` and can finish an interrupted replacement. If interrupted while replacing `docker-host`, doctor may report a checksum mismatch until the refresh finishes. If the installer reports a locally modified command, back up the file and move it out of `/usr/local/sbin` before retrying.
+- If a script refresh stops, rerun the bootstrap after resolving the reported error. It records executable checksums under `/var/lib/docker-kit/tools` and can finish an interrupted replacement. If interrupted while replacing `docker-kit`, doctor may report a checksum mismatch until the refresh finishes. If the installer reports a locally modified command, back up the file and move it out of `/usr/local/sbin` before retrying.
 - Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the Docker host install with the original profile after correcting the problem.
 - If installation stopped after writing a first-start guard, leave the toolkit’s systemd drop-ins in place until the retry has validated and published the daemon config. They keep package or boot activation from starting Docker with the wrong profile. A failed package transaction may need administrator recovery before retrying. For replacement, check `dpkg --audit` and review the package transaction before using native APT recovery commands.
 - Adoption backs up the original legacy source to `/var/lib/docker-kit/host/docker.list.original` before conversion. If interrupted in between, rerunning uses that backup to finish the conversion. A backup of an existing changed daemon config is stored as `daemon.json.original` in the same directory.

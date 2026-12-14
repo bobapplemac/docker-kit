@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r6
+# Revision:    r7
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -16,7 +16,7 @@ if [[ $# != 1 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt
     exit 2
 fi
 
-tools=(docker-host docker-cleanup docker-backup docker-restore docker-monitor)
+tools=(docker-kit docker-cleanup docker-backup docker-restore docker-monitor)
 packages=(jq iproute2 util-linux curl ca-certificates python3 acl)
 destination=/usr/local/sbin
 work=$(mktemp -d)
@@ -86,7 +86,7 @@ chmod 0755 "$conflict"
 before=$(sha256sum < "$conflict")
 reject ./install.sh --tools-only
 reject bash < install.sh
-[[ $(sha256sum < "$conflict") == "$before" && ! -e $destination/docker-host ]]
+[[ $(sha256sum < "$conflict") == "$before" && ! -e $destination/docker-kit ]]
 [[ $(package_status) == "$before_packages" ]]
 rm -- "$conflict" "$work/downloaded"
 assert_absent
@@ -97,7 +97,7 @@ assert_tools_installed
 for package in "${packages[@]}"; do
     [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$package") == installed ]]
 done
-docker-host install --profile regular --dry-run > "$work/ready-preview"
+docker-kit install --profile regular --dry-run > "$work/ready-preview"
 grep -Fq 'Plan: install' "$work/ready-preview"
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 
@@ -116,11 +116,11 @@ after_packages=$(package_status)
 if grep -Fq 'Installing missing Docker Kit prerequisites' "$work/repeat"; then exit 1; fi
 
 # Publish a changed archive after the bootstrap has recorded the installed commands.
-printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-host"
+printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-kit"
 printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-cleanup"
 tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main/bin
 bash < install.sh
-cmp -- "$work/docker-kit-main/bin/docker-host" "$destination/docker-host"
+cmp -- "$work/docker-kit-main/bin/docker-kit" "$destination/docker-kit"
 cmp -- "$work/docker-kit-main/bin/docker-cleanup" "$destination/docker-cleanup"
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 
@@ -129,7 +129,7 @@ printf '\n# Local edit\n' >> "$destination/docker-cleanup"
 before=$(sha256sum < "$destination/docker-cleanup")
 reject ./install.sh
 [[ $(sha256sum < "$destination/docker-cleanup") == "$before" ]]
-cmp -- "$work/docker-kit-main/bin/docker-host" "$destination/docker-host"
+cmp -- "$work/docker-kit-main/bin/docker-kit" "$destination/docker-kit"
 install -m 0755 -- "$work/docker-kit-main/bin/docker-cleanup" "$destination/docker-cleanup"
 ./install.sh
 assert_tools_installed
@@ -152,36 +152,36 @@ trap 'rm -f -- "$curl_fixture"; rm -rf -- "$work"' EXIT
 
 awk 'NR == 2 {print "touch -- \"$KIT_BOOTSTRAP_FIXTURE/update-installer-ran\""} 1' install.sh \
     > "$work/docker-kit-main/install.sh"
-sed 's/^# Revision:    r[0-9]\+$/# Revision:    r900/' bin/docker-host > "$work/docker-kit-main/bin/docker-host"
+sed 's/^# Revision:    r[0-9]\+$/# Revision:    r900/' bin/docker-kit > "$work/docker-kit-main/bin/docker-kit"
 tar -C "$work" -czf "$work/update.tar.gz" docker-kit-main
 state=/var/lib/docker-kit/tools
 before=$(sha256sum -- "${paths[@]}" "$state"/*.sha256)
-docker-host update --check > "$work/check"
-grep -Eq '^docker-host: r[0-9]+ -> r900 \(differs from main\)$' "$work/check"
+docker-kit update --check > "$work/check"
+grep -Eq '^docker-kit: r[0-9]+ -> r900 \(differs from main\)$' "$work/check"
 grep -Eq '^docker-cleanup: (r[0-9]+) -> \1 \(differs from main\)$' "$work/check"
 grep -Eq '^docker-monitor: (r[0-9]+) -> \1 \(current\)$' "$work/check"
 [[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
 [[ ! -e $work/update-installer-ran ]]
 
 mv -- "$work/update.tar.gz" "$work/held.tar.gz"
-reject docker-host update
+reject docker-kit update
 [[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
 [[ ! -e $work/update-installer-ran ]]
 mv -- "$work/held.tar.gz" "$work/update.tar.gz"
 
 printf '\n# Local edit\n' >> "$conflict"
 before=$(sha256sum -- "${paths[@]}" "$state"/*.sha256)
-reject docker-host update
+reject docker-kit update
 [[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
 install -m 0755 -- bin/docker-cleanup "$conflict"
 rm -- "$destination/docker-restore"
-docker-host update --check > "$work/check"
+docker-kit update --check > "$work/check"
 grep -Eq '^docker-restore: missing -> r[0-9]+ \(missing\)$' "$work/check"
 
 : > "$work/downloads"
-docker-host update > "$work/summary"
+docker-kit update > "$work/summary"
 [[ $(wc -l < "$work/downloads") == 1 && -f $work/update-installer-ran ]]
-grep -Fx "Updated docker-host ($(awk '/^# Revision:/ {print $3}' bin/docker-host) -> r900)." "$work/summary"
+grep -Fx "Updated docker-kit ($(awk '/^# Revision:/ {print $3}' bin/docker-kit) -> r900)." "$work/summary"
 cleanup_revision=$(awk '/^# Revision:/ {print $3}' bin/docker-cleanup)
 grep -Fx "Updated docker-cleanup ($cleanup_revision -> $cleanup_revision, contents changed)." "$work/summary"
 grep -Fx "Installed docker-restore (missing -> $(awk '/^# Revision:/ {print $3}' bin/docker-restore))." "$work/summary"
@@ -189,11 +189,11 @@ grep -Fx "Installed docker-restore (missing -> $(awk '/^# Revision:/ {print $3}'
 if grep -Fq 'already current' "$work/summary"; then exit 1; fi
 for tool in "${tools[@]}"; do cmp -- "$work/docker-kit-main/bin/$tool" "$destination/$tool"; done
 inodes=$(stat -c '%n %i' -- "${paths[@]}")
-docker-host update > "$work/summary"
+docker-kit update > "$work/summary"
 grep -Fx 'All Docker Kit scripts are already current.' "$work/summary"
 if grep -Eq '^(Updated|Installed) ' "$work/summary"; then exit 1; fi
 [[ $(stat -c '%n %i' -- "${paths[@]}") == "$inodes" ]]
-docker-host update --check > "$work/check"
+docker-kit update --check > "$work/check"
 if grep -Evq ' \(current\)$' "$work/check"; then exit 1; fi
 [[ $(wc -l < "$work/check") == "${#tools[@]}" ]]
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
