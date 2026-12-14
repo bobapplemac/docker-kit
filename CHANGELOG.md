@@ -6,6 +6,12 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`install.sh`](install.sh) | `r3` | Install `docker-monitor` through the streamed bootstrap. |
+| [`bin/docker-monitor`](bin/docker-monitor) | `r1` | Check expected Compose services and independently push health to Kuma. |
+| [`tests/monitor-vm.sh`](tests/monitor-vm.sh) | `r1` | Verify health, real Kuma heartbeat delivery, and minute cron in a disposable VM. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-backup`](bin/docker-backup) | `r3` | Default to `/var/backups/docker/<stack>/` and keep the hostname in the filename. |
 | [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r2` | Verify the new default path and that archives in the previous path stay intact. |
 

@@ -1,37 +1,71 @@
 # docker-monitor
 
-One user-facing monitoring command with two independently scheduled modes. No separate docker-updates command. Monitor observes and reports; never pulls, rebuilds, edits or restarts containers. One small config file with independent health and updates sections. No daemon or internal scheduler.
+`docker-monitor health` checks expected Compose services and optionally pushes to Uptime Kuma. `docker-monitor status` shows the same checks without pushing or updating saved expectations. Run them as root on Debian 13 with the Docker CLI, Compose plugin, `jq`, and `util-linux` with network namespace access. Push delivery also uses `curl` and CA certificates.
 
-## Health (first implementation)
+Install with the [Quick Start](../README.md#quick-start) or from a checkout.
 
-`docker-monitor health` runs every minute via cron. `docker-monitor status` provides human-readable status. Use Docker CLI inspection and Compose labels; push to Kuma with curl, bounded timeout and URL-encoded msg/status. Default one pusher for all expected persistent Compose containers on host. Support optional include/exclude by stack, stable stack/service selector, or container name; multiple overlapping pushers permitted. Running with no healthcheck counts as UP (process liveness only); running healthy UP; unhealthy, restarting, paused, dead, unexpected exit or missing expected service DOWN. Starting can have a bounded configurable grace period (suggested 120s); successful one-shot jobs ignored, failed expected jobs handled explicitly. Report Docker or discovery failures as failures, not a healthy empty host.
-
-Do not only inspect `docker ps`: it misses stopped and removed containers. First pass discover `/opt/*/compose.yaml`, render service definitions, correlate Compose labels and expected persistent services. Document profiles, intentionally disabled services, replicas and one-shot handling; allow explicit exclusions. If full expected-state discovery is deferred, make missing-container blind spots explicit and add tests before calling it complete. Previously expected stacks disappearing should not silently become UP; a small expectation file may be added if needed, not a database. No maintenance lock integration with backup: actual downtime is actual downtime. Kuma owns its maintenance windows and tolerance (suggested three-minute timeout for one-minute pushes). Do not pretend planned outages are UP. No suppression in toolkit.
-
-Push status and compact human-readable message; update status is informational only and does not affect health. No arbitrary structured Kuma metadata assumption. Protect push URL/token, avoid logging secrets, verify TLS, handle transport failure with nonzero status. Multiple pushers should be attempted independently. Use flock to avoid overlapping health runs, separate lock from registry mode. No requirement to contact registries during health checks.
-
-Example config (illustrative, schema can be simplified):
-```yaml
-health:
-  enabled: true
-  startup_grace_seconds: 120
-  pushers:
-    - name: docker-host
-      url: "https://kuma.example.com/api/push/REPLACE_ME"
-      include: {all: true}
-      include_updates: true
-    - name: nextcloud-db
-      url: "https://kuma.example.com/api/push/REPLACE_ME_TOO"
-      include:
-        services: [nextcloud/postgres]
-  exclude:
-    stacks: [testing]
-    services: [example/init]
-updates:
-  enabled: false
-  email:
-    enabled: false
+```bash
+sudo install -m 0755 bin/docker-monitor /usr/local/sbin/docker-monitor
+sudo docker-monitor status
 ```
+
+## Expected services
+
+- The monitor renders each canonical `/opt/<stack>/compose.yaml` through Compose in an isolated network namespace. The project name must match its stack directory. It matches containers by project, service, working directory, and Compose file labels, including stopped containers.
+- Services in active Compose profiles are expected. Set `COMPOSE_PROFILES` in the stack's `.env` when the host normally enables profiles. Declare persistent replica counts with `scale` or `deploy.replicas`. An unexpected replica count is DOWN. Declare zero replicas or use a monitor exclusion for deliberately disabled services. [Compose profiles](https://docs.docker.com/compose/how-tos/profiles)
+- A healthy running container is UP. Running without a healthcheck counts as process liveness. A running container in Docker's `starting` health state counts as UP during the configured grace period, measured from its start time. Set `startup_grace_seconds` from 0 to 900. The default is 120. Unhealthy, restarting, paused, dead, stopped, and missing expected containers are DOWN.
+- List one-shot services in `jobs` as `stack/service`. A successful completed job is ignored. A failed or missing expected job is DOWN. Ad hoc `docker compose run` containers and standalone Docker containers are outside the inventory.
+- Health runs remember discovered project names in `/var/lib/docker-kit/monitor/health-expected.json`. A remembered project with a missing Compose file stays DOWN. Use `expected_stacks` for stacks that should exist even on the first run and a stack exclusion to retire a project. A Docker inventory failure is DOWN for all pushers. Compose discovery failures are DOWN within scope. Empty selections report DOWN.
+
+## Configure Kuma pushes
+
+Create a Push monitor in Kuma for each destination. Use its URL through the token and omit the query string. Use HTTPS with a trusted certificate. Plain HTTP is accepted for `127.0.0.1`. The monitor URL-encodes the status and message and requires Kuma's success response. It keeps tokens out of curl arguments and monitor output. [Kuma push API](https://github.com/louislam/uptime-kuma/wiki/Internal-API)
+
+Save `/etc/docker-kit/monitor.json` as a root-owned regular file with mode `0600` or `0400`. Use `--config FILE` to select another file. When the default file is absent, the monitor checks local health without push destinations.
+
+```json
+{
+  "health": {
+    "startup_grace_seconds": 120,
+    "expected_stacks": ["nextcloud"],
+    "jobs": ["nextcloud/init"],
+    "exclude": {"stacks": ["testing"]},
+    "pushers": [
+      {"name": "docker-host", "url": "https://kuma.example.com/api/push/HOST_TOKEN"},
+      {
+        "name": "nextcloud-db",
+        "url": "https://kuma.example.com/api/push/DB_TOKEN",
+        "include": {"services": ["nextcloud/postgres"]}
+      }
+    ]
+  }
+}
+```
+
+Each `include` or `exclude` accepts `stacks`, `services`, and `containers` arrays. Use exact stack names, `stack/service` pairs, and exact Docker container names. An empty or omitted include selects all expected checks. Exclusions take precedence and can apply globally or to a single pusher. Use stable service selectors for scaled services or containers whose names may change. Multiple pushers can cover the same service.
+
+```bash
+sudo docker-monitor status
+sudo docker-monitor health
+```
+
+A failed push is reported by its configured name. Other pushers are still attempted. The commands return nonzero for unhealthy checks, discovery failures, or push failures. Use `status` for container-level details.
+
+## Schedule health checks
+
+With Debian cron installed and running, add this line to a root-owned mode-`0644` file at `/etc/cron.d/docker-kit-health` after verifying a manual run.
+
+```cron
+* * * * * root /usr/local/sbin/docker-monitor health >/dev/null
+```
+
+Start with a three-minute Kuma Push interval for the minute schedule. Discovery and push requests use timeouts, and overlapping health runs are rejected. A backup pause or other planned stop counts as downtime when it overlaps a check. Configure maintenance windows in Kuma.
+
+## Disposable VM acceptance
+
+On a fresh disposable Debian 13 VM with Docker Kit's regular profile, install `busybox-static`, `cron`, and `python3-socketio` for the fixture. Pull `louislam/uptime-kuma:2` and run `sudo tests/monitor-vm.sh --disposable-vm` from the checkout. The fixture starts Kuma on loopback port 3002, creates temporary Push monitors, checks actual recorded heartbeats, and exercises minute cron. [Kuma installation](https://github.com/louislam/uptime-kuma/wiki/%F0%9F%94%A7-How-to-Install)
+
+Milestone 4 passed on Debian 13 amd64 with Docker Engine 29.10.2, Compose 5.8.1, and Uptime Kuma 2.5.13. The VM suite covered startup grace, liveness, unhealthy and restarting containers, paused and stopped containers, lost replicas and projects, and one-shot jobs. It checked scoped results, Docker and Compose discovery failures, failed endpoint isolation, URL-encoded messages recorded by Kuma, token redaction, and overlap locking. A minute cron invocation delivered the expected UP heartbeat. The streamed bootstrap was also tested with a local archive fixture.
 
 ## Registry updates (later milestone)
 
@@ -40,11 +74,3 @@ updates:
 Start with mutable/same-tag detection using existing registry CLI (evaluate regctl or buildx imagetools; verify authentication and digest semantics). No full image pull. Compare platform-specific remote image identity to actual running container image (not merely current local tag); detect already pulled but not deployed. Handle manifest lists/platforms and local image vs registry digest differences; don't falsely report unrelated architecture updates. Support Docker Hub/GHCR/Quay/LSIO/private OCI registries as validated, reuse appropriate registry auth, distinguish auth/rate limit/network failures from current images. Skip local-only images initially with reason. Later support newer version tags, pinned digests and upstream base images of custom builds; see upgrade contract for version policies. Deduplicate image queries and notifications. No automatic updates.
 
 Optional SMTP (e.g. msmtp) with server, port, TLS mode, username/password or password_file, sender and recipients. Root-only config, no credentials in output; validate certs. Default on-change notifications for new outstanding target identity; optional daily/weekly digest, always or disabled. Failed sends must not mark notification delivered. Cache remains useful with email disabled. Include host, stack/service, current reference and available update, suggested manual commands. Explicit excludes for images/services/stacks. No need for SMTP dependency if disabled.
-
-Cron example (install only configured jobs):
-```cron
-* * * * * root /usr/local/sbin/docker-monitor health
-17 */6 * * * root /usr/local/sbin/docker-monitor updates
-```
-
-Acceptance: healthy/unhealthy/no healthcheck/stopped/removed/restarting/missing stack fixtures, explicit exclusions and one-shot handling, multiple pushers, endpoint failure, Docker unavailable, URL encoding and token redaction. Backup outage is reported normally. Registry tests: multiarch, auth/error, same tag changed/current, local pull without redeploy, local custom image, cache freshness and atomicity, dedup and SMTP failure; slow registry check cannot block minute health pings. Use mock endpoints or disposable infrastructure, not live Kuma unless authorized.

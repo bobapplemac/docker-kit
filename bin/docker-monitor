@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        bin/docker-monitor
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Revision:    r1
+# Modified:    2026-12-14
+# Description: Check expected Compose container health and push results to Kuma.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+
+die() { printf 'docker-monitor: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+Usage: docker-monitor health [--config FILE]
+       docker-monitor status [--config FILE]
+
+Health checks local Compose projects under /opt and sends configured Kuma pushes.
+Status shows the same checks without pushing or updating saved expectations.
+The default config is /etc/docker-kit/monitor.json.
+Both commands exit nonzero for health, discovery, or delivery failures.
+HELP
+}
+
+mode=''
+config=/etc/docker-kit/monitor.json
+explicit_config=0
+while (( $# )); do
+    case $1 in
+        -h|--help) usage; exit ;;
+        health|status) [[ -z $mode ]] || die 'Choose one command.'; mode=$1 ;;
+        --config)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || die '--config requires a file.'
+            config=$2
+            explicit_config=1
+            shift ;;
+        *) die 'Unknown argument. See --help.' ;;
+    esac
+    shift
+done
+[[ -n $mode ]] || die 'Choose health or status. See --help.'
+(( EUID == 0 )) || die 'Run as root.'
+command -v jq >/dev/null || die 'Install the prerequisite: jq.'
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if [[ -e $config || -L $config ]] || (( explicit_config )); then
+    [[ -f $config && ! -L $config && -O $config && $(stat -c %a -- "$config") =~ ^[46]00$ ]] ||
+        die 'Use a regular root-owned config file with mode 0600 or 0400.'
+    cp -- "$config" "$work/input.json"
+else
+    printf '%s\n' '{"health":{}}' > "$work/input.json"
+fi
+jq -se '
+    def keys_only($allowed): type == "object" and ((keys_unsorted - $allowed) | length == 0);
+    def token($pattern): type == "string" and test("\\A(" + $pattern + ")\\z");
+    def names($pattern): type == "array" and all(.[]; token($pattern));
+    def optional($key; $default): if has($key) then .[$key] else $default end;
+    def selectors:
+        keys_only(["stacks","services","containers"]) and
+        (optional("stacks"; []) | names("[a-z0-9][a-z0-9_-]*")) and
+        (optional("services"; []) | names("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+")) and
+        (optional("containers"; []) | names("[A-Za-z0-9][A-Za-z0-9_.-]*"));
+    def endpoint:
+        token("(https://[A-Za-z0-9.\\[\\]:-]+|http://127\\.0\\.0\\.1(:[0-9]+)?)(/[A-Za-z0-9_.~-]+)*/api/push/[A-Za-z0-9_-]+");
+    if length == 1 and (.[0] | keys_only(["health"]) and (.health |
+        keys_only(["startup_grace_seconds","expected_stacks","jobs","exclude","pushers"]) and
+        (optional("startup_grace_seconds"; 120) | type == "number" and floor == . and . >= 0 and . <= 900) and
+        (optional("expected_stacks"; []) | names("[a-z0-9][a-z0-9_-]*")) and
+        (optional("jobs"; []) | names("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+")) and
+        (optional("exclude"; {}) | selectors) and
+        (optional("pushers"; []) | type == "array" and
+            all(.[]; keys_only(["name","url","include","exclude"]) and
+                (.name | token("[A-Za-z0-9][A-Za-z0-9_.-]*")) and
+                (.url | endpoint) and (optional("include"; {}) | selectors) and (optional("exclude"; {}) | selectors)) and
+            ([.[].name] | length == (unique | length)))))
+    then .[0].health else error("invalid config") end
+' "$work/input.json" > "$work/config.json" 2>/dev/null ||
+    die 'Invalid monitor config. Check the health schema and push URL format.'
+
+state=/var/lib/docker-kit/monitor
+expected=$state/health-expected.json
+[[ ! -L ${state%/*} ]] || die 'The Docker Kit state parent must not be a symlink.'
+if [[ -e $state || -L $state ]]; then
+    [[ -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 700 ]] ||
+        die 'Expected a private root-owned monitor state directory.'
+elif [[ $mode == health ]]; then
+    install -d -m 0700 -- "$state"
+fi
+if [[ $mode == health ]]; then
+    exec {health_lock}<"$state"
+    flock -xn "$health_lock" || die 'Another health run is active.'
+fi
+printf '[]\n' > "$work/previous.json"
+if [[ -e $expected || -L $expected ]]; then
+    [[ -f $expected && ! -L $expected && -O $expected && $(stat -c %a -- "$expected") == 600 ]] ||
+        die 'Expected a private root-owned expectation file.'
+    jq -se 'if length == 1 and (.[0] | type == "array" and
+        all(.[]; type == "string" and test("^[a-z0-9][a-z0-9_-]*$")))
+        then .[0] else error("invalid expectation state") end' "$expected" > "$work/previous.json" 2>/dev/null ||
+        die 'Invalid expectation file. Review health-expected.json before retrying.'
+fi
+
+: > "$work/issues"
+: > "$work/models"
+issue() {
+    jq -cn --arg stack "$1" --arg reason "$2" \
+        '{stack:$stack,service:null,container:null,status:"DOWN",reason:$reason,scope:"discovery"}' >> "$work/issues"
+}
+# Combine current Compose files, remembered projects and explicit expectations.
+shopt -s nullglob
+{
+    for compose_file in /opt/*/compose.yaml; do
+        directory=${compose_file%/*}
+        printf '%s\n' "${directory##*/}"
+    done
+    jq -r '.[]' "$work/previous.json"
+    jq -r '.expected_stacks[]?' "$work/config.json"
+} > "$work/projects"
+sort -u "$work/projects" > "$work/unique"
+while IFS= read -r stack; do
+    if [[ ! $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        issue '' 'invalid stack directory name'
+        continue
+    fi
+    dir=/opt/$stack
+    if [[ ! -d $dir || -L $dir || ! -f $dir/compose.yaml || -L $dir/compose.yaml ]]; then
+        issue "$stack" 'missing regular compose.yaml'
+        continue
+    fi
+    # Render Compose without registry access and discard errors that may contain secrets.
+    if ! timeout -k 1 6 unshare --net -- docker --host unix:///dev/null compose \
+        --project-directory "$dir" --file "$dir/compose.yaml" config --format json \
+        > "$work/compose.json" 2>/dev/null; then
+        issue "$stack" 'cannot render compose.yaml'
+        continue
+    fi
+    if ! jq -ce --arg stack "$stack" '
+        select(.name == $stack) | (.services // {}) | to_entries |
+        map({key:.key, value:(.value.scale // .value.deploy.replicas // 1)}) |
+        select(all(.[]; (.key | test("^[A-Za-z0-9_.-]+$")) and
+                         (.value | type == "number" and floor == . and . >= 0))) |
+        {stack:$stack,services:from_entries}
+    ' "$work/compose.json" >> "$work/models" 2>/dev/null; then
+        issue "$stack" 'invalid Compose project name or service definitions'
+    fi
+done < "$work/unique"
+
+printf '[]\n' > "$work/containers.json"
+if ! ids=$(timeout -k 1 8 docker --host unix:///var/run/docker.sock container ls --all --no-trunc \
+    --filter label=com.docker.compose.project --format '{{.ID}}' 2>/dev/null); then
+    issue '' 'Docker inventory unavailable'
+elif [[ -n $ids ]]; then
+    mapfile -t containers <<< "$ids"
+    if ! timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
+        jq -ce 'map(
+            .Config.Labels as $labels | select(($labels["com.docker.compose.oneoff"] // "" | ascii_downcase) != "true") |
+            {stack:$labels["com.docker.compose.project"], service:$labels["com.docker.compose.service"],
+             dir:$labels["com.docker.compose.project.working_dir"], files:$labels["com.docker.compose.project.config_files"],
+             container:(.Name | ltrimstr("/")), state:.State.Status, health:.State.Health.Status,
+             exit:.State.ExitCode, started:.State.StartedAt})' > "$work/inspect.json" 2>/dev/null; then
+        issue '' 'Docker container inspection failed'
+    else
+        mv -T -- "$work/inspect.json" "$work/containers.json"
+    fi
+fi
+
+if [[ $mode == health ]]; then
+    next=$(mktemp -- "$state/.health-expected.XXXXXXXX")
+    trap 'rm -f -- "$next"; rm -rf -- "$work"' EXIT
+    jq -n --slurpfile previous "$work/previous.json" --slurpfile models "$work/models" '
+        ($previous[0] + [$models[].stack]) | unique
+    ' > "$next"
+    mv -fT -- "$next" "$expected"
+fi
+
+jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" \
+    --slurpfile models "$work/models" --slurpfile issues "$work/issues" \
+    --slurpfile inventory "$work/containers.json" '
+    $config[0] as $config |
+    def row($stack; $service; $container; $status; $reason):
+        {stack:$stack,service:$service,container:$container,status:$status,reason:$reason,scope:"service"};
+    def in_list($list; $value): ($list // []) | index($value) != null;
+    def match($select):
+        in_list($select.stacks; .stack) or in_list($select.services; (.stack + "/" + .service)) or
+        in_list($select.containers; .container);
+    def has_selection($select): (($select.stacks // []) + ($select.services // []) + ($select.containers // [])) | length > 0;
+    def reported($select):
+        . as $row | (has_selection($select) | not) or match($select) or
+        (.scope == "discovery" and (.stack == "" or ($select.containers // [] | length > 0) or
+            any($select.services[]?; startswith($row.stack + "/"))));
+    def excluded($select): .stack != "" and match($select);
+    def examine($job):
+        . as $container |
+        if $job and .state == "exited" then
+            if .exit == 0 then ["SKIP","one-shot completed"] else ["DOWN", ("one-shot exit " + (.exit|tostring))] end
+        elif .state != "running" then ["DOWN", ("container " + (.state // "unknown"))]
+        elif .health == null then ["UP","running without healthcheck"]
+        elif .health == "healthy" then ["UP","healthy"]
+        elif .health == "starting" then
+            (try (.started | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) as $started |
+            if $started != null and $now >= $started and $now - $started < ($config.startup_grace_seconds // 120)
+            then ["UP","starting within grace"] else ["DOWN","startup grace expired"] end
+        else ["DOWN", ("health " + .health)] end |
+        row($container.stack; $container.service; $container.container; .[0]; .[1]);
+    def ref: if .stack == "" then (.container // "host")
+             elif .container != null then .stack + "/" + .service + " (" + .container + ")"
+             elif .service != null then .stack + "/" + .service else .stack end;
+    def summary:
+        length as $total |
+        map(select(.status == "DOWN")) as $bad |
+        map(select(.status == "UP")) | length as $up |
+        if $total == 0 then {status:"down",message:"No expected checks matched"}
+        elif ($bad | length) > 0 then
+            {status:"down",message:(($bad | length | tostring) + " down | " +
+                ($bad | map((ref) + ": " + .reason) | join("; ")))[0:240]}
+        else {status:"up",message:(($up | tostring) + " up | " + (($total - $up) | tostring) + " completed jobs ignored")}
+        end;
+    def explicit($select):
+        ($select.stacks[]? | row(.;null;null;"DOWN";"selected stack has no expected checks")),
+        ($select.services[]? | split("/") | row(.[0];.[1];null;"DOWN";"selected service is missing")),
+        ($select.containers[]? | row("";null;.;"DOWN";"selected container is missing") | .scope = "selection");
+    def present($candidate):
+        if $candidate.container != null then .container == $candidate.container
+        elif $candidate.service != null then
+            .stack == $candidate.stack and (.service == $candidate.service or .scope == "discovery")
+        else .stack == $candidate.stack end;
+    ($issues + [
+        $models[] as $model | $model.services | to_entries[] | .key as $service | .value as $count |
+        select($count > 0) |
+        ($inventory[0] | map(select(.stack == $model.stack and .service == $service and
+            .dir == ("/opt/" + $model.stack) and .files == ("/opt/" + $model.stack + "/compose.yaml")))) as $members |
+        (in_list($config.jobs; ($model.stack + "/" + $service))) as $job |
+        ($members[] | examine($job)),
+        (if any($issues[]; .stack == "") or ($members | length) == $count then empty
+         else row($model.stack;$service;null;"DOWN";
+             ("expected " + ($count|tostring) + ", found " + ($members|length|tostring) + " containers")) end)
+    ]) as $all |
+    ($all | map(select(excluded($config.exclude) | not))) as $rows |
+    {rows:$rows, host:($rows | summary), pushers:[
+        $config.pushers[]? as $p |
+        ($rows | map(select(reported($p.include) and (excluded($p.exclude) | not)))) as $selected |
+        ($selected + [explicit($p.include) as $candidate |
+            select(($candidate | match($config.exclude) or match($p.exclude)) | not) |
+            select(any($all[]; present($candidate)) | not) | $candidate] | summary) + {name:$p.name,url:$p.url}
+    ]}
+' > "$work/report.json"
+
+jq -r '"Host: \(.host.status | ascii_upcase) | \(.host.message)"' "$work/report.json"
+failed=0
+jq -e '.host.status == "up"' "$work/report.json" >/dev/null || failed=1
+if [[ $mode == status ]]; then
+    jq -r '.rows[] | "\(.status) \(if .stack == "" then "host" else .stack end)\(if .service then "/" + .service else "" end)\(if .container then " (" + .container + ")" else "" end) | \(.reason)"' "$work/report.json"
+    exit "$failed"
+fi
+
+jq -r '.pushers[] | [.name,.url,.status,.message] | @tsv' "$work/report.json" > "$work/pushers"
+while IFS=$'\t' read -r name url status message; do
+    if [[ $status == down ]]; then failed=1; fi
+    # Keep the URL/token out of curl arguments, errors and command output.
+    if ! response=$(printf 'url = "%s"\n' "$url" |
+        curl -q --config - --noproxy 127.0.0.1 --proto '=https,http' --silent --fail \
+            --connect-timeout 3 --max-time 8 --max-filesize 65536 --get \
+            --data-urlencode "status=$status" --data-urlencode "msg=$message" 2>/dev/null) ||
+        ! jq -se 'length == 1 and .[0].ok == true' <<< "$response" >/dev/null 2>&1; then
+        printf 'docker-monitor: Kuma push failed for %s.\n' "$name" >&2
+        failed=1
+    else
+        printf 'Pushed %s %s\n' "$name" "$status"
+    fi
+done < "$work/pushers"
+exit "$failed"
