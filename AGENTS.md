@@ -1,0 +1,12 @@
+# Instructions for coding agents
+
+Read SPECIFICATION.md, ROADMAP.md, and the relevant utility contract before making changes. Implement only the current explicitly requested milestone; do not implement future milestones, create placeholder commands, or expand scope because a future requirement exists. Report discrepancies and unresolved decisions rather than silently redefining the standard.
+
+- Prefer readable Bash and standard Debian/GNU utilities; orchestrate Docker/Compose rather than reimplementing them. Python is acceptable for genuinely difficult structured transformations or archive safety, especially the deferred upgrade wizard. Do not build a platform, daemon, web UI, database service, framework, mandatory wrapper, or speculative shared library. Extract duplication only when demonstrated.
+- Use native Compose files; all deployed applications must remain operable without Docker Kit. Preserve comments, formatting and user-authored configuration. Never introduce a custom deployment DSL.
+- Keep each increment independently useful, testable and releasable. Add only dependencies justified by the current feature; document optional feature dependencies. No mandatory Python environment or package framework for simple utilities.
+- Treat root operations, archive contents, credentials, remote endpoints and destructive operations carefully. Do not execute untrusted x-setup/x-upgrade commands. Do not log secrets. Use quoted arguments, avoid eval, check exit statuses, use bounded timeouts where relevant, and handle interruptions. Use dry-run/plan output for destructive changes.
+- Do not change live hosts, install packages, restart services, remove Docker resources or test against production without explicit permission. Use disposable VMs or fixtures; particularly do not test networkless installation on a live Proxmox host. Never claim tests that were not run.
+- Prefer simple tests (shell syntax, ShellCheck when available, fixtures, isolated integration tests). Document prerequisites, commands, expected behavior, failure recovery, and limitations. Preserve backward compatibility with existing released utility contracts where practical.
+- Requirement language: MUST/MUST NOT are hard requirements, SHOULD is a default with a documented exception, MAY is optional. Proposed defaults are not immutable requirements; see open decisions.
+- At milestone end, report changes, tests and results, known limitations, decisions made, and what remains. Stop there; do not move into the next milestone without instruction.

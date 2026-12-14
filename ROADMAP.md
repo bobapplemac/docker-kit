@@ -1,0 +1,18 @@
+# Incremental roadmap
+
+This is a sequence of small deliverables, not a request to implement them all. Each milestone has its own tests, docs and release gate; stop after the authorized milestone. No empty future stubs or premature shared library. A usable release may be cut after any working milestone; v0.1.0 need not wait for all utilities.
+
+| Milestone | Deliverable | Gate |
+|---|---|---|
+| 0 | Review spec, inspect existing gist, record conflicts/open decisions, initialize repo docs | Owner accepts implementation scope; no production changes |
+| 1 | Bash bootstrap and docker-host regular/networkless install, doctor/repair/uninstall | Disposable Debian 13 tests, repeated install, preservation and network isolation proof; derivative claims only after tests |
+| 2 | docker-cleanup | Protected resources survive; safe preview and manual confirmation |
+| 3a | docker-backup + docker-restore local MVP | Cold portable tar.gz, preserve/include, actual restore round trip, restart and extraction failure cases |
+| 3b | Remote archive, per-path policies, retention (incremental) | Transfer after restart, failure-safe retention, tested restore |
+| 4 | docker-monitor health | Minute cron and Kuma pushes, expected-state and failure behavior |
+| 5a | docker-monitor updates/outdated | Same-tag registry checks, simple cache, independent health schedule |
+| 5b | SMTP and optional pinned-version discovery | Dedup, errors, TLS, version/variant tests |
+| 6 | Reevaluate after real use | Consolidate only actual duplication; assess language/dependencies; first-pass utility suite usable without wizard |
+| 7+ | Deferred docker-upgrade | Simple registry pull first, then pinned edits, builds, versioned Dockerfiles, optional x-upgrade/hooks; Nextcloud acceptance |
+
+Tests may use disposable VMs, shell fixtures and mocked endpoints. No live host operations without explicit permission. Test capabilities rather than claim support from static analysis. Document manual recovery. Use native commands in docs so toolkit is never required. Suggested initial repository layout: README.md, AGENTS.md, SPECIFICATION.md, ROADMAP.md, LICENSE (owner chooses), install.sh when implemented, bin/ as commands are added, config/ as required, docs/, examples/, tests/. Do not create a lib/ until justified.
