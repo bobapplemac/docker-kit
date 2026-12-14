@@ -4,7 +4,7 @@ Run `docker-cleanup` manually after verifying an upgrade. It reviews unused imag
 
 ## Install and run
 
-Use Bash, `jq`, the standard Debian `util-linux` and coreutils commands, and a local Docker Engine. Install the Compose plugin for stack protection and the Buildx plugin for cache cleanup. The command runs as root so it can inspect every stack under `/opt`. Run these commands from the checkout.
+Use Bash, `jq`, the standard Debian `util-linux` and coreutils commands, and a local Docker Engine. Install the Compose plugin for stack protection and the Buildx plugin for cache cleanup. The command runs as root so it can inspect every stack under `/opt`. The [README quick start](../README.md#quick-start) includes `docker-cleanup`. To install it from a checkout, run the first command below.
 
 ```bash
 sudo install -m 0755 bin/docker-cleanup /usr/local/sbin/docker-cleanup

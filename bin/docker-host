@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        bin/docker-host
+# Description: Install, inspect, repair, and uninstall Docker on Debian hosts.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -726,10 +731,13 @@ install_entry() {
     if [[ -f $entry ]]; then
         [[ $entry_digest == "$(checksum "$entry")" ]] ||
             die "The installed command differs from the selected release at $entry."
-        return
     fi
-    printf '%s\n' "$entry_digest" | atomic_write "$state/entry.sha256" 0600
-    atomic_write "$entry" 0755 < "$source_script"
+    if [[ ! -f $state/entry.sha256 || $entry_digest != "$(cat "$state/entry.sha256")" ]]; then
+        printf '%s\n' "$entry_digest" | atomic_write "$state/entry.sha256" 0600
+    fi
+    if [[ ! -f $entry ]]; then
+        atomic_write "$entry" 0755 < "$source_script"
+    fi
 }
 
 entry_digest=$(checksum "$source_script")
@@ -766,7 +774,6 @@ else
     fi
     [[ $kind == fresh || $profile == regular ]] ||
         die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
-    [[ ! -e $entry ]] || die "$entry already exists and is not toolkit-owned."
 fi
 
 if [[ -n $subnet ]]; then
@@ -882,8 +889,9 @@ else
     if [[ -x /usr/bin/dockerd ]]; then check_unit; fi
 fi
 
-if [[ -f $entry && $entry_digest != "$(checksum "$entry")" ]]; then
-    die "The existing command differs from this release at $entry."
+if [[ -f $entry ]]; then
+    [[ -x $entry && $entry_digest == "$(checksum "$entry")" ]] ||
+        die "The existing command is not an executable copy of this release at $entry."
 fi
 
 check_repo

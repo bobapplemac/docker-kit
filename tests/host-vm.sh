@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        tests/host-vm.sh
+# Description: Verify Docker host profiles, takeover, and recovery on Debian.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
 # Run each case on its own disposable Debian 13 systemd VM.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."

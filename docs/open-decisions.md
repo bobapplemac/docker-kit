@@ -2,7 +2,7 @@
 
 These are not blockers to documenting the project. Resolve only the decisions relevant to the milestone being implemented; do not use them to expand scope.
 
-- License, exact release numbering, packaging/bootstrap distribution method and toolkit update mechanism: owner choice; no license assumed.
+- Exact release numbering and the toolkit update mechanism remain open.
 - The [Milestone 0 review](milestone-0.md) records the gist revision and documented Docker behavior. The [VM results](host.md#acceptance) show the host configurations validated so far. Other architectures, other derivative releases, and Docker’s native nftables backend still need validation.
 - Milestone 1 automatically detects and adopts official Docker packages or replaces Debian Docker packages when installing the regular profile. Package replacement requires downtime approval. Uninstall removes Docker packages after either path and preserves workload data. Optional data-root/version pinning, broader package-family migration, and profile migrations are open.
 - Suggested host paths and 10m x 3 log limits; daemon default vs repeat in Compose; explicit project name and hostname variable vs literal host name; container_name generally omitted. Host-resource mount exceptions are proposed.

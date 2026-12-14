@@ -6,13 +6,17 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. The bootstrap installs `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`. Run it from a trusted checkout.
+Use Debian 13 Trixie with systemd, root access, `jq`, and `iproute2`. For repository setup and package downloads, install `curl` and `ca-certificates` and allow HTTPS access to Docker’s repository. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
+
+The [README quick start](../README.md#quick-start) installs the commands before configuring Docker with `sudo docker-host install`. Its streamed bootstrap downloads both commands from a single `main` archive and reuses identical installed copies. If either destination contains a different file or symlink, review it before retrying. Host uninstall removes the managed `docker-host` command and leaves the standalone `docker-cleanup` utility available. From a trusted checkout use the following commands.
 
 ```bash
 sudo ./install.sh --dry-run
 sudo ./install.sh
 sudo docker-host doctor
 ```
+
+On a disposable Debian 13 amd64 VM, a local archive fixture verified streaming, rejection of a conflicting command, safe reruns, and the handoff to `docker-host install`, `doctor`, and `uninstall`. Anonymous GitHub downloads require a public repository. Use the authenticated checkout instructions while the repository is private.
 
 When you omit `--profile`, the installer chooses in this order.
 
@@ -73,7 +77,7 @@ Uninstall stops Docker and removes the official Docker packages, including on ad
 
 ## Recover from a failed run
 
-- Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the bootstrap with the original profile after correcting the problem.
+- Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the Docker host install with the original profile after correcting the problem.
 - If installation stopped after writing a first-start guard, leave the toolkit’s systemd drop-ins in place until the retry has validated and published the daemon config. They keep package or boot activation from starting Docker with the wrong profile. A failed package transaction may need administrator recovery before retrying. For replacement, check `dpkg --audit` and review the package transaction before using native APT recovery commands.
 - Adoption backs up the original legacy source to `/var/lib/docker-kit/host/docker.list.original` before conversion. If interrupted in between, rerunning uses that backup to finish the conversion. A backup of an existing changed daemon config is stored as `daemon.json.original` in the same directory.
 - Replacement retains the previous storage settings and checks the active store on the new daemon. If it reports a mismatch, inspect the recorded and active paths before recreating workloads. Recover using the host snapshot or the original configuration and matching packages.

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        tests/cleanup-vm.sh
+# Description: Verify Docker cleanup and resource protection on Debian.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
 # Run on a fresh disposable Debian VM with Docker Kit's regular profile installed.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
