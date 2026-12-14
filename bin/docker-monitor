@@ -3,9 +3,9 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
-# Description: Check expected Compose container health and push results to Kuma.
+# Description: Report Compose health and same-tag container image updates.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -19,11 +19,16 @@ usage() {
     cat <<'HELP'
 Usage: docker-monitor health [--config FILE]
        docker-monitor status [--config FILE]
+       docker-monitor updates [--config FILE]
+       docker-monitor outdated
 
 Health checks local Compose projects under /opt and sends configured Kuma pushes.
 Status shows the same checks without pushing or updating saved expectations.
+Updates checks running container images against registry metadata.
+Outdated reads the last update check without using Docker or the network.
 The default config is /etc/docker-kit/monitor.json.
-Both commands exit nonzero for health, discovery, or delivery failures.
+Health and status exit nonzero for health, discovery, or delivery failures.
+Updates and outdated report available updates without treating them as errors.
 HELP
 }
 
@@ -33,7 +38,7 @@ explicit_config=0
 while (( $# )); do
     case $1 in
         -h|--help) usage; exit ;;
-        health|status) [[ -z $mode ]] || die 'Choose one command.'; mode=$1 ;;
+        health|status|updates|outdated) [[ -z $mode ]] || die 'Choose one command.'; mode=$1 ;;
         --config)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die '--config requires a file.'
             config=$2
@@ -43,23 +48,81 @@ while (( $# )); do
     esac
     shift
 done
-[[ -n $mode ]] || die 'Choose health or status. See --help.'
+[[ -n $mode ]] || die 'Choose health, status, updates, or outdated. See --help.'
+[[ $mode != outdated || $explicit_config == 0 ]] || die 'Outdated only uses the saved cache.'
 (( EUID == 0 )) || die 'Run as root.'
 command -v jq >/dev/null || die 'Install the prerequisite: jq.'
 
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+update_pending=''
+trap 'if [[ -n $update_pending ]]; then rm -f -- "$update_pending"; fi; rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+state=/var/lib/docker-kit/monitor
+expected=$state/health-expected.json
+update_cache=$state/updates.json
+[[ ! -L ${state%/*} ]] || die 'The Docker Kit state parent must not be a symlink.'
+if [[ -e $state || -L $state ]]; then
+    [[ -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 700 ]] ||
+        die 'Expected a private root-owned monitor state directory.'
+elif [[ $mode == health || $mode == updates ]]; then
+    install -d -m 0700 -- "$state"
+fi
+
+read_update_cache() {
+    [[ -f $update_cache && ! -L $update_cache && -O $update_cache &&
+        $(stat -c %a -- "$update_cache") == 600 ]] || return 1
+    jq -se 'select(length == 1) | .[0] |
+        select(.version == 1 and (.checked_at | type == "number" and floor == .) and
+            (.expires_at | type == "number" and floor == .) and .expires_at > .checked_at and
+            (.results | type == "array" and all(.[]; type == "object" and
+                ((.status == "CURRENT") or (.status == "UPDATE") or (.status == "ERROR") or (.status == "SKIP")) and
+                ([.container,.reference,.platform,.reason] | all(.[]; type == "string")))))' \
+        "$update_cache" > "$work/cached.json" 2>/dev/null
+}
+
+show_updates() {
+    local checked expires now failed=0
+    checked=$(jq -r .checked_at "$work/cached.json")
+    expires=$(jq -r .expires_at "$work/cached.json")
+    now=$(date +%s)
+    if (( now < checked || now >= expires )); then
+        printf 'Update cache is stale. Run docker-monitor updates to refresh it.\n' >&2
+        failed=1
+    fi
+    printf 'Checked at %s\n' "$(date -u -d "@$checked" '+%Y-%m-%d %H:%M:%S UTC')"
+    jq -r '
+        if .results == [] then "No containers matched"
+        else .results[] | "\(.status) \(.container) | \(.reference)\(if .platform != "" then " (" + .platform + ")" else "" end) | \(.reason)"
+        end' "$work/cached.json"
+    jq -e 'all(.results[]; .status != "ERROR")' "$work/cached.json" >/dev/null || failed=1
+    return "$failed"
+}
+
+if [[ $mode == outdated ]]; then
+    read_update_cache || die 'No usable update cache. Run docker-monitor updates first.'
+    show_updates
+    exit
+fi
 
 if [[ -e $config || -L $config ]] || (( explicit_config )); then
     [[ -f $config && ! -L $config && -O $config && $(stat -c %a -- "$config") =~ ^[46]00$ ]] ||
         die 'Use a regular root-owned config file with mode 0600 or 0400.'
     cp -- "$config" "$work/input.json"
 else
-    printf '%s\n' '{"health":{}}' > "$work/input.json"
+    printf '{}\n' > "$work/input.json"
 fi
+if [[ $mode == updates ]]; then
+    jq -se '
+        def optional($key; $default): if has($key) then .[$key] else $default end;
+        select(length == 1) | .[0] | select(type == "object" and ((keys - ["health","updates"]) == [])) |
+        optional("updates"; {}) | select(type == "object" and ((keys - ["include_stopped","max_age_seconds"]) == []) and
+            (optional("include_stopped"; false) | type == "boolean") and
+            (optional("max_age_seconds"; 43200) | type == "number" and floor == . and . >= 60 and . <= 604800))
+    ' "$work/input.json" > "$work/config.json" 2>/dev/null || die 'Invalid updates config. See the monitor guide.'
+else
 jq -se '
     def keys_only($allowed): type == "object" and ((keys_unsorted - $allowed) | length == 0);
     def token($pattern): type == "string" and test("\\A(" + $pattern + ")\\z");
@@ -72,30 +135,270 @@ jq -se '
         (optional("containers"; []) | names("[A-Za-z0-9][A-Za-z0-9_.-]*"));
     def endpoint:
         token("(https://[A-Za-z0-9.\\[\\]:-]+|http://127\\.0\\.0\\.1(:[0-9]+)?)(/[A-Za-z0-9_.~-]+)*/api/push/[A-Za-z0-9_-]+");
-    if length == 1 and (.[0] | keys_only(["health"]) and (.health |
+    if length == 1 and (.[0] | keys_only(["health","updates"]) and (optional("health"; {}) |
         keys_only(["startup_grace_seconds","expected_stacks","jobs","exclude","pushers"]) and
         (optional("startup_grace_seconds"; 120) | type == "number" and floor == . and . >= 0 and . <= 900) and
         (optional("expected_stacks"; []) | names("[a-z0-9][a-z0-9_-]*")) and
         (optional("jobs"; []) | names("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+")) and
         (optional("exclude"; {}) | selectors) and
         (optional("pushers"; []) | type == "array" and
-            all(.[]; keys_only(["name","url","include","exclude"]) and
+            all(.[]; keys_only(["name","url","include","exclude","include_updates"]) and
                 (.name | token("[A-Za-z0-9][A-Za-z0-9_.-]*")) and
+                (optional("include_updates"; false) | type == "boolean") and
                 (.url | endpoint) and (optional("include"; {}) | selectors) and (optional("exclude"; {}) | selectors)) and
             ([.[].name] | length == (unique | length)))))
-    then .[0].health else error("invalid config") end
+    then .[0] | optional("health"; {}) else error("invalid config") end
 ' "$work/input.json" > "$work/config.json" 2>/dev/null ||
     die 'Invalid monitor config. Check the health schema and push URL format.'
-
-state=/var/lib/docker-kit/monitor
-expected=$state/health-expected.json
-[[ ! -L ${state%/*} ]] || die 'The Docker Kit state parent must not be a symlink.'
-if [[ -e $state || -L $state ]]; then
-    [[ -d $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 700 ]] ||
-        die 'Expected a private root-owned monitor state directory.'
-elif [[ $mode == health ]]; then
-    install -d -m 0700 -- "$state"
 fi
+
+registry_inspect() {
+    local output=$1 status=0
+    shift
+    timeout -k 1 12 docker --host unix:///var/run/docker.sock buildx --builder default \
+        imagetools inspect "$@" > "$output" 2> "$work/registry-error" || status=$?
+    (( status != 0 )) || return 0
+    if (( status == 124 || status == 137 )); then
+        registry_error='registry request timed out'
+    elif grep -Eiq '(^|[^0-9])429([^0-9]|$)|too many requests|toomanyrequests|rate.limit' "$work/registry-error"; then
+        registry_error='registry rate limit'
+    elif grep -Eiq '(^|[^0-9])(401|403)([^0-9]|$)|unauthorized|authentication|access denied|forbidden|pull access denied' "$work/registry-error"; then
+        registry_error='registry authentication or access denied'
+    elif grep -Eiq '(^|[^0-9])404([^0-9]|$)|manifest unknown|name unknown|not found' "$work/registry-error"; then
+        registry_error='registry image or tag not found'
+    elif grep -Eiq 'x509|certificate|tls|dial tcp|connection|timeout|no such host|unreachable' "$work/registry-error"; then
+        registry_error='registry connection or TLS error'
+    else
+        registry_error='registry request failed'
+    fi
+    return 1
+}
+
+resolve_target() {
+    local reference=$1 platform=$2 key=$1@$2 repo manifest hash child
+    if [[ $reference == *@* ]]; then repo=${reference%@*}; else repo=${reference%:*}; fi
+    remote_id=''
+    remote_manifest=''
+    registry_error=''
+    if [[ ${target_issues[$key]+set} ]]; then
+        registry_error=${target_issues[$key]}
+        return 1
+    fi
+    if [[ ${target_ids[$key]+set} ]]; then
+        remote_id=${target_ids[$key]}
+        remote_manifest=${target_manifests[$key]}
+        return 0
+    fi
+    if [[ ! ${tag_files[$reference]+set} && ! ${tag_issues[$reference]+set} ]]; then
+        manifest=$(mktemp -- "$work/manifest.XXXXXXXX")
+        if registry_inspect "$manifest" --raw "$reference"; then
+            tag_files[$reference]=$manifest
+        else
+            tag_issues[$reference]=$registry_error
+        fi
+    fi
+    if [[ ${tag_issues[$reference]+set} ]]; then
+        registry_error=${tag_issues[$reference]}
+        return 1
+    fi
+    manifest=${tag_files[$reference]}
+    if [[ $reference == *@* ]]; then
+        hash=$(sha256sum < "$manifest")
+        if [[ sha256:${hash%% *} != "${reference##*@}" ]]; then
+            registry_error='registry manifest digest mismatch'
+            target_issues[$key]=$registry_error
+            return 1
+        fi
+    fi
+
+    # Match the deployed platform exactly. OCI's baseline arm64/v8 and
+    # amd64/v1 spellings also appear in registries without a variant.
+    if jq -e 'type == "object" and (.manifests | type == "array")' "$manifest" >/dev/null 2>&1; then
+        child=$(jq -er --arg platform "$platform" '
+            def normalized:
+                (.os + "/" + .architecture) as $base |
+                (.variant // "") as $variant |
+                if $variant == "" or [$base,$variant] == ["linux/amd64","v1"] or
+                    [$base,$variant] == ["linux/arm64","v8"] then $base else $base + "/" + $variant end;
+            [.manifests[] |
+                select(.mediaType == "application/vnd.oci.image.manifest.v1+json" or
+                       .mediaType == "application/vnd.docker.distribution.manifest.v2+json") |
+                select(.platform != null and (.platform | normalized) == $platform) | .digest] | unique |
+            select(length == 1) | .[0] | select(type == "string" and test("\\Asha256:[a-f0-9]{64}\\z"))
+        ' "$manifest" 2>/dev/null) || registry_error='registry index has no unique manifest for the deployed platform'
+        if [[ -z $registry_error ]]; then
+            manifest=$work/child-$child
+            if registry_inspect "$manifest" --raw "$repo@$child"; then
+                hash=$(sha256sum < "$manifest")
+                [[ sha256:${hash%% *} == "$child" ]] || registry_error='registry child manifest digest mismatch'
+            fi
+        fi
+    else
+        hash=$(sha256sum < "$manifest")
+        child=sha256:${hash%% *}
+    fi
+
+    if [[ -z $registry_error ]]; then
+        remote_id=$(jq -er '
+            select(.schemaVersion == 2 and (.layers | type == "array")) |
+            .config.digest | select(type == "string" and test("\\Asha256:[a-f0-9]{64}\\z"))
+        ' "$manifest" 2>/dev/null) || registry_error='unsupported registry manifest or image config digest'
+    fi
+    if [[ -z $registry_error ]] && registry_inspect "$work/remote-platform" --format '{{json .Image}}' "$repo@$child"; then
+        jq -e --arg platform "$platform" '
+            (.os + "/" + .architecture) as $base |
+            (.variant // "") as $variant |
+            ($base == $platform and ($variant == "" or [$base,$variant] == ["linux/amd64","v1"] or
+                [$base,$variant] == ["linux/arm64","v8"])) or
+            ($variant != "" and ($base + "/" + $variant) == $platform)
+        ' "$work/remote-platform" >/dev/null 2>&1 || registry_error='remote image config does not match the deployed platform'
+    fi
+    if [[ -n $registry_error ]]; then
+        target_issues[$key]=$registry_error
+        remote_id=''
+        return 1
+    fi
+    remote_manifest=$child
+    target_ids[$key]=$remote_id
+    target_manifests[$key]=$remote_manifest
+}
+
+run_updates() {
+    local lock=$state/updates.lock ids checked max_age
+    [[ ! -L $lock && ( ! -e $lock || ( -f $lock && -O $lock ) ) ]] || die 'Invalid updates lock file.'
+    exec {update_lock}>>"$lock"
+    flock -xn "$update_lock" || die 'Another registry update check is active.'
+    timeout -k 1 5 docker --host unix:///var/run/docker.sock buildx version >/dev/null 2>&1 ||
+        die 'Install the Docker Buildx plugin to check registry metadata.'
+    local -a list_options=() containers images
+    if jq -e '.include_stopped == true' "$work/config.json" >/dev/null; then list_options+=(--all); fi
+    ids=$(timeout -k 1 8 docker --host unix:///var/run/docker.sock container ls "${list_options[@]}" \
+        --no-trunc --format '{{.ID}}' 2>/dev/null) || die 'Docker inventory unavailable. Any previous cache was retained.'
+
+    : > "$work/results"
+    if [[ -n $ids ]]; then
+        mapfile -t containers <<< "$ids"
+        timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
+            jq -ce 'map({container:(.Name | ltrimstr("/")), reference:.Config.Image, local_id:.Image,
+                deployed_manifest:(.ImageManifestDescriptor.digest // ""),
+                deployed_platform:(.ImageManifestDescriptor.platform // null)})' \
+                > "$work/deployed.json" 2>/dev/null ||
+            die 'Docker container inspection failed. Any previous cache was retained.'
+        jq -r '[.[].local_id] | unique[]' "$work/deployed.json" > "$work/ids"
+        mapfile -t images < "$work/ids"
+        timeout -k 1 8 docker --host unix:///var/run/docker.sock image inspect "${images[@]}" 2>/dev/null |
+            jq -ce 'map({key:.Id,value:{os:.Os,arch:.Architecture,variant:(.Variant // ""),digests:(.RepoDigests // [])}}) | from_entries' \
+                > "$work/images.json" 2>/dev/null ||
+            die 'Docker image inspection failed. Any previous cache was retained.'
+        jq -r --slurpfile images "$work/images.json" '
+            def normalize:
+                (split("/")[0]) as $first |
+                if contains("/") and ($first == "localhost" or ($first | test("[.:]"))) then .
+                else "docker.io/" + . end |
+                sub("^(index|registry-1)[.]docker[.]io/"; "docker.io/") |
+                if startswith("docker.io/") and (split("/") | length == 2)
+                then sub("^docker.io/"; "docker.io/library/") else . end;
+            def without_tag: sub(":[^/:]+$"; "");
+            def platform:
+                (.os + "/" + .arch) as $base |
+                if .variant == "" or [$base,.variant] == ["linux/amd64","v1"] or
+                    [$base,.variant] == ["linux/arm64","v8"] then $base else $base + "/" + .variant end;
+            def sanitize: gsub("[^A-Za-z0-9_./@:-]"; "?");
+            .[] | . as $container | $images[0][.local_id] as $image |
+            ((if .deployed_platform != null then
+                {os:.deployed_platform.os,arch:.deployed_platform.architecture,variant:(.deployed_platform.variant // "")}
+              else $image end) | platform) as $platform |
+            (.reference | normalize | if (split("/")[-1] | contains(":")) then . else . + ":latest" end) as $ref |
+            ($ref | without_tag) as $repo |
+            ([$container.deployed_manifest] + [$image.digests[] | split("@") |
+                select(length == 2 and (.[0] | normalize) == $repo) | .[1]] |
+                map(select(test("\\Asha256:[a-f0-9]{64}\\z"))) | unique) as $provenance |
+            (if (.reference | test("@|^sha256:|\\A[a-f0-9]{64}\\z")) then ["SKIP","pinned image reference",.reference]
+            elif ($ref | test("\\A[A-Za-z0-9][A-Za-z0-9._:/-]*\\z") | not)
+                then ["SKIP","unsupported image reference",.reference]
+            elif ($platform | test("\\Alinux/[a-z0-9_]+(/[a-z0-9]+)?\\z") | not) or
+                (.local_id | test("\\Asha256:[a-f0-9]{64}\\z") | not)
+                then ["ERROR","unsupported deployed image platform or ID",$ref]
+            elif ($provenance | length) == 0
+                then ["SKIP","no registry manifest is recorded for the deployed image",$ref]
+            elif (.reference | contains("/") | not) and all($provenance[]; . == $container.local_id)
+                then ["SKIP","short image name may be local; use a qualified registry reference",$ref]
+            else ["QUERY","",$ref] end) as $check |
+            [(.container | sanitize), ($check[2] | sanitize), ($platform | sanitize), .local_id,
+             .deployed_manifest, $check[0], $check[1], ($provenance | join(","))] | join("|")
+        ' "$work/deployed.json" > "$work/targets"
+        local container reference platform local_id deployed_manifest decision reason remote_id remote_manifest registry_error
+        local digests deployed_digest tag_id tag_manifest proof_error
+        local -a proofs
+        local -A tag_files=() tag_issues=() target_ids=() target_manifests=() target_issues=()
+        while IFS='|' read -r container reference platform local_id deployed_manifest decision reason digests; do
+            remote_id=''
+            remote_manifest=''
+            if [[ $decision == QUERY ]]; then
+                if ! resolve_target "$reference" "$platform"; then
+                    decision=ERROR
+                    reason=$registry_error
+                elif [[ $deployed_manifest == "$remote_manifest" || ( -z $deployed_manifest && $local_id == "$remote_id" ) ]]; then
+                    decision=CURRENT
+                    reason='deployed image matches the registry tag'
+                else
+                    # A local build can have a manifest without ever being
+                    # published. Check the original digest in this repository.
+                    tag_id=$remote_id
+                    tag_manifest=$remote_manifest
+                    decision=SKIP
+                    reason='deployed image provenance could not be confirmed in this repository'
+                    proof_error=''
+                    IFS=, read -ra proofs <<< "$digests"
+                    for deployed_digest in "${proofs[@]}"; do
+                        if resolve_target "${reference%:*}@$deployed_digest" "$platform"; then
+                            if [[ $deployed_manifest == "$remote_manifest" ||
+                                  ( -z $deployed_manifest && $local_id == "$remote_id" ) ]]; then
+                                if [[ $tag_id == "$remote_id" ]]; then
+                                    decision=CURRENT
+                                    reason='deployed image config matches the registry tag'
+                                else
+                                    decision=UPDATE
+                                    reason='registry tag has a different image for this platform'
+                                fi
+                                break
+                            fi
+                        elif [[ $registry_error != 'registry image or tag not found' ]]; then
+                            proof_error=$registry_error
+                        fi
+                    done
+                    if [[ $decision == SKIP && -n $proof_error ]]; then
+                        decision=ERROR
+                        reason=$proof_error
+                    fi
+                    remote_id=$tag_id
+                    remote_manifest=$tag_manifest
+                fi
+            fi
+            jq -cn --arg container "$container" --arg reference "$reference" --arg platform "$platform" \
+                --arg local_id "$local_id" --arg deployed_manifest "$deployed_manifest" \
+                --arg remote_id "$remote_id" --arg remote_manifest "$remote_manifest" \
+                --arg status "$decision" --arg reason "$reason" \
+                '$ARGS.named' >> "$work/results"
+        done < "$work/targets"
+    fi
+
+    checked=$(date +%s)
+    max_age=$(jq -r '.max_age_seconds // 43200' "$work/config.json")
+    update_pending=$(mktemp -- "$state/.updates.XXXXXXXX")
+    jq -s --argjson checked "$checked" --argjson expires "$((checked + max_age))" \
+        '{version:1,checked_at:$checked,expires_at:$expires,results:.}' "$work/results" > "$update_pending"
+    mv -fT -- "$update_pending" "$update_cache"
+    update_pending=''
+    read_update_cache || die 'Could not read the new cache.'
+    show_updates
+}
+
+if [[ $mode == updates ]]; then
+    run_updates
+    exit
+fi
+
 if [[ $mode == health ]]; then
     exec {health_lock}<"$state"
     flock -xn "$health_lock" || die 'Another health run is active.'
@@ -166,7 +469,7 @@ elif [[ -n $ids ]]; then
             .Config.Labels as $labels | select(($labels["com.docker.compose.oneoff"] // "" | ascii_downcase) != "true") |
             {stack:$labels["com.docker.compose.project"], service:$labels["com.docker.compose.service"],
              dir:$labels["com.docker.compose.project.working_dir"], files:$labels["com.docker.compose.project.config_files"],
-             container:(.Name | ltrimstr("/")), state:.State.Status, health:.State.Health.Status,
+             container:(.Name | ltrimstr("/")), image_id:.Image, state:.State.Status, health:.State.Health.Status,
              exit:.State.ExitCode, started:.State.StartedAt})' > "$work/inspect.json" 2>/dev/null; then
         issue '' 'Docker container inspection failed'
     else
@@ -183,7 +486,11 @@ if [[ $mode == health ]]; then
     mv -fT -- "$next" "$expected"
 fi
 
-jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" \
+printf 'null\n' > "$work/cached.json"
+if [[ $mode == health ]] && jq -e 'any(.pushers[]?; .include_updates == true)' "$work/config.json" >/dev/null; then
+    read_update_cache || printf 'null\n' > "$work/cached.json"
+fi
+jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurpfile cache "$work/cached.json" \
     --slurpfile models "$work/models" --slurpfile issues "$work/issues" \
     --slurpfile inventory "$work/containers.json" '
     $config[0] as $config |
@@ -211,7 +518,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" \
             if $started != null and $now >= $started and $now - $started < ($config.startup_grace_seconds // 120)
             then ["UP","starting within grace"] else ["DOWN","startup grace expired"] end
         else ["DOWN", ("health " + .health)] end |
-        row($container.stack; $container.service; $container.container; .[0]; .[1]);
+        row($container.stack; $container.service; $container.container; .[0]; .[1]) + {image_id:$container.image_id};
     def ref: if .stack == "" then (.container // "host")
              elif .container != null then .stack + "/" + .service + " (" + .container + ")"
              elif .service != null then .stack + "/" + .service else .stack end;
@@ -234,6 +541,20 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" \
         elif $candidate.service != null then
             .stack == $candidate.stack and (.service == $candidate.service or .scope == "discovery")
         else .stack == $candidate.stack end;
+    def update_note($selected):
+        $cache[0] as $saved |
+        if $saved == null or $now < $saved.checked_at or $now >= $saved.expires_at
+        then " | image update status unavailable"
+        else
+            [$saved.results[] as $result |
+                select(any($selected[]; .container == $result.container and .image_id == $result.local_id)) | $result] as $matched |
+            if ($matched | length) == 0 then " | image update status unavailable"
+            else
+                ($matched | map(select(.status == "UPDATE")) | unique_by(.reference,.platform) | length) as $count |
+                " | " + ($count | tostring) + (if $count == 1 then " image update" else " image updates" end) +
+                (if any($matched[]; .status == "ERROR") then " (partial check)" else "" end)
+            end
+        end;
     ($issues + [
         $models[] as $model | $model.services | to_entries[] | .key as $service | .value as $count |
         select($count > 0) |
@@ -251,7 +572,10 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" \
         ($rows | map(select(reported($p.include) and (excluded($p.exclude) | not)))) as $selected |
         ($selected + [explicit($p.include) as $candidate |
             select(($candidate | match($config.exclude) or match($p.exclude)) | not) |
-            select(any($all[]; present($candidate)) | not) | $candidate] | summary) + {name:$p.name,url:$p.url}
+            select(any($all[]; present($candidate)) | not) | $candidate] | summary) +
+        {name:$p.name,url:$p.url} |
+        if $p.include_updates then update_note($selected) as $suffix |
+            .message = (.message[0:(240-($suffix | length))] + $suffix) else . end
     ]}
 ' > "$work/report.json"
 

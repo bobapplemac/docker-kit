@@ -67,10 +67,48 @@ On a fresh disposable Debian 13 VM with Docker Kit's regular profile, install `b
 
 Milestone 4 passed on Debian 13 amd64 with Docker Engine 29.10.2, Compose 5.8.1, and Uptime Kuma 2.5.13. The VM suite covered startup grace, liveness, unhealthy and restarting containers, paused and stopped containers, lost replicas and projects, and one-shot jobs. It checked scoped results, Docker and Compose discovery failures, failed endpoint isolation, URL-encoded messages recorded by Kuma, token redaction, and overlap locking. A minute cron invocation delivered the expected UP heartbeat. The streamed bootstrap was also tested with a local archive fixture.
 
-## Registry updates (later milestone)
+## Check registry updates
 
-`docker-monitor updates` checks running containers' upstream image references (optional stopped containers); `docker-monitor outdated` reads cached results without registry requests; optional `all`, test-email and test-kuma. Cron separate from health (suggested every six hours, stagger hosts). Cache simple JSON under /var/lib/docker-kit; atomic writes, timestamps, per-image errors, stale status. No SQL/database framework. Health reads cache only. Unknown/stale update status is not health failure. Report available updates to Kuma msg, e.g. `6/6 running | 2 updates available`; truncate/summarize within actual supported limits.
+```bash
+sudo docker-monitor updates
+sudo docker-monitor outdated
+```
 
-Start with mutable/same-tag detection using existing registry CLI (evaluate regctl or buildx imagetools; verify authentication and digest semantics). No full image pull. Compare platform-specific remote image identity to actual running container image (not merely current local tag); detect already pulled but not deployed. Handle manifest lists/platforms and local image vs registry digest differences; don't falsely report unrelated architecture updates. Support Docker Hub/GHCR/Quay/LSIO/private OCI registries as validated, reuse appropriate registry auth, distinguish auth/rate limit/network failures from current images. Skip local-only images initially with reason. Later support newer version tags, pinned digests and upstream base images of custom builds; see upgrade contract for version policies. Deduplicate image queries and notifications. No automatic updates.
+`updates` checks the tags used by running Docker containers, including standalone containers. It reads registry metadata through Docker Buildx and uses the credentials of the account running it. For private images, run `docker login` as that account. The Docker Kit regular installer includes Buildx. [Buildx registry inspection](https://docs.docker.com/reference/cli/docker/buildx/imagetools/inspect/)
+
+The check compares the registry tag's Linux platform image with the image actually deployed in each container. It resolves OCI indexes for the deployed architecture and variant, then compares the platform manifest or image configuration. Changing a different architecture in the index leaves the deployed result current. Pulling a replacement tag leaves the original container outdated until it is recreated with the replacement. Docker's image ID and registry manifest digest can identify different objects. [Docker image inspection schema](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/ImageInspect/)
+
+Each tag is resolved once per run, with platform results shared by containers that use that tag. `UPDATE` means the same tag points to a different image for the deployed platform. It does not imply a newer version number. Pinned images and local images without evidence of a registry manifest are skipped. A short single-manifest name can be ambiguous on Docker's containerd image store. Use a qualified reference such as `docker.io/library/example:tag` to make the registry explicit. When the deployed manifest can no longer be found in the repository, the monitor reports unconfirmed provenance. Registry access, rate-limit, network, and platform errors are reported separately from current images where the registry response identifies them.
+
+`outdated` reads the last snapshot at `/var/lib/docker-kit/monitor/updates.json` without using Docker or the network. The cache is root-only and replaced atomically. It contains the UTC check time, expiry, per-container status, and available digests. Missing, stale, and error results return nonzero. Available updates alone leave the exit status successful. A failed Docker inventory leaves any previous snapshot available.
+
+The optional `updates` section lives alongside `health` in the same config. The default checks running containers and treats the snapshot as fresh for 12 hours. Set `include_stopped` to include stopped containers. Set `max_age_seconds` from 60 to 604800 to adjust cache freshness.
+
+```json
+{
+  "updates": {
+    "include_stopped": false,
+    "max_age_seconds": 43200
+  }
+}
+```
+
+For a six-hour update schedule, put a line like this in a separate root-owned cron file.
+
+```cron
+17 */6 * * * root /usr/local/sbin/docker-monitor updates
+```
+
+Registry checks use a separate lock. A health pusher can set `"include_updates": true` to include a count from the fresh cache for matching deployed containers. If no usable snapshot matches the deployed images, the push reports update information as unavailable. Update results do not affect UP or DOWN, and health never contacts registries.
+
+### Registry VM acceptance
+
+On a fresh disposable Debian 13 amd64 VM with Docker Kit's regular profile, install `docker-registry`, `busybox-static`, `python3`, and `apache2-utils`. Run `sudo tests/monitor-updates-vm.sh --disposable-vm` from the checkout. The suite publishes fixture images to a real loopback registry, changes the amd64 and arm64 manifests independently, and checks the running Compose replicas before and after a manual pull and redeploy. It checks request deduplication, Docker login reuse, cache results while the registry is offline, stale and error results, and a health push while a real registry request is blocked.
+
+Milestone 5a passed on Debian 13 amd64 with Docker Engine 29.10.2, Buildx 0.39.1, and Docker Distribution 2.8.3. The amd64 replicas remained current after the arm64 manifest changed. Both showed an update when the amd64 image changed and stayed outdated after a manual pull. Redeploying cleared the update. Cache reads and health pushes completed while a registry refresh held its lock and waited on the registry. The real-Kuma and minute-cron health suite also passed with the updated command.
+
+## Later registry and notification features
+
+Newer-version discovery, pinned-version suggestions, and upstream checks for local builds remain future work. See the [upgrade contract](upgrade.md) for version policies.
 
 Optional SMTP (e.g. msmtp) with server, port, TLS mode, username/password or password_file, sender and recipients. Root-only config, no credentials in output; validate certs. Default on-change notifications for new outstanding target identity; optional daily/weekly digest, always or disabled. Failed sends must not mark notification delivered. Cache remains useful with email disabled. Include host, stack/service, current reference and available update, suggested manual commands. Explicit excludes for images/services/stacks. No need for SMTP dependency if disabled.
