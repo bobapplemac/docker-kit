@@ -41,7 +41,7 @@ sudo docker-host update
 
 Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. The check can run as an ordinary user. The full path works even when `/usr/local/sbin` is absent from the user's `PATH`. The check compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
 
-The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
+The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It lists each replaced or newly installed script with its previous and new revision. When no scripts change, it reports that all scripts are already current. The updater uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
 
 ## Installation requirements
 

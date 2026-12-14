@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`install.sh`](install.sh) | `r7` | Report each installed or updated script with its revision and identify already-current runs. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r6` | Verify update summaries for changed, missing, and already-current scripts. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-host`](bin/docker-host) | `r3` | Add a read-only update check and a command to refresh Docker Kit from one snapshot of main. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r5` | Verify script comparison, one-archive self-update, and failed-update recovery. |
 

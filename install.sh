@@ -3,7 +3,7 @@
 # File:        install.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r6
+# Revision:    r7
 # Modified:    2026-12-14
 # Description: Install or refresh Docker Kit commands and configure new hosts.
 # SPDX-License-Identifier: 0BSD
@@ -56,6 +56,11 @@ checksum() {
     local digest
     digest=$(sha256sum < "$1")
     printf '%s\n' "${digest%% *}"
+}
+script_revision() {
+    local revision
+    revision=$(awk 'NR > 10 { exit } /^# Revision:[[:blank:]]+r[1-9][0-9]*[[:blank:]]*$/ { print $3; exit }' "$1")
+    printf '%s\n' "${revision:-unknown}"
 }
 read_hashes() {
     local path=$1 hash
@@ -135,7 +140,8 @@ check_destinations() {
     done
 }
 publish_tools() {
-    local tool current next record previous
+    local tool current next record previous old_revision new_revision
+    local changed=0
     local -a pending
     [[ -d $kit_state ]] || install -d -m 0700 -- "$kit_state"
     [[ -d $tool_state ]] || install -d -m 0700 -- "$tool_state"
@@ -149,6 +155,9 @@ publish_tools() {
             host_hash=$current
         fi
         if [[ $current != "$next" ]]; then
+            old_revision=missing
+            if [[ -n $current ]]; then old_revision=$(script_revision "$destination/$tool"); fi
+            new_revision=$(script_revision "$stage/$tool")
             previous=$current
             if [[ $tool == docker-host && -n $host_hash ]]; then previous=$host_hash; fi
             # Recognize both sides of an interrupted executable replacement.
@@ -168,7 +177,18 @@ publish_tools() {
         if (( ${#hashes[@]} != 1 )) || [[ ${hashes[0]} != "$next" ]]; then
             write_hashes "$record" "$next"
         fi
+        if [[ $current != "$next" ]]; then
+            changed=1
+            if [[ -z $current ]]; then
+                printf 'Installed %s (missing -> %s).\n' "$tool" "$new_revision"
+            elif [[ $old_revision == "$new_revision" ]]; then
+                printf 'Updated %s (%s -> %s, contents changed).\n' "$tool" "$old_revision" "$new_revision"
+            else
+                printf 'Updated %s (%s -> %s).\n' "$tool" "$old_revision" "$new_revision"
+            fi
+        fi
     done
+    if (( ! changed )); then printf '%s\n' 'All Docker Kit scripts are already current.'; fi
 }
 install_prerequisites() {
     local package
@@ -226,7 +246,6 @@ if [[ ! -v lock_fd ]]; then
     check_destinations "$@"
 fi
 publish_tools "$@"
-printf '%s\n' 'Docker Kit commands are up to date.'
 if [[ ! -f $kit_state/host/identity ]]; then
     printf '%s\n' 'To configure Docker, run:' '  sudo docker-host install'
 fi

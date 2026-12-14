@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r5
+# Revision:    r6
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -179,9 +179,20 @@ docker-host update --check > "$work/check"
 grep -Eq '^docker-restore: missing -> r[0-9]+ \(missing\)$' "$work/check"
 
 : > "$work/downloads"
-docker-host update
+docker-host update > "$work/summary"
 [[ $(wc -l < "$work/downloads") == 1 && -f $work/update-installer-ran ]]
+grep -Fx "Updated docker-host ($(awk '/^# Revision:/ {print $3}' bin/docker-host) -> r900)." "$work/summary"
+cleanup_revision=$(awk '/^# Revision:/ {print $3}' bin/docker-cleanup)
+grep -Fx "Updated docker-cleanup ($cleanup_revision -> $cleanup_revision, contents changed)." "$work/summary"
+grep -Fx "Installed docker-restore (missing -> $(awk '/^# Revision:/ {print $3}' bin/docker-restore))." "$work/summary"
+[[ $(grep -Ec '^(Updated|Installed) ' "$work/summary") == 3 ]]
+if grep -Fq 'already current' "$work/summary"; then exit 1; fi
 for tool in "${tools[@]}"; do cmp -- "$work/docker-kit-main/bin/$tool" "$destination/$tool"; done
+inodes=$(stat -c '%n %i' -- "${paths[@]}")
+docker-host update > "$work/summary"
+grep -Fx 'All Docker Kit scripts are already current.' "$work/summary"
+if grep -Eq '^(Updated|Installed) ' "$work/summary"; then exit 1; fi
+[[ $(stat -c '%n %i' -- "${paths[@]}") == "$inodes" ]]
 docker-host update --check > "$work/check"
 if grep -Evq ' \(current\)$' "$work/check"; then exit 1; fi
 [[ $(wc -l < "$work/check") == "${#tools[@]}" ]]
