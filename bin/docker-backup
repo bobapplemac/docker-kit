@@ -3,9 +3,9 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-14
-# Description: Make a cold local archive of a Docker Compose stack.
+# Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -20,30 +20,159 @@ docker_local() { timeout "$1" docker --host unix:///var/run/docker.sock "${@:2}"
 usage() {
     cat <<'HELP'
 Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|include]
-                          [--require-mount PATH]... [--dry-run]
+                          [--require-mount PATH]... [--remote SSH_ALIAS:/DIRECTORY] [--dry-run]
+       docker-backup --upload ARCHIVE.tar.gz --remote SSH_ALIAS:/DIRECTORY [--dry-run]
 
 Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
 The default directory is /var/backups/docker/HOST/STACK.
 Preserve symlinks by default. Include follows links and archives their contents.
 Use --require-mount for each filesystem that must be mounted before backup.
 Dry run shows the plan and estimated space without stopping containers.
+Remote upload runs after local completion and verifies SHA-256 on the receiver.
+Use --upload to send an existing archive and sidecar without accessing Docker.
 HELP
 }
+
+parse_remote() {
+    remote_host=${remote%%:*}
+    remote_root=${remote#*:}
+    # SSH transports a command string. Restrict both arguments to literal tokens.
+    [[ $remote_host =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && $remote == *:* &&
+        $remote_root =~ ^(/[A-Za-z0-9._-]+)+$ &&
+        $remote_root/ != *'/../'* && $remote_root/ != *'/./'* ]] ||
+        die 'Use --remote SSH_ALIAS:/absolute/path with safe path components and no trailing slash.'
+    local command
+    for command in ssh rsync; do
+        command -v "$command" >/dev/null || die "Install the remote transfer prerequisite: $command."
+    done
+}
+
+check_archive_name() {
+    [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.tar\.gz$ && ${#1} -le 180 ]] ||
+        die 'Use the original backup filename (ASCII letters, digits, dots, underscores and dashes, up to 180 characters).'
+}
+
+ssh_options=(-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o VerifyHostKeyDNS=no
+             -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no
+             -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+
+receiver() {
+    ssh "${ssh_options[@]}" -- "$remote_host" "bash -s -- $remote_root $1 $2 $3" <<'RECEIVER'
+set -euo pipefail
+umask 077
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+root=$1 name=$2 digest=$3 phase=$4
+die() { printf 'docker-backup receiver: %s\n' "$*" >&2; exit 1; }
+private_dir() {
+    [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 700 ]]
+}
+if ! private_dir "$root" || [[ $(realpath -e -- "$root") != "$root" ]]; then
+    die 'Use an existing real destination directory owned by the SSH user with mode 0700.'
+fi
+exec {vault_lock}<"$root"
+flock -w 15 "$vault_lock" || die 'The receiving directory is busy. Retry the existing archive.'
+
+verify_pair() {
+    local dir=$1 sidecar actual
+    private_dir "$dir" || die 'Expected a private archive directory.'
+    [[ -f $dir/$name && ! -L $dir/$name && -f $dir/$name.sha256 && ! -L $dir/$name.sha256 ]] ||
+        die 'The archive and SHA-256 sidecar must both be regular files.'
+    if [[ $(stat -c %s -- "$dir/$name.sha256") != "$((67 + ${#name}))" ]] ||
+        ! IFS= read -r sidecar < "$dir/$name.sha256" || [[ $sidecar != "$digest  $name" ]]; then
+        die 'Received checksum sidecar differs from the sender.'
+    fi
+    actual=$(sha256sum < "$dir/$name") || die 'Cannot hash the received archive.'
+    [[ ${actual%% *} == "$digest" ]] || die 'Received archive failed SHA-256 verification.'
+}
+
+final=$root/${name%.tar.gz}
+incoming=$root/.docker-kit-incoming
+stage=$incoming/$name.$digest
+if [[ -e $final || -L $final ]]; then
+    verify_pair "$final"
+    printf '%s\n' complete
+    exit 0
+fi
+if [[ $phase == prepare ]]; then
+    if [[ ! -e $incoming && ! -L $incoming ]]; then mkdir -m 0700 -- "$incoming"; fi
+    private_dir "$incoming" || die 'The incoming directory must be private.'
+    if [[ ! -e $stage && ! -L $stage ]]; then mkdir -m 0700 -- "$stage"; fi
+    private_dir "$stage" || die 'The archive staging directory must be private.'
+    printf '%s\n' ready
+    exit 0
+fi
+[[ $phase == publish ]] || die 'Unexpected phase.'
+private_dir "$incoming" || die 'The incoming directory must be private.'
+verify_pair "$stage"
+shopt -s dotglob nullglob
+entries=("$stage"/*)
+(( ${#entries[@]} == 2 )) || die 'The staging directory contains extra files. Review it before retrying.'
+if ! mv --no-copy -nT -- "$stage" "$final" || [[ -e $stage ]]; then
+    die 'Could not publish the archive directory without overwriting.'
+fi
+printf '%s\n' complete
+RECEIVER
+}
+
+upload_archive() (
+    local_archive=$1
+    name=${local_archive##*/}
+    check_archive_name "$name"
+    [[ -f $local_archive && ! -L $local_archive &&
+        -f $local_archive.sha256 && ! -L $local_archive.sha256 ]] ||
+        die 'Supply a regular completed archive with its SHA-256 sidecar.'
+    local_archive=$(realpath -e -- "$local_archive") || die 'Cannot resolve the archive path.'
+    IFS= read -r checksum < "$local_archive.sha256" || die 'Cannot read the local sidecar.'
+    expected=${checksum%% *}
+    [[ $expected =~ ^[0-9a-f]{64}$ && $checksum == "$expected  $name" &&
+        $(stat -c %s -- "$local_archive.sha256") == "$((67 + ${#name}))" ]] ||
+        die 'Expected a SHA-256 sidecar for the original archive name.'
+    actual=$(sha256sum < "$local_archive") || die 'Cannot hash the local archive.'
+    [[ ${actual%% *} == "$expected" ]] || die 'The local archive failed SHA-256 verification.'
+
+    target=$remote_host:$remote_root/${name%.tar.gz}
+    printf 'Remote destination: %s\n' "$target"
+    (( ! dry )) || exit 0
+    result=$(receiver "$name" "$expected" prepare) || die 'Receiver could not prepare this upload.'
+    case $result in
+        complete) printf 'Remote archive already verified: %s\n' "$target"; exit 0 ;;
+        ready) ;;
+        *) die 'Unexpected receiver response.' ;;
+    esac
+
+    stage=$remote_root/.docker-kit-incoming/$name.$expected
+    # Take the same lock as verification. Require staging to still exist once
+    # locked, since an overlapping sender may already have published this pair.
+    rsync --checksum --perms --times --chmod=F600,D700 --timeout=60 --secluded-args \
+        --partial-dir=.rsync-partial --rsh="ssh ${ssh_options[*]}" \
+        --rsync-path="flock -w 15 -- $remote_root bash -c 'cd -- $stage && exec rsync \"\$@\"' rsync" -- \
+        "$local_archive" "$local_archive.sha256" "$remote_host:$stage/" ||
+        die 'Rsync upload failed. Retry the existing archive.'
+    result=$(receiver "$name" "$expected" publish) || die 'Receiver could not verify and publish this upload.'
+    [[ $result == complete ]] || die 'Unexpected receiver response.'
+    printf 'Remote archive verified: %s\n' "$target"
+)
 
 stack=''
 destination=''
 symlinks=preserve
+remote=''
+upload=''
+backup_options=0
 dry=0
 declare -a mounts=()
 while (( $# )); do
     case $1 in
         -h|--help) usage; exit ;;
-        --destination|--symlinks|--require-mount)
+        --destination|--symlinks|--require-mount|--remote|--upload)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
             case $1 in
-                --destination) destination=$2 ;;
-                --symlinks) symlinks=$2 ;;
-                --require-mount) mounts+=("$2") ;;
+                --destination) destination=$2; backup_options=1 ;;
+                --symlinks) symlinks=$2; backup_options=1 ;;
+                --require-mount) mounts+=("$2"); backup_options=1 ;;
+                --remote) remote=$2 ;;
+                --upload) upload=$2 ;;
             esac
             shift ;;
         --dry-run) dry=1 ;;
@@ -52,6 +181,13 @@ while (( $# )); do
     esac
     shift
 done
+if [[ -n $remote ]]; then parse_remote; fi
+if [[ -n $upload ]]; then
+    [[ -n $remote && -z $stack && $backup_options == 0 ]] ||
+        die 'Use --upload ARCHIVE with --remote and optional --dry-run.'
+    upload_archive "$upload"
+    exit 0
+fi
 [[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under /opt. See --help.'
 [[ $symlinks == preserve || $symlinks == include ]] || die 'Choose preserve or include for --symlinks.'
 (( EUID == 0 )) || die 'Run as root.'
@@ -244,6 +380,10 @@ archive=$destination/$filename
 sidecar=$archive.sha256
 printf 'Cold backup of %s with symlinks=%s\nDestination: %s\nEstimated space: %s bytes\nContainers to stop and resume: %d\n' \
     "$stack" "$symlinks" "$archive" "$estimate" "${#running[@]}"
+if [[ -n $remote ]]; then
+    check_archive_name "$filename"
+    printf 'Remote destination after local completion: %s/%s\n' "$remote" "${filename%.tar.gz}"
+fi
 (( ! dry )) || exit 0
 
 mkdir -p -- "$destination"
@@ -278,3 +418,11 @@ if ! ln -T -- "$stage/checksum" "$sidecar" || ! ln -T -- "$stage/archive" "$arch
     die 'Could not publish the archive and checksum.'
 fi
 printf 'Backup complete: %s\n' "$archive"
+if [[ -n $remote ]]; then
+    exec {lock_fd}<&-
+    if ! upload_archive "$archive"; then
+        printf 'docker-backup: Local backup complete. Retry the remote copy with:\n  sudo docker-backup --upload %q --remote %q\n' \
+            "$archive" "$remote" >&2
+        exit 1
+    fi
+fi

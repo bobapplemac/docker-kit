@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-backup`](bin/docker-backup) | `r2` | Upload a completed archive with rsync over SSH, verify on the receiver, and retry without accessing Docker. |
+| [`tests/backup-remote-vm.sh`](tests/backup-remote-vm.sh) | `r1` | Exercise interrupted transfer, receiver verification, retry, and restore between disposable VMs. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`install.sh`](install.sh) | `r2` | Install the local backup and restore commands in the streamed bootstrap. |
 | [`bin/docker-backup`](bin/docker-backup) | `r1` | Create a cold local archive and resume the original running containers. |
 | [`bin/docker-restore`](bin/docker-restore) | `r1` | Validate, stage, and restore a local stack archive. |

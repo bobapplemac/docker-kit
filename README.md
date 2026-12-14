@@ -27,7 +27,7 @@ sudo ./install.sh
 
 The [host guide](docs/host.md) covers prerequisites, profile selection, Docker adoption, doctor, repair, uninstall, and VM test results. Use [docker-cleanup](docs/cleanup.md) to review and remove unused images and build cache after an upgrade.
 
-Use [docker-backup and docker-restore](docs/backup-restore.md) to make and restore a local archive of a Compose stack.
+Use [docker-backup and docker-restore](docs/backup-restore.md) to archive a Compose stack, optionally send it over SSH, and restore it from a local copy.
 
 The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks remote backups, monitoring, and upgrades.
 

@@ -1,4 +1,4 @@
-# Local backup and restore
+# Backup and restore
 
 Docker Kit backs up one native Compose project under `/opt/<stack>` as an ordinary `tar.gz` with a SHA-256 sidecar. Install the commands with the [Quick Start](../README.md#quick-start) or from a checkout.
 
@@ -32,6 +32,39 @@ The archive retains numeric owner/group, permissions, timestamps, hardlinks, POS
 
 An ordinary failure or interruption after stopping containers triggers a restart of the original running set. A failed archive write or restart leaves no newly published archive. For a restart failure, the error prints the exact container IDs to recover. Check the daemon and the project with `sudo docker compose ps --all` from the stack, then use the printed `sudo docker start` command for containers that should be running. A hard kill, daemon failure or lost power can prevent automatic recovery. Review the running state before retrying. After verifying no backup is active, remove any abandoned `.docker-kit-backup.*` staging directory from the backup destination.
 
+## Send a completed backup over SSH
+
+Install OpenSSH and rsync on the sender and receiver. The receiver uses Bash, GNU coreutils, and `flock` from `util-linux`. Docker Kit and Docker are only needed on the sender. Set up a dedicated unprivileged SSH account on the receiver with an existing real destination directory that it owns, for example `/srv/docker-backups` with mode `0700`.
+
+Use an SSH alias so the identity, hostname, and port live in standard OpenSSH configuration. For `sudo docker-backup`, configure the alias and known host key for root on the sender. Obtain the receiver host key from a trusted source. The upload uses batch mode and requires a known host key. [OpenSSH client configuration](https://man.openbsd.org/ssh_config)
+
+```sshconfig
+Host backup-vault
+    HostName backups.example.net
+    User docker-backup
+    IdentityFile /root/.ssh/docker-backup
+    IdentitiesOnly yes
+```
+
+```bash
+sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups --dry-run
+sudo docker-backup my-stack --remote backup-vault:/srv/docker-backups
+```
+
+Remote transport is opt-in. The stack resumes and the local archive and checksum are published before SSH connects. Dry run prints the destinations without making a network connection. Use an alias made of letters, digits, dots, underscores, or dashes, beginning with a letter or digit. Use an absolute receiver directory path containing the same characters, with no trailing slash or dot segments.
+
+The receiver stores incomplete uploads in its private `.docker-kit-incoming` directory. Rsync reuses retained partial data on retry. The receiver hashes the staged archive against the SHA-256 sidecar and the sender's expected digest, then renames the directory containing both files into place. The final directory is named after the archive without its `.tar.gz` suffix. The incoming directory and final directory must be on the same filesystem. An existing valid copy can be verified again. A conflicting published copy is left intact. [rsync partial transfer behavior](https://download.samba.org/pub/rsync/rsync.1#opt--partial-dir)
+
+If the upload fails, the exit status is nonzero and the local archive and sidecar remain available. Retry the exact pair using the command printed in the failure message.
+
+```bash
+sudo docker-backup --upload /path/to/backup.tar.gz --remote backup-vault:/srv/docker-backups
+```
+
+`--upload` takes the original archive filename and matching sidecar. It can also ship an earlier local-only backup and can run under any account that can read the pair and authenticate with SSH. It does not access Docker or take the stack lock. For restore, download both files from the published remote directory with rsync or another trusted copy mechanism and pass the local archive to `docker-restore`.
+
+No backups or staging files are automatically pruned. Keep interrupted staging files for retry. If they are no longer needed, inspect and remove abandoned staging directories on the receiver after confirming no transfer is active. Restore only trusted backups because Compose configuration can start services with host privileges.
+
 ## Restore into a new stack directory
 
 Use an archive from a source you trust and review its Compose project before starting it. Run `--list` to validate and list the archive paths. You can also inspect a backup with standard `tar -tzf`.
@@ -54,4 +87,16 @@ On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3
 
 Milestone 3a passed on a disposable Debian 13 amd64 VM with Docker Engine 29.10.2 and Compose 5.8.1. Both restored projects served the original data through their bind mounts. The included archive restored external data after the original link target was moved away. The tests confirmed that a deliberately stopped replica stayed stopped during backup and that the local image and external network kept their IDs. A local download fixture also verified installation of both new commands through the streamed bootstrap.
 
-Remote transfer, retention, per-path symlink rules, replacement restore, and recording exact image identities are deferred. See the [roadmap](roadmap.md).
+### Remote transfer acceptance
+
+Use a disposable Debian 13 sender named `dk-remote-sender` with Docker Kit's regular profile, `rsync`, and `busybox-static`. Configure the sender's root SSH alias `backup-fixture` to reach a separate disposable Debian 13 receiver named `dk-remote-receiver`. The receiver uses rsync and a clean mode-`0700` vault at `/home/debian/archive-vault` owned by the `debian` SSH account. Configure the sender's `backup-fixture-unknown` alias to the same receiver with an unregistered `HostKeyAlias` for the rejection test.
+
+```bash
+sudo tests/backup-remote-vm.sh --disposable-vms
+```
+
+The suite drops the SSH connection while rsync is sending, checks that only private partial files remain, and checks that retry reuses them with the stack lock held. It verifies the same running container startup timestamp before and after the retry. It also corrupts a staged remote archive after rsync succeeds, checks that the receiver refuses to publish it, then retries and restores from a downloaded published copy.
+
+The suite passed between two disposable Debian 13 amd64 VMs with rsync 3.5.0. The retry reused 2,490,080 bytes from the partial archive and the restored service read data with the original SHA-256. An unknown SSH host key and a conflicting published archive were also rejected. The local Milestone 3a suite passed again on the sender.
+
+Retention, per-path symlink rules, other transports, replacement restore, and recording exact image identities remain deferred. See the [roadmap](roadmap.md).
