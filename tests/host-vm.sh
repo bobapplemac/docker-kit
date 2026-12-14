@@ -3,7 +3,7 @@
 # File:        tests/host-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-14
 # Description: Verify Docker host profiles, takeover, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
@@ -32,7 +32,7 @@ reject() {
     fi
 }
 
-install_host() { ./install.sh "${profile_args[@]}" "$@"; }
+install_host() { ./install.sh --with-engine "${profile_args[@]}" "$@"; }
 
 check_profile_defaults() (
     local_sources=/etc/apt/sources.list.d/docker-kit-test-pve.sources
@@ -48,7 +48,7 @@ check_profile_defaults() (
     plan_profile() {
         local expected=$1 plan
         shift
-        plan=$(./install.sh --dry-run "$@" </dev/null)
+        plan=$(./install.sh --with-engine --dry-run "$@" </dev/null)
         grep -Fx "Plan: install $expected (fresh)." <<< "$plan"
         [[ ! -e $state && ! -e $entry ]]
     }
@@ -72,15 +72,15 @@ SOURCES
 ExecStart=/bin/true
 UNIT
     systemctl daemon-reload
-    reject ./install.sh --dry-run </dev/null
+    reject ./install.sh --with-engine --dry-run </dev/null
     plan_profile regular --profile regular
     plan_profile networkless --profile networkless
-    output=$(printf 'invalid\n1\n' | script -qec './install.sh --dry-run' /dev/null)
+    output=$(printf 'invalid\n1\n' | script -qec './install.sh --with-engine --dry-run' /dev/null)
     grep -F 'Choose 1 (regular) or 2 (networkless).' <<< "$output"
     grep -F 'Plan: install regular (fresh).' <<< "$output"
-    output=$(printf '2\n' | script -qec './install.sh --dry-run' /dev/null)
+    output=$(printf '2\n' | script -qec './install.sh --with-engine --dry-run' /dev/null)
     grep -F 'Plan: install networkless (fresh).' <<< "$output"
-    reject script -qec './install.sh --dry-run' /dev/null <<< q
+    reject script -qec './install.sh --with-engine --dry-run' /dev/null <<< q
 
     sed -i 's/Enabled: no/Enabled: yes/' "$local_sources"
     plan_profile networkless
@@ -102,9 +102,9 @@ LOGINCTL
     export FIXTURE_SESSION_TYPE=x11 FIXTURE_REMOTE=yes
     plan_profile regular
     export FIXTURE_REMOTE=no
-    reject ./install.sh --dry-run </dev/null
+    reject ./install.sh --with-engine --dry-run </dev/null
     export FIXTURE_SESSION_TYPE=wayland
-    reject ./install.sh --dry-run </dev/null
+    reject ./install.sh --with-engine --dry-run </dev/null
     [[ ! -e $state && ! -e $entry ]]
     printf 'Passed profile detection fixtures\n'
 )
@@ -157,15 +157,42 @@ case $kind in
         exit
         ;;
     regular)
+        output=$(printf '\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Install Docker Engine now? [y/N]' <<< "$output"
+        [[ ! -e $state && ! -x /usr/bin/docker ]]
         install_host --dry-run
         [[ ! -e $state ]]
-        install_host
+        output=$(printf 'y\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Install Docker Engine now? [y/N]' <<< "$output"
+        "$entry" doctor
+        validation_stack=/opt/kit-lifecycle-validation
+        [[ ! -e $validation_stack ]]
+        mkdir -- "$validation_stack"
+        cat > "$validation_stack/compose.yaml" <<'COMPOSE'
+services:
+  probe:
+    image: busybox:1.37
+    volumes:
+      - persistent:/data
+volumes:
+  persistent: {}
+COMPOSE
+        validation_hash=$(sha256sum < "$validation_stack/compose.yaml")
+        reject "$entry" doctor > "$root/global-doctor"
+        grep -F 'Toolkit commands and prerequisites passed.' "$root/global-doctor"
+        grep -F 'Host checks passed.' "$root/global-doctor"
+        grep -F 'FAIL STORE-001' "$root/global-doctor"
+        reject "$entry" repair --dry-run > "$root/global-repair"
+        grep -F 'Plan: repair regular (fresh).' "$root/global-repair"
+        grep -F 'FAIL STORE-001' "$root/global-repair"
+        [[ $(sha256sum < "$validation_stack/compose.yaml") == "$validation_hash" ]]
+        rm -r -- "$validation_stack"
         invocation=$(systemctl show docker.service -p InvocationID --value)
         network=$(docker network inspect docker-internal --format '{{.Id}}')
         install_host
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(docker network inspect docker-internal --format '{{.Id}}') == "$network" ]]
-        "$entry" doctor
+        "$entry" engine doctor
         docker pull "$image"
         cat > "$root/compose.yaml" <<COMPOSE
 name: host-smoke
@@ -187,9 +214,9 @@ COMPOSE
         reject install_host --subnet 172.26.44.0/24
         jq '."log-opts"."max-file" = "9"' /etc/docker/daemon.json > "$root/drift"
         cp "$root/drift" /etc/docker/daemon.json
-        reject "$entry" doctor
-        "$entry" repair --allow-restart
-        "$entry" doctor
+        reject "$entry" engine doctor
+        "$entry" engine repair --allow-restart
+        "$entry" engine doctor
         ;;
     networkless)
         ip link add dk-foreign type bridge
@@ -201,9 +228,9 @@ COMPOSE
         install_host --dry-run
         install_host
         ./install.sh
-        reject ./install.sh --profile regular --dry-run
-        reject ./install.sh --subnet 172.26.44.0/24 --dry-run
-        "$entry" doctor
+        reject ./install.sh --with-engine --profile regular --dry-run
+        reject ./install.sh --with-engine --subnet 172.26.44.0/24 --dry-run
+        "$entry" engine doctor
         docker pull "$image"
         docker create --name host-log-check --network none "$image" true >/dev/null
         docker inspect --format '{{json .HostConfig.LogConfig}}' host-log-check |
@@ -240,34 +267,49 @@ COMPOSE
         printf 'deb [arch= %s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable\n' \
             "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list
         rm /etc/docker/daemon.json
+        systemctl stop docker.service docker.socket
+        output=$(printf 'n\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
+        [[ ! -e $state ]]
+        reject systemctl is-active --quiet docker.service
+        if output=$(printf 'y\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
+        grep -F 'Start Docker Engine to complete adoption? [y/N]' <<< "$output"
+        [[ ! -e $state ]]
+        reject systemctl is-active --quiet docker.service
+        systemctl start docker.service
         seed_workloads
         dpkg -r docker-buildx-plugin
         invocation=$(systemctl show docker.service -p InvocationID --value)
         version=$(dpkg-query -W -f='${Version}' docker-ce)
-        plan=$(script -qec './install.sh --dry-run' /dev/null </dev/null)
+        plan=$(script -qec './install.sh --with-engine --dry-run' /dev/null </dev/null)
         grep -F 'Keep official Docker packages at their installed versions.' <<< "$plan"
         grep -F 'Install missing docker-buildx-plugin.' <<< "$plan"
         if grep -Fq 'Restart Docker now' <<< "$plan"; then exit 1; fi
         [[ -f /etc/apt/sources.list.d/docker.list && ! -e $state && ! -e /etc/docker/daemon.json ]]
-        reject ./install.sh --profile networkless --dry-run
+        reject ./install.sh --with-engine --profile networkless --dry-run
         output=$(printf '\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
+        [[ ! -e $state && -f /etc/apt/sources.list.d/docker.list ]]
+        [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
+        output=$(printf 'y\n\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Daemon defaults are staged.' <<< "$output"
         [[ $(dpkg-query -W -f='${db:Status-Status}' docker-buildx-plugin) == installed ]]
-        reject "$entry" doctor
-        output=$("$entry" install </dev/null)
+        reject "$entry" engine doctor
+        output=$("$entry" engine install </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
-        output=$(script -qec '/usr/local/sbin/docker-kit install --defer-restart' /dev/null </dev/null)
+        output=$(script -qec '/usr/local/sbin/docker-kit engine install --defer-restart' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(dpkg-query -W -f='${Version}' docker-ce) == "$version" ]]
         check_workloads
-        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-kit install' /dev/null)
+        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-kit engine install' /dev/null)
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Restarting Docker to apply daemon settings.' <<< "$output"
         [[ $(systemctl show docker.service -p InvocationID --value) != "$invocation" ]]
-        "$entry" doctor
-        output=$(script -qec '/usr/local/sbin/docker-kit install' /dev/null </dev/null)
+        "$entry" engine doctor
+        output=$(script -qec '/usr/local/sbin/docker-kit engine install' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         check_workloads
         ;;
@@ -276,7 +318,7 @@ COMPOSE
         seed_workloads
         plan=$(install_host --dry-run)
         grep -F 'Replace Debian Docker packages with the official packages' <<< "$plan"
-        reject ./install.sh --profile networkless --dry-run
+        reject ./install.sh --with-engine --profile networkless --dry-run
         reject install_host </dev/null
         [[ ! -e $state ]]
         mkdir -p "$root/dependent/DEBIAN"
@@ -296,16 +338,41 @@ CONTROL
             grep -x installed
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         dpkg -r docker-kit-test-dependent
-        printf 'y\n' | script -qec './install.sh' /dev/null
+        printf 'y\ny\n' | script -qec './install.sh' /dev/null
         dpkg-query -W -f='${db:Status-Status}\n' docker-ce | grep -x installed
-        "$entry" doctor
+        "$entry" engine doctor
         check_workloads
         ;;
 esac
 
+# Removing the toolkit preserves the running Engine and its management profile.
+invocation=$(systemctl show docker.service -p InvocationID --value)
+daemon_hash=$(sha256sum < /etc/docker/daemon.json)
+identity_hash=$(sha256sum < "$state/identity")
+before_containers=$(docker ps -q --no-trunc | sort)
+commands=(docker-kit docker-backup docker-restore docker-cleanup docker-monitor)
+./install.sh --tools-only
 "$entry" uninstall --dry-run
+[[ -x $entry ]]
+printf '\n# Local edit\n' >> /usr/local/sbin/docker-cleanup
+reject "$entry" uninstall --yes
+[[ -x $entry ]]
+install -m 0755 bin/docker-cleanup /usr/local/sbin/docker-cleanup
 "$entry" uninstall --yes
-[[ ! -e $entry && -d /var/lib/docker && -f /etc/docker/daemon.json ]]
+for command in "${commands[@]}"; do [[ ! -e /usr/local/sbin/$command ]]; done
+[[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
+[[ $(sha256sum < /etc/docker/daemon.json) == "$daemon_hash" ]]
+[[ $(sha256sum < "$state/identity") == "$identity_hash" ]]
+[[ $(docker ps -q --no-trunc | sort) == "$before_containers" ]]
+
+output=$(script -qec './install.sh' /dev/null </dev/null)
+grep -F 'Docker Engine is already managed by Docker Kit.' <<< "$output"
+"$entry" engine doctor
+[[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
+"$entry" engine uninstall --dry-run
+"$entry" engine uninstall --yes
+for command in "${commands[@]}"; do [[ -x /usr/local/sbin/$command ]]; done
+[[ -d /var/lib/docker && -f /etc/docker/daemon.json ]]
 if dpkg-query -W -f='${db:Status-Status}\n' docker-ce 2>/dev/null | grep -qx installed; then exit 1; fi
 if [[ $kind == adopt || $kind == replace ]]; then
     [[ $(cat /var/lib/docker/volumes/host-smoke-foreign/_data/value) == 'volume retained' ]]

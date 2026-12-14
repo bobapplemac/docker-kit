@@ -10,13 +10,20 @@ With Bash, curl, CA certificates and sudo (or a root shell), stream the installe
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
 
-The bootstrap installs any missing Toolkit prerequisites, including `jq`, then installs the five Docker Kit commands in `/usr/local/sbin`. Use `sudo docker-kit install --dry-run` to preview the Docker configuration, or run the install directly.
+The bootstrap downloads one archive from GitHub over HTTPS without using Git. It installs the five Docker Kit commands and offers to install or adopt Docker Engine when a terminal is available. Press Enter to skip Engine setup. An unattended run defaults to the toolkit only.
 
 ```bash
-sudo docker-kit install
+sudo docker-kit engine install --dry-run
+sudo docker-kit engine install
 ```
 
-Use `/usr/local/sbin/docker-kit update --check` to compare installed scripts with `main` and `sudo docker-kit update` to refresh them without reconfiguring or restarting Docker. If you edited an installed command, the updater stops and tells you which file to review. If you still have `docker-host`, rerun the quick-start bootstrap once to switch to `docker-kit`.
+For an unattended setup with Docker Engine, pass `--with-engine` to the bootstrap.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash -s -- --with-engine
+```
+
+Use `/usr/local/sbin/docker-kit update --check` to compare installed scripts with `main` and `sudo docker-kit update` to refresh them without restarting or reconfiguring Docker. APT handles Engine updates. If you still have `docker-host`, rerun the quick-start bootstrap to switch to `docker-kit`.
 
 To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
 
@@ -24,11 +31,13 @@ To inspect the scripts or test them from a local checkout, clone `main` and run 
 git clone --branch main https://github.com/bobapplemac/docker-kit.git
 cd docker-kit
 sudo ./install.sh --tools-only
-sudo docker-kit install --dry-run
-sudo docker-kit install
+sudo docker-kit engine install --dry-run
+sudo docker-kit engine install
 ```
 
 To refresh from a checkout, run `git pull --ff-only` and `sudo ./install.sh --tools-only`.
+
+`sudo docker-kit doctor` checks the toolkit, Engine, and deployed stacks. `sudo docker-kit uninstall` removes the toolkit and leaves Docker running. To remove Docker Engine explicitly, use `sudo docker-kit engine uninstall`. [Repair and removal](docs/host.md#doctor-repair-and-uninstall)
 
 ## Validate Compose stacks
 

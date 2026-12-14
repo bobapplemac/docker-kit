@@ -6,6 +6,13 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-kit`](bin/docker-kit) | `r5` | Offer interactive Engine setup, separate toolkit and Engine removal, and add toolkit-wide doctor and repair. |
+| [`install.sh`](install.sh) | `r9` | Launch the toolkit installer from a single HTTPS snapshot or a checkout and pass through terminal input. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r8` | Verify the streamed setup prompt, unattended defaults, and toolkit repair. |
+| [`tests/host-vm.sh`](tests/host-vm.sh) | `r4` | Verify setup and adoption prompts and independent toolkit and Engine removal. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-kit`](bin/docker-kit) | `r4` | Rename `docker-host` to `docker-kit` and add Compose validation for checkouts and Docker hosts. |
 | [`bin/docker-backup`](bin/docker-backup) | `r4` | Share project, storage, and deployed mount checks with the Compose validator. |
 | [`bin/docker-restore`](bin/docker-restore) | `r2` | Use the shared project and storage checks on staged Compose files. |

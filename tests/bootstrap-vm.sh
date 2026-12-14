@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r7
+# Revision:    r8
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -61,9 +61,9 @@ tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main/bin
 cat > "$work/mock-bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 12 && ${10} == -o && ${12} == https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ]]
+[[ $# == 13 && $1 == --disable && ${11} == -o && ${13} == https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ]]
 touch -- "$KIT_BOOTSTRAP_FIXTURE/downloaded"
-cp -- "$KIT_BOOTSTRAP_FIXTURE/main.tar.gz" "${11}"
+cp -- "$KIT_BOOTSTRAP_FIXTURE/main.tar.gz" "${12}"
 MOCK
 chmod +x "$work/mock-bin/curl"
 
@@ -74,9 +74,8 @@ reject ./install.sh --tools-only --profile regular
 assert_absent
 
 if ! command -v jq >/dev/null; then
-    reject ./install.sh --dry-run > "$work/missing-preview" 2>&1
-    grep -Fq 'Would install missing prerequisites:' "$work/missing-preview"
-    grep -Fq 'jq' "$work/missing-preview"
+    reject ./install.sh --with-engine --dry-run > "$work/missing-preview" 2>&1
+    grep -Fq 'Install the prerequisite: jq' "$work/missing-preview"
     [[ $(package_status) == "$before_packages" ]]
 fi
 
@@ -91,13 +90,18 @@ reject bash < install.sh
 rm -- "$conflict" "$work/downloaded"
 assert_absent
 
-bash < install.sh
+bash < install.sh > "$work/noninteractive"
 assert_tools_installed
+grep -Fq 'To configure Docker Engine, run sudo docker-kit engine install.' "$work/noninteractive"
 [[ -f $work/downloaded ]]
+output=$(printf '\n' | script -qec 'cat install.sh | bash' /dev/null)
+grep -F 'Install Docker Engine now? [y/N]' <<< "$output"
+grep -F 'Docker Engine setup skipped.' <<< "$output"
+assert_tools_installed
 for package in "${packages[@]}"; do
     [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$package") == installed ]]
 done
-docker-kit install --profile regular --dry-run > "$work/ready-preview"
+docker-kit engine install --profile regular --dry-run > "$work/ready-preview"
 grep -Fq 'Plan: install' "$work/ready-preview"
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 
@@ -150,9 +154,9 @@ MOCK
 install -m 0755 -- "$work/update-curl" "$curl_fixture"
 trap 'rm -f -- "$curl_fixture"; rm -rf -- "$work"' EXIT
 
-awk 'NR == 2 {print "touch -- \"$KIT_BOOTSTRAP_FIXTURE/update-installer-ran\""} 1' install.sh \
-    > "$work/docker-kit-main/install.sh"
-sed 's/^# Revision:    r[0-9]\+$/# Revision:    r900/' bin/docker-kit > "$work/docker-kit-main/bin/docker-kit"
+# Only the downloaded executable can leave the marker. Check mode never executes it.
+awk 'NR == 2 {print "touch -- \"$KIT_BOOTSTRAP_FIXTURE/update-installer-ran\""} 1' bin/docker-kit |
+    sed 's/^# Revision:    r[0-9]\+$/# Revision:    r900/' > "$work/docker-kit-main/bin/docker-kit"
 tar -C "$work" -czf "$work/update.tar.gz" docker-kit-main
 state=/var/lib/docker-kit/tools
 before=$(sha256sum -- "${paths[@]}" "$state"/*.sha256)
@@ -198,4 +202,15 @@ if grep -Evq ' \(current\)$' "$work/check"; then exit 1; fi
 [[ $(wc -l < "$work/check") == "${#tools[@]}" ]]
 [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 [[ $(package_status) == "$after_packages" ]]
-printf '%s\n' 'Self-update and check passed.'
+docker-kit doctor > "$work/doctor"
+grep -F 'Toolkit commands and prerequisites passed.' "$work/doctor"
+rm -- "$destination/docker-monitor"
+reject docker-kit doctor > "$work/doctor"
+grep -F 'Missing toolkit command' "$work/doctor"
+docker-kit repair --dry-run > "$work/repair"
+grep -F 'Would refresh the toolkit' "$work/repair"
+[[ ! -e $destination/docker-monitor ]]
+docker-kit repair
+cmp -- "$work/docker-kit-main/bin/docker-monitor" "$destination/docker-monitor"
+docker-kit doctor
+printf '%s\n' 'Self-update, check, and toolkit repair passed.'

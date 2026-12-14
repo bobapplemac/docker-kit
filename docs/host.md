@@ -6,18 +6,18 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie with systemd, root access, APT access to the configured Debian repositories, and HTTPS access to Docker’s repository. `install.sh` installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command uses Bash, curl, and CA certificates for the initial download. Docker host installation registers `/usr/local/sbin/docker-kit` and keeps root-only management state under `/var/lib/docker-kit/host`.
+Use Debian 13 Trixie with systemd, root access, and APT access to the configured Debian repositories. Engine setup also needs HTTPS access to Docker’s repository. Toolkit installation installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command needs Bash, curl, and CA certificates for the initial HTTPS download. Engine management state is root-only under `/var/lib/docker-kit/host`.
 
-The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap installs or refreshes the commands from a single `main` archive. From a trusted checkout, `--tools-only` uses local files. Both routes leave Docker packages, daemon configuration, and running containers alone. They reuse identical executables and replace copies that match a recorded checksum. The first refresh also recognizes copies shipped before the bootstrap recorded checksums. Both routes stop before replacing any command if a destination contains unrecognized bytes or a symlink.
+The [README quick start](../README.md#quick-start) downloads one `main` archive and runs that snapshot’s `docker-kit install`. A trusted checkout uses its local files. Both routes reuse identical executables, replace copies that match a recorded checksum, and stop if a destination contains an unrecognized file or symlink. Some older copies are recognized by their original checksums.
 
-A checkout run with no arguments configures Docker on a first run without any Docker Kit commands or state. Later runs with no arguments refresh the commands only. To configure Docker explicitly after a commands-only install, run `sudo docker-kit install`. Host uninstall removes the managed `docker-kit` command. The standalone cleanup, backup, restore, and monitor commands remain available.
+After installing the toolkit, an interactive run offers to install Docker Engine on a clean host or standardize an existing installation. Press Enter or answer no to keep the Engine as it is. An already managed Engine is skipped. Unattended installs default to toolkit only. Use `--tools-only` to skip the offer, or `--with-engine` to explicitly run Engine setup, optionally with `--profile` or restart flags. Git is unnecessary.
 
 If the host still uses `docker-host`, rerun the [Quick Start](../README.md#quick-start) bootstrap to install `docker-kit`. The bootstrap migrates the managed executable checksum and removes recognized copies of `docker-host`. Locally modified copies are flagged for review. Use `docker-kit` in schedules and scripts after the migration. Docker packages, settings, and running containers stay in place.
 
 ```bash
 sudo ./install.sh --tools-only
-sudo docker-kit install --dry-run
-sudo docker-kit install
+sudo docker-kit engine install --dry-run
+sudo docker-kit engine install
 sudo docker-kit doctor
 ```
 
@@ -58,6 +58,8 @@ File validation uses the Compose plugin to render the project offline for all pr
 
 Host validation adds the canonical `/opt/<stack>/compose.yaml` check and compares the model with running and stopped containers and their mounts. With no stack specified it also discovers Compose files without containers and flags standalone containers. Inventory can cover deleted containers only through a Compose file that remains on disk. The command runs without changing or stopping projects, and reports rule IDs and affected services or paths.
 
+Use `docker-kit validate --host --definitions-only` to check the files under `/opt` without inspecting a daemon.
+
 - **PASS** means the applicable checks succeeded. The current checks cover project identity and layout, volume types, required local inputs, bind mount paths, bind drift, shared-network aliases, and the networkless profile on managed hosts.
 - **WARN** covers host dependencies, external symlink targets, missing checkout paths that must be provisioned, or advice such as declaring a health check. Audit external data separately, especially when a backup preserves the symlink without copying the target.
 - **FAIL** means a requirement was violated or required evidence such as local Docker inventory was unavailable. Examples include named or anonymous data volumes, external file inputs, a missing deployed bind source, and a mount that differs from Compose.
@@ -90,17 +92,17 @@ The same regular install command handles fresh hosts, installs provisioned by th
 
 When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. The host installer reuses or creates `docker-internal` without changing existing attachments or Compose files.
 
-When daemon settings require a restart and Docker is running, interactive `docker-kit install` asks whether to restart Docker now. Answer yes to apply the settings immediately, including settings staged by an earlier run. Press Enter or answer no to leave the settings staged. An unattended adoption stages them by default. Use `--allow-restart` to approve a restart in advance or `--defer-restart` to stage the settings without a prompt. Doctor reports pending settings until Docker restarts. The restart can interrupt running containers, and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
+When daemon settings require a restart and Docker is running, interactive `docker-kit engine install` asks whether to restart Docker now. Answer yes to apply the settings immediately, including settings staged by an earlier run. Press Enter or answer no to leave the settings staged. An unattended adoption stages them by default. A stopped official Engine is still detected during toolkit installation. Starting it to complete adoption requires separate approval or `--allow-restart`. Doctor reports pending settings until Docker restarts. The restart can interrupt running containers, and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
 
 When Debian’s `docker.io` and `docker-cli` packages are present, the installer plans to replace them with Docker’s official packages. Confirm the restart at the prompt. For unattended runs, approve downtime in the install command.
 
 ```bash
-sudo ./install.sh --allow-restart
+sudo docker-kit engine install --allow-restart
 ```
 
 The preview lists the intended package replacement. During apply, Docker Kit refreshes package metadata and simulates the exact APT transaction before removing installed packages. The transaction selects Docker’s stable packages and refuses additional removals or changes to other installed package versions. This path requires downtime. Docker Kit records the active Docker storage path and image store and checks both after the upgrade. It supports the legacy `overlay2` and containerd `overlayfs` stores. Review application restart policies and have a recovery snapshot or backup before a package replacement. Containers, images, volumes, config, and Compose files remain on disk throughout the transaction. A custom daemon command line, ambiguous package or repository setup, or incompatible storage configuration requires administrator review.
 
-## Repair and uninstall
+## Doctor, repair, and uninstall
 
 ```bash
 sudo docker-kit doctor
@@ -108,11 +110,16 @@ sudo docker-kit repair --dry-run
 sudo docker-kit repair --allow-restart
 sudo docker-kit uninstall --dry-run
 sudo docker-kit uninstall --yes
+sudo docker-kit engine doctor
+sudo docker-kit engine repair --dry-run
+sudo docker-kit engine uninstall --dry-run
 ```
 
-Doctor exits nonzero on the first actionable problem. Repair reconciles tracked daemon defaults and recreates a missing regular bridge. Use `--defer-restart` to stage changed daemon settings. Repair preserves unrelated keys and reports conflicts in administrator-owned values.
+Top-level doctor checks toolkit files and prerequisites, runs Engine doctor on managed hosts, and validates Compose stacks when the Compose plugin is available. Top-level repair can restore missing toolkit commands or prerequisites from `main` and runs Engine repair on managed hosts. Both report stack findings. Stack files remain operator-owned. Locally modified commands require review before repair. Use the `engine` subcommands for Engine-only checks and repair. Engine repair reconciles tracked daemon defaults and recreates a missing regular bridge. Use `--defer-restart` to stage daemon changes.
 
-Uninstall stops Docker and removes the official Docker packages, including on adopted hosts. It removes the toolkit command and its active management state. Docker and containerd data, `/opt` stacks, daemon settings, repository configuration, and original configuration backups are retained for recovery. Uninstall does not downgrade or reinstall previous packages.
+Top-level uninstall removes the toolkit commands and their checksum ledger. It leaves Docker running and preserves its configuration, APT sources, containers, workload data, and Engine management record. Operator-authored toolkit configuration and data also stay in place. The preview flags references in cron files it recognizes. Reinstall the toolkit to resume managing the same Engine.
+
+`docker-kit engine uninstall` previews and removes the managed official Docker packages after approval. This stops Docker and leaves the Docker Kit commands, workload data, daemon settings, and APT configuration in place. Use `--yes` to confirm unattended removal. Refresh older Docker Kit installations before using the new toolkit-only uninstall.
 
 ## Recover from a failed run
 
