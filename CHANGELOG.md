@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-host`](bin/docker-host) | `r3` | Add a read-only update check and a command to refresh Docker Kit from one snapshot of main. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r5` | Verify script comparison, one-archive self-update, and failed-update recovery. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-host`](bin/docker-host) | `r2` | Ask whether to restart Docker during interactive installs with daemon settings ready to apply. |
 | [`tests/host-vm.sh`](tests/host-vm.sh) | `r2` | Verify the restart prompt, deferred settings, and activation after approval on an adopted host. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r4` | Test refreshing a command from its recorded revision as the toolkit gains new script revisions. |

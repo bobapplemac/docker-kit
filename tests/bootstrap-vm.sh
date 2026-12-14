@@ -3,7 +3,7 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r4
+# Revision:    r5
 # Modified:    2026-12-14
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
@@ -135,3 +135,56 @@ install -m 0755 -- "$work/docker-kit-main/bin/docker-cleanup" "$destination/dock
 assert_tools_installed
 [[ $(package_status) == "$after_packages" ]]
 printf '%s\n' 'Checkout and streamed bootstrap installation and refresh passed.'
+
+# The installed command uses a fixed PATH and downloads a single snapshot.
+curl_fixture=$destination/curl
+[[ ! -e $curl_fixture && ! -L $curl_fixture ]]
+cat > "$work/update-curl" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 13 && $1 == --disable && ${11} == -o &&
+    ${13} == https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ]]
+printf 'download\n' >> "$KIT_BOOTSTRAP_FIXTURE/downloads"
+cp -- "$KIT_BOOTSTRAP_FIXTURE/update.tar.gz" "${12}"
+MOCK
+install -m 0755 -- "$work/update-curl" "$curl_fixture"
+trap 'rm -f -- "$curl_fixture"; rm -rf -- "$work"' EXIT
+
+awk 'NR == 2 {print "touch -- \"$KIT_BOOTSTRAP_FIXTURE/update-installer-ran\""} 1' install.sh \
+    > "$work/docker-kit-main/install.sh"
+sed 's/^# Revision:    r[0-9]\+$/# Revision:    r900/' bin/docker-host > "$work/docker-kit-main/bin/docker-host"
+tar -C "$work" -czf "$work/update.tar.gz" docker-kit-main
+state=/var/lib/docker-kit/tools
+before=$(sha256sum -- "${paths[@]}" "$state"/*.sha256)
+docker-host update --check > "$work/check"
+grep -Eq '^docker-host: r[0-9]+ -> r900 \(differs from main\)$' "$work/check"
+grep -Eq '^docker-cleanup: (r[0-9]+) -> \1 \(differs from main\)$' "$work/check"
+grep -Eq '^docker-monitor: (r[0-9]+) -> \1 \(current\)$' "$work/check"
+[[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
+[[ ! -e $work/update-installer-ran ]]
+
+mv -- "$work/update.tar.gz" "$work/held.tar.gz"
+reject docker-host update
+[[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
+[[ ! -e $work/update-installer-ran ]]
+mv -- "$work/held.tar.gz" "$work/update.tar.gz"
+
+printf '\n# Local edit\n' >> "$conflict"
+before=$(sha256sum -- "${paths[@]}" "$state"/*.sha256)
+reject docker-host update
+[[ $(sha256sum -- "${paths[@]}" "$state"/*.sha256) == "$before" ]]
+install -m 0755 -- bin/docker-cleanup "$conflict"
+rm -- "$destination/docker-restore"
+docker-host update --check > "$work/check"
+grep -Eq '^docker-restore: missing -> r[0-9]+ \(missing\)$' "$work/check"
+
+: > "$work/downloads"
+docker-host update
+[[ $(wc -l < "$work/downloads") == 1 && -f $work/update-installer-ran ]]
+for tool in "${tools[@]}"; do cmp -- "$work/docker-kit-main/bin/$tool" "$destination/$tool"; done
+docker-host update --check > "$work/check"
+if grep -Evq ' \(current\)$' "$work/check"; then exit 1; fi
+[[ $(wc -l < "$work/check") == "${#tools[@]}" ]]
+[[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
+[[ $(package_status) == "$after_packages" ]]
+printf '%s\n' 'Self-update and check passed.'

@@ -19,7 +19,7 @@ sudo docker-host install
 sudo docker-host doctor
 ```
 
-Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes. The streamed test uses a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
+Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes and self-updates. The streamed install and self-update tests use a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
 
 If a checkout preview reports missing prerequisites, run `sudo ./install.sh --tools-only` before retrying the preview. The preview itself is read-only.
 
@@ -31,6 +31,17 @@ When you omit `--profile`, the installer chooses in this order.
 4. A console-only Debian host defaults to regular.
 
 Use `--profile regular` or `--profile networkless` to override detection on a new installation. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-host --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
+
+## Update Docker Kit
+
+```bash
+docker-host update --check
+sudo docker-host update
+```
+
+Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. A check can run as an ordinary user. It compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
+
+The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
 
 ## Installation requirements
 

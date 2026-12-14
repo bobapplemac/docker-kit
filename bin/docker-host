@@ -3,9 +3,9 @@
 # File:        bin/docker-host
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
+# Revision:    r3
 # Modified:    2026-12-14
-# Description: Install, inspect, repair, and uninstall Docker on Debian hosts.
+# Description: Manage Docker on Debian hosts and refresh Docker Kit commands.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -41,6 +41,7 @@ usage() {
 Usage:
   ./install.sh [INSTALL OPTIONS]
   docker-host install [INSTALL OPTIONS]
+  docker-host update [--check]
   docker-host doctor
   docker-host repair [--dry-run] [--allow-restart|--defer-restart]
   docker-host uninstall [--dry-run] [--yes]
@@ -51,6 +52,7 @@ Options:
   --profile regular|networkless  Select the profile for install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --dry-run                      Preview install, repair, or uninstall without changes.
+  --check                        Compare installed Docker Kit scripts with main (update only).
   --allow-restart                Approve replacement, restart, or recovery (install/repair).
   --defer-restart                Stage settings for a planned restart (install/repair).
                                  Cannot be combined with --allow-restart.
@@ -67,9 +69,78 @@ apply daemon settings. The default answer is to defer the restart.
 HELP
 }
 
+script_revision() {
+    awk 'NR > 10 { exit } /^# Revision:[[:blank:]]+r[1-9][0-9]*[[:blank:]]*$/ { print $3; exit }' "$1"
+}
+
+update_tools() (
+    local check_only=0 work listing member tool installed_file current latest status
+    local -a tools=()
+    local -A revisions
+    case ${1:-} in
+        --help|-h) usage; return ;;
+        --check) check_only=1; shift ;;
+    esac
+    (( $# == 0 )) || die 'Usage: docker-host update [--check]'
+    (( check_only || EUID == 0 )) || die 'Run sudo docker-host update.'
+    command -v curl >/dev/null || die 'Install the prerequisite: curl.'
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+        -o "$work/main.tar.gz" https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ||
+        die 'Could not download Docker Kit from main.'
+
+    # Extract only the expected files to fixed paths in our private directory.
+    listing=$(tar -tzf "$work/main.tar.gz") || die 'Could not read the main archive.'
+    mkdir -- "$work/bin"
+    while IFS= read -r member; do
+        [[ $member =~ ^docker-kit-main/bin/(docker-[a-z0-9]+(-[a-z0-9]+)*)$ ]] || continue
+        tool=${BASH_REMATCH[1]}
+        [[ ! -v 'revisions[$tool]' ]] || die "Duplicate $tool in the main archive."
+        tar -xOzf "$work/main.tar.gz" -- "$member" > "$work/bin/$tool" ||
+            die "Could not read $tool from the main archive."
+        latest=$(script_revision "$work/bin/$tool")
+        [[ -n $latest ]] || die "No revision found for $tool in the main archive."
+        tools+=("$tool")
+        revisions[$tool]=$latest
+    done <<< "$listing"
+    [[ -v 'revisions[docker-host]' ]] || die 'The main archive is missing docker-host.'
+
+    if (( check_only )); then
+        for tool in "${tools[@]}"; do
+            installed_file=${entry%/*}/$tool
+            current=unknown
+            if [[ -L $installed_file || ( -e $installed_file && ! -f $installed_file ) ]]; then
+                status='review installed path'
+            elif [[ ! -e $installed_file ]]; then
+                current=missing
+                status='missing'
+            else
+                if [[ -r $installed_file ]]; then
+                    current=$(script_revision "$installed_file")
+                    current=${current:-unknown}
+                fi
+                status='differs from main'
+                if cmp -s -- "$installed_file" "$work/bin/$tool"; then status=current; fi
+            fi
+            printf '%s: %s -> %s (%s)\n' "$tool" "$current" "${revisions[$tool]}" "$status"
+        done
+        return
+    fi
+
+    tar -xOzf "$work/main.tar.gz" -- docker-kit-main/install.sh > "$work/install.sh" ||
+        die 'Could not read install.sh from the main archive.'
+    [[ -s $work/install.sh ]] || die 'install.sh in the main archive is empty.'
+    chmod 0755 -- "$work/bin/docker-host"
+    bash "$work/install.sh" --tools-only
+)
+
 operation=${1:-help}
 case $operation in
     --help|-h|help) usage; exit 0 ;;
+    update) shift; update_tools "$@"; exit ;;
     install|doctor|repair|uninstall) shift ;;
     *) usage >&2; die "Unknown operation: $operation" ;;
 esac
