@@ -1,6 +1,6 @@
 # Docker Kit — host and deployment standard
 
-MUST, SHOULD, and MAY have their usual normative meanings. See the [host guide](docs/host.md#acceptance) for tested installer behavior and the utility contracts for open decisions.
+MUST, SHOULD, and MAY have their usual normative meanings. See the [host guide](host.md#acceptance) for tested installer behavior and the utility contracts for open decisions.
 
 ## 1. Scope and philosophy
 

@@ -1,5 +1,7 @@
 # Initial Codex handoff prompt
 
+This archived prompt records the original Milestone 0 instructions and repository layout. See the [Milestone 0 review](../milestone-0.md) for the outcome and the [roadmap](../roadmap.md) for the current implementation sequence.
+
 You are helping me build `docker-kit`, my canonical opinionated Docker installation and convenience toolkit for Debian 13 and compatible derivatives.
 
 Read AGENTS.md, SPECIFICATION.md, ROADMAP.md and docs/ in full. The specification captures my deployment conventions; the utility contracts describe the intended eventual feature set, not an instruction to implement everything now. I want a collection of small, readable shell scripts on top of bog-standard Docker, Docker Compose and Linux/Unix administration tools — not a Docker management engine, wrapper platform, daemon, framework or speculative library. Python is acceptable where genuinely justified, especially the deferred upgrade wizard.

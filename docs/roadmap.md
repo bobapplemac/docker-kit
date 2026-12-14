@@ -15,6 +15,6 @@ This is a sequence of small deliverables, not a request to implement them all. E
 | 6 | Reevaluate after real use | Consolidate only actual duplication; assess language/dependencies; first-pass utility suite usable without wizard |
 | 7+ | Deferred docker-upgrade | Simple registry pull first, then pinned edits, builds, versioned Dockerfiles, optional x-upgrade/hooks; Nextcloud acceptance |
 
-Milestone 1 implementation and [VM validation](docs/host.md#acceptance) are complete.
+Milestone 1 implementation and [VM validation](host.md#acceptance) are complete.
 
-Tests may use disposable VMs, shell fixtures and mocked endpoints. No live host operations without explicit permission. Test capabilities rather than claim support from static analysis. Document manual recovery. Use native commands in docs so toolkit is never required. Suggested initial repository layout: README.md, AGENTS.md, SPECIFICATION.md, ROADMAP.md, LICENSE (owner chooses), install.sh when implemented, bin/ as commands are added, config/ as required, docs/, examples/, tests/. Do not create a lib/ until justified.
+Tests may use disposable VMs, shell fixtures and mocked endpoints. No live host operations without explicit permission. Test capabilities rather than claim support from static analysis. Document manual recovery. Use native commands in docs so toolkit is never required. Do not create a lib/ until justified.

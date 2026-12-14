@@ -2,6 +2,8 @@
 
 The starter contains the host standard, utility contracts, roadmap, and illustrative Compose fragments. The host contract governs the next implementation. This review records evidence and proposals for owner approval.
 
+The [original handoff prompt](archive/codex-start.md) records the scope of the initial review.
+
 ## Installer reviewed
 
 Andrew J. Moore (`bobapplemac`), `docker-install-debian.sh`, script revision **1.23**, modified **2026-07-01**. GitHub Gist revision **`49b190d9cb14a77f5521c9a07d288b3d65666a79`**. The gist is marked Secret. The revision link serves as the reference. [Pinned installer revision](https://gist.github.com/bobapplemac/ed4ec692bb8363fc32f658f181eeebac/49b190d9cb14a77f5521c9a07d288b3d65666a79)

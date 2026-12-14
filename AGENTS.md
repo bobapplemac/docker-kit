@@ -1,6 +1,6 @@
 # Instructions for coding agents
 
-Read SPECIFICATION.md, ROADMAP.md, and the relevant utility contract before making changes. Implement only the current explicitly requested milestone; do not implement future milestones, create placeholder commands, or expand scope because a future requirement exists. Report discrepancies and unresolved decisions rather than silently redefining the standard.
+Read `docs/specification.md`, `docs/roadmap.md`, and the relevant utility contract before making changes. Implement only the current explicitly requested milestone; do not implement future milestones, create placeholder commands, or expand scope because a future requirement exists. Report discrepancies and unresolved decisions rather than silently redefining the standard.
 
 - Prefer readable Bash and standard Debian/GNU utilities; orchestrate Docker/Compose rather than reimplementing them. Python is acceptable for genuinely difficult structured transformations or archive safety, especially the deferred upgrade wizard. Do not build a platform, daemon, web UI, database service, framework, mandatory wrapper, or speculative shared library. Extract duplication only when demonstrated.
 - Use native Compose files; all deployed applications must remain operable without Docker Kit. Preserve comments, formatting and user-authored configuration. Never introduce a custom deployment DSL.
