@@ -3,9 +3,9 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
+# Revision:    r3
 # Modified:    2026-12-14
-# Description: Check streamed and checkout toolkit installation on a clean VM.
+# Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -114,4 +114,25 @@ after_packages=$(package_status)
 [[ $(stat -c '%n %i' -- "${paths[@]}") == "$inodes" && ! -e $work/downloaded ]]
 [[ $(package_status) == "$after_packages" ]]
 if grep -Fq 'Installing missing Docker Kit prerequisites' "$work/repeat"; then exit 1; fi
-printf '%s\n' 'Checkout and streamed bootstrap VM acceptance passed.'
+
+# Publish a changed archive on a VM with commands from an older bootstrap.
+rm -r -- /var/lib/docker-kit/tools
+printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-host"
+printf '\n# Updated fixture\n' >> "$work/docker-kit-main/bin/docker-cleanup"
+tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main/bin
+bash < install.sh
+cmp -- "$work/docker-kit-main/bin/docker-host" "$destination/docker-host"
+cmp -- "$work/docker-kit-main/bin/docker-cleanup" "$destination/docker-cleanup"
+[[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
+
+# A changed local command blocks the entire refresh, even for unrelated tools.
+printf '\n# Local edit\n' >> "$destination/docker-cleanup"
+before=$(sha256sum < "$destination/docker-cleanup")
+reject ./install.sh
+[[ $(sha256sum < "$destination/docker-cleanup") == "$before" ]]
+cmp -- "$work/docker-kit-main/bin/docker-host" "$destination/docker-host"
+install -m 0755 -- "$work/docker-kit-main/bin/docker-cleanup" "$destination/docker-cleanup"
+./install.sh
+assert_tools_installed
+[[ $(package_status) == "$after_packages" ]]
+printf '%s\n' 'Checkout and streamed bootstrap installation and refresh passed.'

@@ -6,6 +6,11 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`install.sh`](install.sh) | `r6` | Refresh installed Docker Kit commands without reconfiguring Docker and preserve local changes. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r3` | Verify changed command refresh, legacy recognition, and protection of locally edited commands. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`install.sh`](install.sh) | `r5` | Install missing core prerequisites before the Docker host handoff or a checkout install. |
 | [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r2` | Verify prerequisite setup, read-only preview, and safe reruns. |
 

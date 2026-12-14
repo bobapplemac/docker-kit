@@ -8,12 +8,14 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 Use Debian 13 Trixie with systemd, root access, APT access to the configured Debian repositories, and HTTPS access to Docker’s repository. `install.sh` installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command uses Bash, curl, and CA certificates for the initial download. Docker host installation registers `/usr/local/sbin/docker-host` and keeps root-only management state under `/var/lib/docker-kit/host`.
 
-The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap downloads the commands from a single `main` archive. From a trusted checkout, `--tools-only` installs the same commands from local files. Both routes reuse identical installed copies and stop if a destination contains a different file or a symlink. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available.
+The [README quick start](../README.md#quick-start) installs the commands before configuring Docker. Its streamed bootstrap installs or refreshes the commands from a single `main` archive. From a trusted checkout, `--tools-only` uses local files. Both routes leave Docker packages, daemon configuration, and running containers alone. They reuse identical executables and replace copies that match a recorded checksum. The first refresh also recognizes copies shipped before the bootstrap recorded checksums. Both routes stop before replacing any command if a destination contains unrecognized bytes or a symlink.
+
+A checkout run with no arguments configures Docker on a first run without any Docker Kit commands or state. Later runs with no arguments refresh the commands only. To configure Docker explicitly after a commands-only install, run `sudo docker-host install`. Host uninstall removes the managed `docker-host` command. The standalone cleanup, backup, restore, and monitor commands remain available.
 
 ```bash
 sudo ./install.sh --tools-only
-sudo ./install.sh --dry-run
-sudo ./install.sh
+sudo docker-host install --dry-run
+sudo docker-host install
 sudo docker-host doctor
 ```
 
@@ -80,6 +82,7 @@ Uninstall stops Docker and removes the official Docker packages, including on ad
 
 ## Recover from a failed run
 
+- If a script refresh stops, rerun the bootstrap after resolving the reported error. It records executable checksums under `/var/lib/docker-kit/tools` and can finish an interrupted replacement. If interrupted while replacing `docker-host`, doctor may report a checksum mismatch until the refresh finishes. If the installer reports a locally modified command, back up the file and move it out of `/usr/local/sbin` before retrying.
 - Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the Docker host install with the original profile after correcting the problem.
 - If installation stopped after writing a first-start guard, leave the toolkit’s systemd drop-ins in place until the retry has validated and published the daemon config. They keep package or boot activation from starting Docker with the wrong profile. A failed package transaction may need administrator recovery before retrying. For replacement, check `dpkg --audit` and review the package transaction before using native APT recovery commands.
 - Adoption backs up the original legacy source to `/var/lib/docker-kit/host/docker.list.original` before conversion. If interrupted in between, rerunning uses that backup to finish the conversion. A backup of an existing changed daemon config is stored as `daemon.json.original` in the same directory.

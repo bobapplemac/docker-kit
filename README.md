@@ -16,15 +16,19 @@ The bootstrap installs any missing Toolkit prerequisites, including `jq`, then i
 sudo docker-host install
 ```
 
+To update Docker Kit, rerun the same `curl | bash` command. It refreshes the commands from `main` without reconfiguring or restarting Docker. If you edited an installed command, the installer stops and tells you which file to review.
+
 To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
 
 ```bash
 git clone --branch main https://github.com/bobapplemac/docker-kit.git
 cd docker-kit
 sudo ./install.sh --tools-only
-sudo ./install.sh --dry-run
-sudo ./install.sh
+sudo docker-host install --dry-run
+sudo docker-host install
 ```
+
+To refresh from a checkout, run `git pull --ff-only` and `sudo ./install.sh --tools-only`.
 
 The [host guide](docs/host.md) covers prerequisites, profile selection, Docker adoption, doctor, repair, uninstall, and VM test results. Use [docker-cleanup](docs/cleanup.md) to review and remove unused images and build cache after an upgrade.
 
