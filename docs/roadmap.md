@@ -18,11 +18,11 @@ The first suite below is development history. No production host has adopted Doc
 | J | Explicit one-time setup, reviewed reconciliation, local values and actual-state doctor. |
 | K | Optional bounded sanitized export and narrowly authorized waiver edits with snippet fallback. No general writer, embedded AI or unattended upgrades. |
 
-### B planning constraints
+### B · archive boundaries and size
 
-Reuse `docker-backup`'s Python `archive_size` walk and independent `check_capacity`. Account for included logical file bytes separately from archive overhead, reserve and compressed size. Count hardlinks consistently with the archive and report the largest contributing directories where practical. Start with a proposed **5 GiB** threshold including ordinary local data. Show the estimate on dry-run. Above the limit require interactive confirmation before downtime, or refuse unattended runs without explicit authorization. Provide a configurable threshold and a per-run override. If the cold estimate grows beyond authorization, abort and recover safely. Size approval can never override mount identity, traversal or capacity checks. Review units, growth policy and interface in B. Do not require a metadata schema for this.
+A is accepted. B uses the existing archive walk for logical bytes, hardlink accounting and largest contributors. The [backup contract](backup-restore.md#size-and-capacity) defines the 5 GiB default, bounded CLI and cron settings, interactive approval and cold recheck. Mount and capacity checks always apply. Keep the checksum pair. Defer selective policies and manifest changes to E and H.
 
-### Before C · validation architecture review
+### Accepted validation architecture
 
 | Boundary today | Input, consumer and result | Disposition |
 |---|---|---|

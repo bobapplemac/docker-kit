@@ -3,7 +3,7 @@
 # File:        tests/backup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
+# Revision:    r4
 # Modified:    2026-12-16
 # Description: Verify cold backup, staged restore, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
@@ -101,12 +101,12 @@ backup --dry-run --require-mount /
 [[ -z $(inventory) && $(state "$app") == running ]]
 reject backup --dry-run --require-mount "$work/external"
 reject "$kit/bin/docker-backup" "${stack##*/}" --destination "$stack/output" --dry-run
-reject "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/external/output" --symlinks include --dry-run
+reject "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/external/output" --symlinks include --include-root "$work/external" --dry-run
 ln -s "$work/missing" "$stack/broken"
-reject backup --symlinks include
+reject backup --symlinks include --include-root "$work/external"
 rm -- "$stack/broken"
 ln -s .. "$stack/data/cycle"
-reject backup --symlinks include
+reject backup --symlinks include --include-root "$work/external"
 rm -- "$stack/data/cycle"
 [[ $(state "$app") == running && -z $(inventory) ]]
 
@@ -130,7 +130,7 @@ if grep -Fq '/external/nested/value' "$work/tar-list"; then exit 1; fi
 restore --list "$preserved" > "$work/restore-list"
 grep -Fxq "\"${stack##*/}/settings.yml\"" "$work/restore-list"
 
-backup --symlinks include
+backup --symlinks include --include-root "$work/external"
 included=$(find "$work/archives" -type f -name '*.tar.gz' ! -samefile "$preserved")
 tar -tzf "$included" > "$work/tar-list"
 grep -Fxq "${stack##*/}/external/nested/value" "$work/tar-list"

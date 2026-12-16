@@ -3,7 +3,7 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r5
+# Revision:    r6
 # Modified:    2026-12-16
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
@@ -20,12 +20,15 @@ docker_local() { timeout -k 5 "$1" docker --host unix:///var/run/docker.sock "${
 usage() {
     cat <<'HELP'
 Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|include]
+                          [--include-root PATH]... [--max-size SIZE]
                           [--require-mount PATH]... [--remote SSH_ALIAS:/DIRECTORY] [--dry-run]
        docker-backup --upload ARCHIVE.tar.gz --remote SSH_ALIAS:/DIRECTORY [--dry-run]
 
 Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
 The default directory is /var/backups/docker/STACK.
-Preserve symlinks by default. Include follows links and archives their contents.
+Preserve links by default. Include needs --include-root for each external target.
+Use --max-size for an estimated logical data ceiling (bytes or K/M/G/T in powers of 1024).
+Default: DOCKER_BACKUP_MAX_SIZE or 5G. Larger backups need prior authorization.
 Use --require-mount for each filesystem needed for backup or safe restart.
 Dry run shows the plan and estimated space without stopping containers.
 Remote upload runs after local completion and verifies SHA-256 on the receiver.
@@ -157,6 +160,9 @@ upload_archive() (
 stack=''
 destination=''
 symlinks=preserve
+max_size=${DOCKER_BACKUP_MAX_SIZE-5G}
+explicit_limit=0
+declare -a include_roots=()
 remote=''
 upload=''
 backup_options=0
@@ -165,11 +171,13 @@ declare -a mounts=()
 while (( $# )); do
     case $1 in
         -h|--help) usage; exit ;;
-        --destination|--symlinks|--require-mount|--remote|--upload)
+        --destination|--symlinks|--include-root|--max-size|--require-mount|--remote|--upload)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
             case $1 in
                 --destination) destination=$2; backup_options=1 ;;
                 --symlinks) symlinks=$2; backup_options=1 ;;
+                --include-root) include_roots+=("$2"); backup_options=1 ;;
+                --max-size) max_size=$2; explicit_limit=1; backup_options=1 ;;
                 --require-mount) mounts+=("$2"); backup_options=1 ;;
                 --remote) remote=$2 ;;
                 --upload) upload=$2 ;;
@@ -195,6 +203,11 @@ for command in docker jq python3; do
     command -v "$command" >/dev/null || die "Install the prerequisite: $command."
 done
 
+[[ $symlinks == include || ${#include_roots[@]} == 0 ]] || die '--include-root requires --symlinks include.'
+[[ $max_size =~ ^[1-9][0-9]{0,17}[KMGT]?$ ]] || die 'Use a positive byte count or a size such as 50G.'
+limit=$(numfmt --from=iec -- "$max_size") || die 'Invalid maximum size.'
+[[ $limit =~ ^[1-9][0-9]{0,17}$ ]] || die 'Maximum size is out of range.'
+
 source=/opt/$stack
 [[ $(realpath -e -- "$source") == "$source" && -d $source && -f $source/compose.yaml && ! -L $source/compose.yaml ]] ||
     die "Expected a real stack directory with a regular compose.yaml at $source."
@@ -210,6 +223,7 @@ destination=$(realpath -m -- "${destination:-/var/backups/docker/$stack}") ||
 
 work=$(mktemp -d)
 stage=
+stage_identity=
 recovery=none
 declare -a running=()
 
@@ -227,22 +241,30 @@ check_mounts() {
 # are excluded from the archive. Mount IDs distinguish same-device bind mounts.
 storage_identity() {
     check_mounts || return 1
-    timeout -k 2 30 python3 -I - "$work/binds" "${mounts[@]}" <<'PY'
+    timeout -k 2 30 python3 -I - "$work" "${mounts[@]}" <<'PY'
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
 try:
     required = set(sys.argv[2:])
-    paths = set(os.fsdecode(p) for p in Path(sys.argv[1]).read_bytes().split(b"\0") if p)
+    work = Path(sys.argv[1])
+    paths = {os.fsdecode(p) for p in (work / "binds").read_bytes().split(b"\0") if p}
+    roots = [p for p in (work / "roots").read_bytes().split(b"\0") if p]
+    paths.update(map(os.fsdecode, roots))
     mounts = {}
     with open("/proc/self/mountinfo", "rb") as table:
         for line in table:
             fields, _, fs = line.partition(b" - ")
             mid, _, device, root, target, flags, *_ = fields.split()
             kind, source, *_ = fs.split()
+            # mountinfo includes bind mounts that share their parent's st_dev.
+            point = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), target)
+            if any(point.startswith(root_path + b"/") for root_path in roots):
+                sys.exit(f"docker-backup: Refusing nested mount {os.fsdecode(point)!r}.")
             mounts[mid] = [device, root, target, flags, kind, source]
 
     for path in sorted(paths | required):
@@ -321,6 +343,10 @@ resume() {
     printf '%s\n' 'Original running set verified.' >&2
 }
 
+same_stage() {
+    [[ -n $stage_identity && $(stat -Lc '%d:%i' -- "$stage") == "$stage_identity" && ! -L $stage ]]
+}
+
 cleanup() {
     local status=$? cleanup_failed=0
     trap - EXIT
@@ -331,7 +357,10 @@ cleanup() {
         printf '%s\n' 'Verify required filesystems, bind paths and container identities before manually starting any stopped originals. Check docker compose ps --all.' >&2
         if (( status == 0 )); then status=1; fi
     fi
-    if [[ -n $stage ]]; then
+    if [[ -n $stage ]] && ! same_stage; then
+        printf 'docker-backup: Cannot verify staging directory. Inspect %q before cleanup.\n' "$stage" >&2
+        cleanup_failed=1
+    elif [[ -n $stage ]]; then
         # A sidecar published before a failed archive link belongs to this run only.
         if [[ $sidecar -ef $stage/checksum && ! $archive -ef $stage/archive ]]; then
             rm -f -- "$sidecar" || cleanup_failed=1
@@ -387,76 +416,153 @@ while IFS= read -r -d '' bind; do
     esac
     [[ -e $bind ]] || die "A bind source is unavailable: $bind"
 done < "$work/binds"
+printf '%s\0' "$source" "${include_roots[@]}" > "$work/roots"
 storage_identity > "$work/storage" || die 'Storage preflight failed.'
 
-if [[ $symlinks == include ]]; then
-    printf '%s\n' 'Include follows links and may archive large external stores. Ensure outside writers are quiesced.' >&2
-fi
+iec() { numfmt --to=iec-i --suffix=B --round=nearest --format='%.2f' -- "$1"; }
+
+# The cold pass also writes the exact names for GNU tar. Never let tar
+# independently recurse into a directory that was absent during inspection.
 archive_size() {
-    python3 -I - "$source" "$destination" "$symlinks" "$1" <<'PY'
+    python3 -I - "$work" "$destination" "$symlinks" "$1" "$limit" <<'PY'
 import json
 import os
+from pathlib import Path
 import stat
 import sys
 
-source, destination, policy, phase = sys.argv[1:]
+work = Path(sys.argv[1])
+destination, policy, phase, limit = sys.argv[2:]
+roots = [os.fsdecode(p) for p in (work / "roots").read_bytes().split(b"\0") if p]
+source = roots[0]
+identities = {row[0]: row for row in map(json.loads, (work / "storage").read_text().splitlines())}
+links = {}
+used = set()
 seen_dirs = set()
 seen_files = set()
-size = 1024 * 1024
-# Detect aliases even when the destination is reached through a bind mount.
-existing = destination
-while not os.path.isdir(existing):
-    existing = os.path.dirname(existing)
-destination_stat = os.stat(existing)
-destination_inode = (destination_stat.st_dev, destination_stat.st_ino)
+contributions = {}
+included = entries = 0
 
 
-def walk(path):
-    global size
-    info = os.lstat(path)
-    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+def inside(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+def record(path, info, follow):
+    # ctime also catches changed directory membership and same-size replacements.
+    checks.write(json.dumps([path, follow, info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size]) + "\n")
+
+
+def walk(path, real, root, group):
+    global included, entries
+    entries += 1
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):
         raise ValueError("control characters in archive paths are unsupported")
+    info = os.lstat(real)
+    if phase == "cold":
+        members.write(os.fsencode(path[len("/opt/"):]) + b"\0")
+        record(path, info, False)
     if stat.S_ISLNK(info.st_mode):
-        target = os.readlink(path)
-        if any(ord(char) < 32 or ord(char) == 127 for char in target):
+        target = os.readlink(real)
+        if any(ord(c) < 32 or ord(c) == 127 for c in target):
             raise ValueError("control characters in symlink targets are unsupported")
+        links[path] = [target]
         if policy == "preserve":
-            size += 2048
             return
-        resolved = os.path.realpath(path, strict=True)
+        real = os.path.realpath(real, strict=True)
+        if not inside(real, root):
+            if root != source or real not in roots[1:] or real in used:
+                raise ValueError(f"unapproved or repeated external link at {path!r}. Review --include-root")
+            used.add(real)
+            root = real
+        info = os.stat(real)
+        if phase == "cold":
+            record(path, info, True)
+        links[path].extend([real, info.st_dev, info.st_ino])
         if phase == "plan":
-            print(f"Include {json.dumps(path)} -> {json.dumps(resolved)}", file=sys.stderr)
-        info = os.stat(path)
+            print(f"Include {path!r} -> {real!r}", file=sys.stderr)
 
-    size += 2048
     inode = (info.st_dev, info.st_ino)
     if stat.S_ISDIR(info.st_mode):
-        real = os.path.realpath(path, strict=True)
-        if os.path.commonpath((real, destination)) == real or inode == destination_inode:
+        if inode == destination_inode:
             raise ValueError("the destination is inside the archived tree")
         if inode in seen_dirs:
-            raise ValueError("a directory or symlink cycle was found")
+            raise ValueError("a directory is reached more than once (alias or cycle)")
         seen_dirs.add(inode)
-        with os.scandir(path) as entries:
-            for entry in entries:
-                walk(entry.path)
-        seen_dirs.remove(inode)
+        # Split large top-level directories once. Direct files stay in their
+        # parent bucket, so no bytes appear in both a parent and a child.
+        if path != source and "/" not in group:
+            group = path[len(source) + 1:]
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with open(f"/proc/self/fdinfo/{fd}") as details:
+                mid = next(line.split()[1] for line in details if line.startswith("mnt_id:"))
+            if mid != identities[root][5] or os.readlink(f"/proc/self/fd/{fd}") != real:
+                raise ValueError(f"unexpected mount or redirected directory at {path!r}")
+            with os.scandir(fd) as children:
+                for child in children:
+                    walk(os.path.join(path, child.name), os.path.join(real, child.name),
+                         root, group)
+        finally:
+            os.close(fd)
     elif stat.S_ISREG(info.st_mode):
         if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
             raise ValueError("setuid and setgid files are unsupported")
         if inode not in seen_files:
             seen_files.add(inode)
-            size += info.st_size
+            included += info.st_size
+            group = group or os.path.basename(path)
+            contributions[group] = contributions.get(group, 0) + info.st_size
     else:
-        raise ValueError(f"unsupported file type at {json.dumps(path)}")
+        raise ValueError(f"unsupported file type at {path!r}")
 
 
 try:
-    walk(source)
-    print(size + size // 20)
-except (OSError, ValueError, RecursionError) as error:
-    sys.exit(f"docker-backup: Preflight failed: {error}")
+    for i, root in enumerate(roots):
+        if root != os.path.realpath(root, strict=True) or not os.path.isabs(root):
+            raise ValueError("include roots must be absolute canonical paths")
+        if i and (root.count("/") < 2 or root.split("/")[1] in
+                  {"dev", "proc", "sys", "etc", "run", "boot", "usr"}):
+            raise ValueError(f"refusing broad or system include root {root!r}")
+        if any(inside(root, other) or inside(other, root) or os.path.samefile(root, other)
+               for other in roots[:i]):
+            raise ValueError("overlapping archive roots")
+        if inside(destination, root) or inside(str(work.resolve()), root):
+            raise ValueError("the destination or temporary directory is inside the archived tree")
+    existing = Path(destination)
+    while not existing.is_dir():
+        existing = existing.parent
+    info = existing.stat()
+    destination_inode = (info.st_dev, info.st_ino)
+    with (work / "members").open("wb") as members, (work / "checks").open("w") as checks:
+        walk(source, source, source, "")
+    if used != set(roots[1:]):
+        raise ValueError("each --include-root must match an external symlink target")
+    scope = work / "links"
+    if phase == "plan":
+        scope.write_text(json.dumps(links))
+    elif links != json.loads(scope.read_text()):
+        raise ValueError("symlink scope changed during shutdown")
+    if included > int(limit):
+        with (work / "largest").open("w") as report:
+            for name, size in sorted(contributions.items(), key=lambda x: (-x[1], x[0]))[:5]:
+                print(size, ascii(name), file=report)
+    estimate = included + entries * 2048 + 1024 * 1024
+    if estimate >= 10**18:
+        raise ValueError("estimated archive exceeds supported size")
+    (work / "size").write_text(f"{included} {estimate + estimate // 20}\n")
+except (OSError, ValueError, RecursionError, StopIteration) as error:
+    sys.exit(f"docker-backup: Archive {phase} failed: {error}")
 PY
+    read -r included estimate < "$work/size"
+    printf 'Included file data (%s): %s (limit %s)\n' "$1" "$(iec "$included")" "$(iec "$limit")"
+    if (( included > limit )); then
+        local size name
+        printf 'Size limit exceeded (%s bytes > %s bytes). Largest contributors:\n' "$included" "$limit" >&2
+        while read -r size name; do
+            printf '  %12s  %s\n' "$(iec "$size")" "$name" >&2
+        done < "$work/largest"
+    fi
 }
 
 check_capacity() {
@@ -466,28 +572,42 @@ check_capacity() {
         existing=$(dirname -- "$existing")
     done
     available=$(df -B1 --output=avail -- "$existing" | awk 'END {print $1}')
-    if [[ ! $available =~ ^[0-9]+$ ]] || (( available < estimate )); then
-        die "Destination lacks estimated capacity ($estimate bytes needed)."
-    fi
+    [[ $available =~ ^[0-9]+$ ]] || die 'Cannot determine destination capacity.'
+    printf 'Estimated space: %s (available %s)\n' "$(iec "$estimate")" "$(iec "$available")"
+    (( available >= estimate )) || die 'Destination lacks estimated capacity.'
 }
 
-estimate=$(archive_size plan) || die 'Archive contents failed preflight.'
+archive_size plan
 check_capacity
 
 stamp=$(date -u +%Y%m%dT%H%M%S%NZ)
 filename=${host}_${stack}_${stamp}.tar.gz
 archive=$destination/$filename
 sidecar=$archive.sha256
-printf 'Cold backup of %s with symlinks=%s\nDestination: %s\nEstimated space: %s bytes\nContainers to stop and resume: %d\n' \
-    "$stack" "$symlinks" "$archive" "$estimate" "${#running[@]}"
+printf 'Cold backup of %s with symlinks=%s\nDestination: %s\nContainers to stop and resume: %d\n' \
+    "$stack" "$symlinks" "$archive" "${#running[@]}"
 if [[ -n $remote ]]; then
     check_archive_name "$filename"
     printf 'Remote destination after local completion: %s/%s\n' "$remote" "${filename%.tar.gz}"
+fi
+if (( included > limit )); then
+    if (( dry )); then
+        printf '%s\n' 'Dry run only. Increase --max-size before an unattended backup.' >&2
+    elif (( explicit_limit )) || [[ ! -t 0 ]]; then
+        die 'Size limit exceeded. Review the scope and supply a larger bounded --max-size if intended.'
+    else
+        # An interactive exception covers a small shutdown allowance, never unlimited growth.
+        approved=$((included + included / 20))
+        read -r -p "Allow up to $(iec "$approved") ($approved bytes, 5% headroom) for this backup? [y/N] " answer || answer=
+        [[ ${answer,,} == y || ${answer,,} == yes ]] || die 'Backup cancelled before downtime.'
+        limit=$approved
+    fi
 fi
 (( ! dry )) || exit 0
 
 mkdir -p -- "$destination"
 stage=$(mktemp -d -- "$destination/.docker-kit-backup.XXXXXXXX")
+stage_identity=$(stat -Lc '%d:%i' -- "$stage")
 check_project running || die 'Project membership or state changed before backup.'
 check_storage || die 'Storage changed before backup.'
 if (( ${#running[@]} )); then
@@ -495,26 +615,71 @@ if (( ${#running[@]} )); then
     docker_local 300 container stop "${running[@]}" >/dev/null || die 'Could not stop every running container.'
 fi
 check_project cold || die 'Cannot confirm the original project is fully stopped.'
-if ! check_storage; then
-    # A failed safety check must not become a retry through the EXIT trap.
-    if [[ $recovery == pending ]]; then recovery=blocked; fi
-    die 'Storage verification failed after stopping the stack.'
-fi
-estimate=$(archive_size cold) || die 'Archive contents changed or became unavailable after stopping the stack.'
+guard_cold_storage() {
+    if ! check_storage; then
+        # Never turn a failed safety check into a retry through the EXIT trap.
+        if [[ $recovery == pending ]]; then recovery=blocked; fi
+        die 'Storage verification failed after stopping the stack.'
+    fi
+}
+guard_cold_storage
+archive_size cold
+(( included <= limit )) || die 'Cold backup exceeds the authorized size.'
 check_capacity
+guard_cold_storage
+same_stage || die 'Backup destination changed before archiving.'
 
 tar_options=(--format=pax --acls --xattrs '--xattrs-include=user.*' --numeric-owner)
 if [[ $symlinks == include ]]; then tar_options+=(--dereference); fi
-tar "${tar_options[@]}" -C /opt -czf "$stage/archive" -- "$stack" ||
+tar "${tar_options[@]}" -C /opt -czf "$stage/archive" --no-recursion --null -T "$work/members" ||
     die 'Tar failed. No archive was published.'
+guard_cold_storage
+# Recheck only the listed paths, before application writes resume. A nonrecursive
+# tar alone would silently miss files added to an already scanned directory.
+python3 -I - "$work/checks" <<'PY'
+import json
+import os
+import sys
+
+try:
+    with open(sys.argv[1]) as records:
+        for line in records:
+            path, follow, *expected = json.loads(line)
+            info = os.stat(path, follow_symlinks=follow)
+            if [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size] != expected:
+                sys.exit(f"docker-backup: Source changed during archiving at {path!r}.")
+except (OSError, ValueError) as error:
+    sys.exit(f"docker-backup: Cannot verify archived source: {error}")
+PY
 if [[ $recovery == pending ]]; then
     resume || die 'No archive was published because containers did not resume.'
 fi
 
-if ! gzip -t -- "$stage/archive" || ! tar -tzf "$stage/archive" > /dev/null; then
-    die 'Archive verification failed.'
-fi
+same_stage || die 'Backup destination changed during archiving.'
+gzip -t -- "$stage/archive" || die 'Archive verification failed.'
+# Verify the actual member sequence and logical data against the cold pass.
+python3 -I - "$stage/archive" "$work/members" "$included" <<'PY'
+import hashlib
+import os
+import sys
+import tarfile
+
+names = hashlib.sha256()
+total = 0
+try:
+    with tarfile.open(sys.argv[1], "r|gz", stream=True) as archive:
+        for member in archive:
+            names.update(os.fsencode(member.name) + b"\0")
+            total += member.size
+    with open(sys.argv[2], "rb") as members:
+        if total != int(sys.argv[3]) or names.digest() != hashlib.file_digest(members, "sha256").digest():
+            sys.exit("docker-backup: Archive members or data size differ from the cold inventory.")
+except (OSError, EOFError, tarfile.TarError) as error:
+    sys.exit(f"docker-backup: Archive verification failed: {error}")
+PY
 digest=$(sha256sum < "$stage/archive")
+check_storage || die 'Storage changed before publication.'
+same_stage || die 'Backup destination changed before publication.'
 printf '%s  %s\n' "${digest%% *}" "$filename" > "$stage/checksum"
 if ! ln -T -- "$stage/checksum" "$sidecar" || ! ln -T -- "$stage/archive" "$archive"; then
     die 'Could not publish the archive and checksum.'

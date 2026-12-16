@@ -6,7 +6,7 @@ Docker Kit backs up one native Compose project under `/opt/<stack>` as an ordina
 sudo install -m 0755 -t /usr/local/sbin bin/docker-kit bin/docker-backup bin/docker-restore
 ```
 
-Use Debian 13 with Bash, Python 3, GNU tar and coreutils, `jq`, `util-linux` (including `unshare` with network namespace access), and the Docker Compose plugin. Restore of archives with ACLs also uses `setfacl` from the `acl` package. Run as root to read the stack and preserve numeric ownership. Compose must be in a regular `compose.yaml`, with the project name matching the stack directory.
+Use Debian 13 with Bash, Python 3.13, GNU tar and coreutils, `jq`, `util-linux` (including `unshare` with network namespace access), and the Docker Compose plugin. Restore of archives with ACLs also uses `setfacl` from the `acl` package. Run as root to read the stack and preserve numeric ownership. Compose must be in a regular `compose.yaml`, with the project name matching the stack directory.
 
 ## Make a cold backup
 
@@ -25,12 +25,38 @@ Use `--require-mount /mnt/storage` for every filesystem required for backup **or
 
 Backup records the mount ID, filesystem source and root, mount flags, resolved path, device, inode and object type for required mounts and declared and deployed bind sources. This includes external bind targets reached through stack-local symlinks in preserve mode. It compares this private, per-run evidence immediately before stopping, after stopping and before each start. A changed mount, replaced source, redirected link, missing path or failed inspection blocks automatic restart. Even a deliberate remount or atomic replacement of a bound file may require manual recovery.
 
-These checks compare identities within the current Linux mount namespace. They cannot authenticate an initially wrong filesystem, detect every remote storage outage or prevent a mount changing after the last check. Keep deployments, mounts and other writers stable during backup. Archive traversal is separate. A real filesystem mounted inside the stack tree can still be included even in preserve mode.
+These checks compare identities within the current Linux mount namespace. They cannot authenticate an initially wrong filesystem, detect every remote storage outage or prevent a mount changing after the last check. Keep deployments, mounts and other writers stable during backup.
 
-### Symlink modes
+### Size and capacity
 
-- `--symlinks preserve` is the default. The archive contains symlinks with their original targets. Files already inside the stack tree are included normally.
-- `--symlinks include` walks and shows the targets, then archives their contents as regular files and directories at the symlinks' original paths. This includes nested links and can include large media stores. The estimate and checks reject broken links, directory cycles, and a destination inside the archived tree. Review the plan with `--dry-run` first and arrange downtime for any other writers to shared storage.
+```sh
+sudo docker-backup nextcloud --dry-run
+sudo docker-backup nextcloud --max-size 50G
+```
+
+The default threshold is **5 GiB** of included uncompressed regular file data. Sparse files count at logical size and hardlinked data counts once, attributed to the first path encountered. The estimate covers ordinary stack files as well as included link targets. When over budget, the same walk reports up to five largest contributors. Root files appear individually. Files directly in `data` count toward `data`, and files under `data/media` count only toward `data/media`, including deeper descendants. Displayed IEC sizes are rounded. Authorization and capacity comparisons use exact byte counts. Dry run warns without prompting or stopping anything. Independent errors such as insufficient space still fail a dry run.
+
+Set `DOCKER_BACKUP_MAX_SIZE=10G` in the operator-managed root crontab or job environment to change the default. Use `--max-size 50G` for a hard ceiling on estimated included file data for one invocation, including a scheduled command. CLI wins. Use positive integer bytes or uppercase K, M, G or T in powers of 1024. There is no unlimited mode.
+
+Above the default or configured threshold, an interactive backup offers an explicit ceiling of the observed bytes plus 5% for shutdown activity. Only `y` or `yes` approves it. Without a terminal, or above an explicit CLI ceiling, the command refuses before downtime. Review the breakdown and rerun with a suitable bound. The cold estimate can grow or shrink during shutdown, provided it stays authorized and scope remains safe. No second prompt occurs during downtime.
+
+**Size authorization is not a real-time disk quota.** It bounds the estimated logical data before writing. Backup also rejects an archive whose logical bytes differ from the cold inventory before publication. Staging files and archive overhead can consume additional space while writing.
+
+Destination free space is checked independently on both passes using logical data plus 2 KiB per entry, 1 MiB fixed overhead and 5% reserve. This estimate cannot guarantee space for every ACL, extended attribute, quota or concurrent write. Keep space in the private temporary filesystem for member names and file identity records, proportional to entry count and path length. A size approval never waives storage, scope or capacity checks.
+
+### Archive boundaries and symlinks
+
+Before estimating, backup checks Linux mount records under the stack and every approved external root. **Any nested mount blocks the backup**, including a file mount or same-device bind. Each directory must still be on its expected mount before enumeration. A mount at an archive root is allowed. Use `--require-mount` to require its presence. A nested mount cannot be authorized with that flag. Review the layout, segregate external storage deliberately and arrange separate protection for excluded datasets before retrying. Do not unmount live data just to pass the check.
+
+- `--symlinks preserve` is the default. The archive stores links as written, including dangling links that are not required bind sources. External datasets are excluded. Files inside the stack remain covered at their real paths.
+- `--symlinks include` dereferences **all** links. For each external target supply its exact canonical absolute path with `--include-root`. This is an authorization check, not a selective filter. A nested link inside an external tree must stay there. Broken links, repeated directories, cycles, overlapping or unused roots, broad top-level and system paths, and destinations within archived trees are refused. Review every target and quiesce other writers first.
+
+```sh
+sudo docker-backup nextcloud --symlinks include --include-root /mnt/media/nextcloud \
+    --require-mount /mnt/media --max-size 50G --dry-run
+```
+
+The cold walk compares link scope with the plan and supplies GNU tar an explicit NUL-separated list with recursion disabled. Before recovery, backup rechecks file identities, sizes and change times, including directories, to catch late additions or replacements. These checks add downtime on large trees. After recovery it verifies gzip integrity, archive member order and logical bytes against the cold inventory before publishing. These are point-in-time checks. A concurrent privileged mount change or writer can race inspection and reads. Use trusted, stable trees and destinations.
 
 The archive retains numeric owner/group, permissions, timestamps, hardlinks, POSIX ACLs and `user.*` extended attributes where the filesystems support them. Device nodes, FIFOs, sockets and setuid/setgid regular files are unsupported. Use explicit bind mounts for persistent data. Docker volumes, container writable layers, images, host configuration, and registry credentials are outside the archive. Use symlinks within the stack for external storage. System binds such as `/etc/localtime` are expected to exist on the destination host.
 
@@ -101,6 +127,10 @@ Run `bash tests/backup-recovery.sh` from the checkout on Debian with Bash, Pytho
 ## Disposable VM acceptance
 
 On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3`, `acl`, `attr`, and `busybox-static`, then run `sudo tests/backup-vm.sh --disposable-vm` from the checkout. The test builds a local fixture image, runs a real Compose project, and exercises both symlink modes, including nested links, a missing mount, cycles, and destination recursion. It checks the stack-only default path, the hostname in the new filename, and preservation of a backup under the previous host-based path. It checks data, link targets, hardlinks, ownership, modes, timestamps, ACLs, and extended attributes after restore. It verifies recovery from a real tar write failure and an interruption, reports an injected restart failure, and checks that already-stopped containers stay stopped. Restore tests reject a checksum mismatch, truncated archives, unsafe paths and links, special files, invalid Compose, wrong project names, and an existing destination.
+
+With the same prerequisites, run `sudo tests/backup-scope-vm.sh --disposable-vm` separately. It uses temporary Docker and tar wrappers, a real Compose service, bind mounts, tmpfs and `script` for terminal prompts. Expect unchanged startup time on preflight refusal, recovery after ordinary cold failures, no published pair on rejection and zero start attempts on unsafe storage. Use a fresh guest after an interrupted run.
+
+On 2026-12-16, both local VM suites passed with `docker-backup` r6 on Debian 13.8 amd64, kernel 6.12.121+deb13-cloud-amd64, Engine 29.10.2 and Compose 5.8.1. Tests used real mounts and containers. Wrappers injected checkpoint growth, excess growth, capacity loss, a redirected link, a new bind after stop, late writes and a successful tar command that omitted a hidden file. The new bind caused zero start attempts. The incomplete archive never published. A separate local upload dry run accepted a VM-produced pair and rejected corruption. The two-VM transport test below was not repeated for r6.
 
 Milestone 3a passed on a disposable Debian 13 amd64 VM with Docker Engine 29.10.2 and Compose 5.8.1. Both restored projects served the original data through their bind mounts. The included archive restored external data after the original link target was moved away. The tests confirmed that a deliberately stopped replica stayed stopped during backup and that the local image and external network kept their IDs. A local download fixture also verified installation of both new commands through the streamed bootstrap.
 

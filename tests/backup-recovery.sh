@@ -3,7 +3,7 @@
 # File:        tests/backup-recovery.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
+# Revision:    r2
 # Modified:    2026-12-16
 # Description: Exercise recovery with real path evidence and a fake Docker inventory.
 # SPDX-License-Identifier: 0BSD
@@ -17,6 +17,25 @@ sed -n '/^check_mounts() {/,/^trap cleanup EXIT$/{ /^trap cleanup EXIT$/!p; }' b
 # shellcheck source=/dev/null
 source "$fixture/functions"
 declare -F cleanup resume check_storage >/dev/null
+
+# Augment the real table in a private copy, leaving actual fd mount IDs intact.
+work=$fixture
+(
+    mounts=()
+    mkdir "$work/stack"
+    : > "$work/binds"
+    printf '%s\0' "$work/stack" > "$work/roots"
+    sed 's@"/proc/self/mountinfo"@work / "table"@' "$fixture/functions" > "$fixture/synthetic"
+    # shellcheck source=/dev/null
+    source "$fixture/synthetic"
+    cat /proc/self/mountinfo > "$work/table"
+    printf '99999 1 0:1 / %s/stack-other/data rw - tmpfs tmpfs rw\n' "$work" >> "$work/table"
+    storage_identity > /dev/null
+    printf '99998 1 0:1 / %s/stack/sub\\040directory rw - tmpfs tmpfs rw\n' "$work" >> "$work/table"
+    if storage_identity > /dev/null 2> "$work/error"; then exit 1; fi
+    grep -Fq 'stack/sub directory' "$work/error"
+    printf 'PASS synthetic mount boundaries\n'
+)
 
 docker_local() {
     case $3 in
@@ -52,6 +71,7 @@ run_case() (
     mkdir "$fixture/data" "$work/other"
     ln -s "$fixture/data" "$work/link"
     printf '%s\0' "$work/link" > "$work/binds"
+    printf '%s\0' "$fixture/data" > "$work/roots"
     storage_identity > "$work/storage"
     cat > "$work/containers.json" <<'JSON'
 [{"Id":"a","State":{"Status":"running"}},{"Id":"b","State":{"Status":"running"}},{"Id":"c","State":{"Status":"exited"}}]

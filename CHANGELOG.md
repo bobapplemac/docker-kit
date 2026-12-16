@@ -6,6 +6,13 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-backup`](bin/docker-backup) | `r6` | Report IEC sizes and contributors, bound cold backup estimates, reject unclassified mounts and link targets, and verify the exact archive inventory. |
+| [`tests/backup-recovery.sh`](tests/backup-recovery.sh) | `r2` | Exercise synthetic mount records and supply archive roots to the recovery checks. |
+| [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r4` | Approve the fixture's external target explicitly for include-mode round trips and refusals. |
+| [`tests/backup-scope-vm.sh`](tests/backup-scope-vm.sh) | `r1` | Exercise IEC reporting, traversal, bounded authorization, capacity loss, cold changes and guarded recovery in a disposable VM. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-backup`](bin/docker-backup) | `r5` | Guard cold recovery with fresh storage, membership and state checks before each original container start. |
 | [`tests/backup-recovery.sh`](tests/backup-recovery.sh) | `r1` | Simulate partial stops, identity changes, inspection and restart failures, and interrupted recovery. |
 | [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r3` | Count start attempts and check for fallback writes after mount loss, overmount and interruption in a disposable VM. |
