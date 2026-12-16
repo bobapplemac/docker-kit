@@ -17,11 +17,15 @@ sudo docker-backup my-stack
 
 The default destination is `/var/backups/docker/<stack>/`. The archive filename is `<host>_<stack>_<UTC timestamp>.tar.gz`. Use `--destination /path/to/backups` to write directly into another directory. To restore or upload an existing backup under the previous `/var/backups/docker/<host>/<stack>/` default, use its original file path. The archive and sidecar are root-only. Store both on trusted storage because the archive can contain secrets, including `.env`. A checksum detects corruption. Use a trusted source to establish authenticity.
 
-Backup estimates space, checks the Compose bind sources, and stops the exact containers running at the start, including active replicas. It restarts those same containers after writing the archive. Intentionally stopped containers and stopped stacks remain stopped. No containers are recreated. After restart, the command verifies the archive and publishes the checksummed result. Expect service downtime while the files are archived. The commands lock out concurrent Docker Kit backup and restore operations. Keep native Compose changes and any other writers idle throughout the operation.
+Backup estimates space, checks the Compose bind sources, and stops the exact containers running at the start, including active replicas. After writing the archive it checks storage and project membership before restarting each original container that still needs a start. Intentionally stopped containers and stopped stacks remain stopped. No containers are recreated. After restart, the command verifies the archive and publishes the checksummed result. Expect service downtime while the files are archived. The commands lock out concurrent Docker Kit backup and restore operations. Keep native Compose changes and any other writers idle throughout the operation.
 
 Backup and restore use the same project and storage rules as `docker-kit validate`. Backup also checks that deployed bind mounts match the current Compose configuration. Use [host validation](host.md#validate-compose-stacks) to see rule IDs and affected services or paths before preparing a backup.
 
-Use `--require-mount /mnt/storage` for each expected filesystem mount, even if that directory also exists on the root filesystem. Repeat the option for multiple mounts. Backup checks these before and after stopping the stack. It can detect a missing symlink target or bind source automatically, but it needs the mount argument to distinguish an unmounted directory from a mounted filesystem.
+Use `--require-mount /mnt/storage` for every filesystem required for backup **or safe application startup**, even when its data is excluded. Repeat the option for multiple mounts. Without this declaration, an already unmounted filesystem with an underlying local directory can look like an ordinary bind source. Verify the intended filesystem is mounted before invoking backup.
+
+Backup records the mount ID, filesystem source and root, mount flags, resolved path, device, inode and object type for required mounts and declared and deployed bind sources. This includes external bind targets reached through stack-local symlinks in preserve mode. It compares this private, per-run evidence immediately before stopping, after stopping and before each start. A changed mount, replaced source, redirected link, missing path or failed inspection blocks automatic restart. Even a deliberate remount or atomic replacement of a bound file may require manual recovery.
+
+These checks compare identities within the current Linux mount namespace. They cannot authenticate an initially wrong filesystem, detect every remote storage outage or prevent a mount changing after the last check. Keep deployments, mounts and other writers stable during backup. Archive traversal is separate. A real filesystem mounted inside the stack tree can still be included even in preserve mode.
 
 ### Symlink modes
 
@@ -32,7 +36,12 @@ The archive retains numeric owner/group, permissions, timestamps, hardlinks, POS
 
 ### Recover from a failed backup
 
-An ordinary failure or interruption after stopping containers triggers a restart of the original running set. A failed archive write or restart leaves no newly published archive. For a restart failure, the error prints the exact container IDs to recover. Check the daemon and the project with `sudo docker compose ps --all` from the stack, then use the printed `sudo docker start` command for containers that should be running. A hard kill, daemon failure or lost power can prevent automatic recovery. Review the running state before retrying. After verifying no backup is active, remove any abandoned `.docker-kit-backup.*` staging directory from the backup destination.
+After an ordinary failure or interruption, the same guarded recovery runs at most once. A partial stop can leave some original containers running. Only exited members of the original running set are candidates for restart. A change to project membership or unexpected container state blocks recovery. If a start fails, later containers can remain stopped. A failed archive write, unsafe recovery or unverified restart returns nonzero and publishes no new pair. The original failure or signal status is retained. A hard kill or power loss can prevent recovery entirely.
+
+1. Read the failure and recovery messages. The printed IDs identify the **original running set**. Some may already be running. From the stack directory, check `sudo docker compose ps --all` and compare the full IDs with `sudo docker container ls --all --no-trunc`.
+2. Verify each required filesystem with `findmnt --mountpoint /mnt/storage` using its actual mountpoint. Check source, filesystem root, options, expected data, file types, access and symlink targets. Resolve any underlying-directory writes or changed mount before starting services.
+3. Review replacements, dependencies and application consistency. Only when storage and container identity are safe, start the intended stopped originals in the appropriate order and verify application health. Leave previously stopped replicas stopped. If evidence is uncertain, keep the affected services offline.
+4. Confirm no backup remains active before inspecting abandoned `.docker-kit-backup.*` staging directories. Retry only after resolving the failure.
 
 ## Send a completed backup over SSH
 
@@ -85,11 +94,21 @@ The default restore checks available bind sources, optional `--require-mount` pa
 
 Use `--no-start` to inspect or edit the restored files, repoint preserved symlinks, or prepare the required images and networks before manually starting with Compose. This mode permits unavailable symlink targets and skips startup prerequisites. If startup fails after publication, the restored files remain in place. Check `sudo docker compose ps --all` from that directory and resolve the error before retrying through Compose.
 
+## Local recovery tests
+
+Run `bash tests/backup-recovery.sh` from the checkout on Debian with Bash, Python 3, jq, util-linux, coreutils and procfs. The test loads the actual recovery functions and uses temporary bind paths and a fake Docker inventory. It requires no Docker socket or root. Expect a PASS for every case, including partial stops, replacement, inspection timeout, a changed source between starts and preservation of failure status.
+
 ## Disposable VM acceptance
 
 On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3`, `acl`, `attr`, and `busybox-static`, then run `sudo tests/backup-vm.sh --disposable-vm` from the checkout. The test builds a local fixture image, runs a real Compose project, and exercises both symlink modes, including nested links, a missing mount, cycles, and destination recursion. It checks the stack-only default path, the hostname in the new filename, and preservation of a backup under the previous host-based path. It checks data, link targets, hardlinks, ownership, modes, timestamps, ACLs, and extended attributes after restore. It verifies recovery from a real tar write failure and an interruption, reports an injected restart failure, and checks that already-stopped containers stay stopped. Restore tests reject a checksum mismatch, truncated archives, unsafe paths and links, special files, invalid Compose, wrong project names, and an existing destination.
 
 Milestone 3a passed on a disposable Debian 13 amd64 VM with Docker Engine 29.10.2 and Compose 5.8.1. Both restored projects served the original data through their bind mounts. The included archive restored external data after the original link target was moved away. The tests confirmed that a deliberately stopped replica stayed stopped during backup and that the local image and external network kept their IDs. A local download fixture also verified installation of both new commands through the streamed bootstrap.
+
+### Guarded recovery acceptance · 2026-12-16
+
+The r3 VM suite passed on a disposable Debian 13.8 amd64 QEMU guest with kernel 6.12.121+deb13-cloud-amd64, Docker Engine 29.10.2 and Compose 5.8.1. The fixture counts start attempts and writes a harmless startup marker to an excluded external dataset. It verified **zero starts**, no fallback writes and no new archive after mount loss at stop, the same case with synthetic waiver-shaped metadata, a different bind mount over the same source during tar, and mount loss with SIGTERM. Signal exit status remained 143. After verifying the correct backing directory, manual recovery read the original data. The extension is inert input, not a test of future waiver matching.
+
+A separate disposable VM experiment injected a partial stop of two running replicas with a third already stopped. Only the stopped member of the original running pair restarted. Replacing that member under the same name blocked all automatic starts. The local failure-injection suite also covers inspection timeouts and source changes between starts. These tests do not establish remote filesystem availability, consistency with concurrent writers or safety across power loss.
 
 ### Remote transfer acceptance
 

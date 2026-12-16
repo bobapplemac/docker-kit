@@ -2,6 +2,14 @@
 
 Each shell script has its own revision sequence. Compare the `Revision` in your copy's header with the newest entry for that path below. Dates use `YYYY-MM-DD`, with newer entries first.
 
+## 2026-12-16
+
+| Script | Revision | Change |
+| --- | --- | --- |
+| [`bin/docker-backup`](bin/docker-backup) | `r5` | Guard cold recovery with fresh storage, membership and state checks before each original container start. |
+| [`tests/backup-recovery.sh`](tests/backup-recovery.sh) | `r1` | Simulate partial stops, identity changes, inspection and restart failures, and interrupted recovery. |
+| [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r3` | Count start attempts and check for fallback writes after mount loss, overmount and interruption in a disposable VM. |
+
 ## 2026-12-14
 
 | Script | Revision | Change |

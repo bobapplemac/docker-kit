@@ -3,8 +3,8 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r4
-# Modified:    2026-12-14
+# Revision:    r5
+# Modified:    2026-12-16
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -15,7 +15,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 unset DOCKER_CONTEXT DOCKER_HOST TAR_OPTIONS GZIP
 
 die() { printf 'docker-backup: %s\n' "$*" >&2; exit 1; }
-docker_local() { timeout "$1" docker --host unix:///var/run/docker.sock "${@:2}"; }
+docker_local() { timeout -k 5 "$1" docker --host unix:///var/run/docker.sock "${@:2}"; }
 
 usage() {
     cat <<'HELP'
@@ -26,7 +26,7 @@ Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|includ
 Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
 The default directory is /var/backups/docker/STACK.
 Preserve symlinks by default. Include follows links and archives their contents.
-Use --require-mount for each filesystem that must be mounted before backup.
+Use --require-mount for each filesystem needed for backup or safe restart.
 Dry run shows the plan and estimated space without stopping containers.
 Remote upload runs after local completion and verifies SHA-256 on the receiver.
 Use --upload to send an existing archive and sidecar without accessing Docker.
@@ -207,45 +207,139 @@ host=$(hostname -s)
 [[ $host =~ ^[A-Za-z0-9._-]+$ && $host != . && $host != .. ]] || die 'Unsupported local hostname.'
 destination=$(realpath -m -- "${destination:-/var/backups/docker/$stack}") ||
     die 'Could not resolve the destination.'
-check_mounts() {
-    local mount
-    for mount in "${mounts[@]}"; do
-        if [[ $mount != /* ]] || ! mountpoint -q -- "$mount"; then
-            die "Required mount is unavailable: $mount"
-        fi
-    done
-}
-check_mounts
 
 work=$(mktemp -d)
 stage=
-needs_restart=0
+recovery=none
 declare -a running=()
-resume() {
-    local states
-    printf 'Resuming %d previously running container(s).\n' "${#running[@]}" >&2
-    if ! docker_local 300 container start "${running[@]}" >/dev/null ||
-        ! states=$(docker_local 30 container inspect "${running[@]}") ||
-        ! jq -e 'all(.[]; .State.Status == "running")' <<< "$states" >/dev/null; then
-        needs_restart=0
-        printf 'docker-backup: Restart failed. Check Docker and recover with: sudo docker start %s\n' "${running[*]}" >&2
+
+check_mounts() {
+    local mount
+    for mount in "${mounts[@]}"; do
+        if [[ $mount != /* ]] || ! timeout -k 2 10 mountpoint -q -- "$mount"; then
+            printf 'docker-backup: Required mount is unavailable: %q\n' "$mount" >&2
+            return 1
+        fi
+    done
+}
+
+# Compare the actual objects behind bind paths, including links whose contents
+# are excluded from the archive. Mount IDs distinguish same-device bind mounts.
+storage_identity() {
+    check_mounts || return 1
+    timeout -k 2 30 python3 -I - "$work/binds" "${mounts[@]}" <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+try:
+    required = set(sys.argv[2:])
+    paths = set(os.fsdecode(p) for p in Path(sys.argv[1]).read_bytes().split(b"\0") if p)
+    mounts = {}
+    with open("/proc/self/mountinfo", "rb") as table:
+        for line in table:
+            fields, _, fs = line.partition(b" - ")
+            mid, _, device, root, target, flags, *_ = fields.split()
+            kind, source, *_ = fs.split()
+            mounts[mid] = [device, root, target, flags, kind, source]
+
+    for path in sorted(paths | required):
+        resolved = os.path.realpath(path, strict=True)
+        fd = os.open(path, os.O_PATH)
+        try:
+            info = os.fstat(fd)
+            with open(f"/proc/self/fdinfo/{fd}") as details:
+                mid = next(line.split()[1].encode() for line in details if line.startswith("mnt_id:"))
+            mount = mounts[mid]
+            if os.readlink(f"/proc/self/fd/{fd}") != resolved:
+                raise ValueError("unstable path")
+            print(json.dumps([path, resolved, info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+                              os.fsdecode(mid), *map(os.fsdecode, mount)]))
+        finally:
+            os.close(fd)
+except (OSError, KeyError, StopIteration, ValueError):
+    sys.exit("docker-backup: Cannot verify storage identity. Check bind sources and required mounts.")
+PY
+}
+
+check_storage() {
+    if ! storage_identity > "$work/current-storage"; then
+        printf '%s\n' 'docker-backup: Required storage inspection failed or timed out.' >&2
         return 1
     fi
-    needs_restart=0
+    if ! cmp -s -- "$work/storage" "$work/current-storage"; then
+        printf '%s\n' 'docker-backup: Storage changed. Check mount identities, bind sources and symlink targets.' >&2
+        return 1
+    fi
 }
+
+project_ids() {
+    docker_local 30 container ls --all --no-trunc --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}' |
+        sort
+}
+
+# Recheck membership and every original state. Only an originally running
+# container can transition to exited. Never select a substitute by name.
+check_project() {
+    local phase=$1 current
+    current=$(project_ids) || return 1
+    [[ $current == "$ids" ]] || return 1
+    [[ -n $ids ]] || return 0
+    docker_local 30 container inspect "${containers[@]}" > "$work/current.json" || return 1
+    jq -e --arg phase "$phase" --slurpfile original "$work/containers.json" '
+        ($original[0] | map({key:.Id, value:.State.Status}) | from_entries) as $before |
+        (map(.Id) | sort) == ($before | keys) and
+        all(.[]; .State.Status as $now | $before[.Id] as $was |
+            if $was != "running" then $now == $was
+            elif $phase == "cold" then $now == "exited"
+            elif $phase == "resume" then $now == "running" or $now == "exited"
+            else $now == "running" end)
+    ' "$work/current.json" >/dev/null
+}
+
+resume() {
+    local id state
+    recovery=active
+    printf 'Resuming %d previously running container(s).\n' "${#running[@]}" >&2
+    for id in "${running[@]}"; do
+        if ! check_project resume; then
+            printf '%s\n' 'docker-backup: Cannot confirm original project membership and container states.' >&2
+            return 1
+        fi
+        state=$(jq -er --arg id "$id" '.[] | select(.Id == $id) | .State.Status' "$work/current.json") || return 1
+        [[ $state == exited ]] || continue
+        check_storage || return 1
+        docker_local 300 container start "$id" >/dev/null || return 1
+    done
+    if ! check_project running; then
+        printf '%s\n' 'docker-backup: Could not verify the final container states.' >&2
+        return 1
+    fi
+    recovery=verified
+    printf '%s\n' 'Original running set verified.' >&2
+}
+
 cleanup() {
-    local status=$?
+    local status=$? cleanup_failed=0
     trap - EXIT
     trap '' INT TERM HUP
-    if (( needs_restart )); then resume || status=1; fi
+    if [[ $recovery == pending ]]; then resume || :; fi
+    if [[ $recovery == active || $recovery == blocked ]]; then
+        printf 'docker-backup: Restart failed or unsafe. Originally running IDs: %s\n' "${running[*]}" >&2
+        printf '%s\n' 'Verify required filesystems, bind paths and container identities before manually starting any stopped originals. Check docker compose ps --all.' >&2
+        if (( status == 0 )); then status=1; fi
+    fi
     if [[ -n $stage ]]; then
         # A sidecar published before a failed archive link belongs to this run only.
         if [[ $sidecar -ef $stage/checksum && ! $archive -ef $stage/archive ]]; then
-            rm -f -- "$sidecar" || status=1
+            rm -f -- "$sidecar" || cleanup_failed=1
         fi
-        rm -rf -- "$stage" || status=1
+        rm -rf -- "$stage" || cleanup_failed=1
     fi
-    rm -rf -- "$work" || status=1
+    rm -rf -- "$work" || cleanup_failed=1
+    if (( status == 0 && cleanup_failed )); then status=1; fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -253,6 +347,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# Do not render Compose inputs from an unmounted fallback directory.
+check_mounts || exit 1
 security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
 jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
 # Render without network access. Keep interpolated values and Compose errors private.
@@ -269,13 +365,15 @@ fi
 
 # Check both the declared paths and the mounts of existing containers.
 jq -j '.services[].volumes[]? | select(.type == "bind") | .source, "\u0000"' "$work/compose.json" > "$work/binds"
-ids=$(docker_local 30 container ls --all --no-trunc --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}') ||
+ids=$(project_ids) ||
     die 'Cannot enumerate existing project containers.'
 if [[ -n $ids ]]; then
     mapfile -t containers <<< "$ids"
     docker_local 30 container inspect "${containers[@]}" > "$work/containers.json" || die 'Cannot inspect project containers.'
     "$validator" validate-model runtime "$stack" "$work/compose.json" "$source" "$work/containers.json" > "$work/findings" ||
         die 'Deployed containers differ from Compose or have unsupported storage. See docker-kit validate --host for details.'
+    inspected=$(jq -er 'map(.Id) | sort | .[]' "$work/containers.json") || die 'Invalid container inventory.'
+    [[ $inspected == "$ids" ]] || die 'Container inventory changed during inspection.'
     jq -e 'all(.[]; .State.Status == "running" or .State.Status == "exited" or .State.Status == "created")' \
         "$work/containers.json" >/dev/null || die 'A project container has an unsupported runtime state.'
     jq -j '.[].Mounts[] | select(.Type == "bind") | .Source, "\u0000"' "$work/containers.json" >> "$work/binds"
@@ -289,6 +387,7 @@ while IFS= read -r -d '' bind; do
     esac
     [[ -e $bind ]] || die "A bind source is unavailable: $bind"
 done < "$work/binds"
+storage_identity > "$work/storage" || die 'Storage preflight failed.'
 
 if [[ $symlinks == include ]]; then
     printf '%s\n' 'Include follows links and may archive large external stores. Ensure outside writers are quiesced.' >&2
@@ -389,16 +488,18 @@ fi
 
 mkdir -p -- "$destination"
 stage=$(mktemp -d -- "$destination/.docker-kit-backup.XXXXXXXX")
+check_project running || die 'Project membership or state changed before backup.'
+check_storage || die 'Storage changed before backup.'
 if (( ${#running[@]} )); then
-    needs_restart=1
+    recovery=pending
     docker_local 300 container stop "${running[@]}" >/dev/null || die 'Could not stop every running container.'
 fi
-if [[ -n $ids ]]; then
-    states=$(docker_local 30 container inspect "${containers[@]}") || die 'Could not confirm the stack is stopped.'
-    jq -e 'all(.[]; .State.Status == "exited" or .State.Status == "created")' <<< "$states" >/dev/null ||
-        die 'The stack is not fully stopped.'
+check_project cold || die 'Cannot confirm the original project is fully stopped.'
+if ! check_storage; then
+    # A failed safety check must not become a retry through the EXIT trap.
+    if [[ $recovery == pending ]]; then recovery=blocked; fi
+    die 'Storage verification failed after stopping the stack.'
 fi
-check_mounts
 estimate=$(archive_size cold) || die 'Archive contents changed or became unavailable after stopping the stack.'
 check_capacity
 
@@ -406,7 +507,7 @@ tar_options=(--format=pax --acls --xattrs '--xattrs-include=user.*' --numeric-ow
 if [[ $symlinks == include ]]; then tar_options+=(--dereference); fi
 tar "${tar_options[@]}" -C /opt -czf "$stage/archive" -- "$stack" ||
     die 'Tar failed. No archive was published.'
-if (( needs_restart )); then
+if [[ $recovery == pending ]]; then
     resume || die 'No archive was published because containers did not resume.'
 fi
 

@@ -3,8 +3,8 @@
 # File:        tests/backup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-14
+# Revision:    r3
+# Modified:    2026-12-16
 # Description: Verify cold backup, staged restore, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -52,7 +52,7 @@ name: docker-kit-backup-proof
 services:
   app:
     image: docker-kit-backup-proof:local
-    command: ["/bin/busybox", "sleep", "86400"]
+    command: ["/bin/busybox", "sh", "-c", "echo started > /external/.started && exec /bin/busybox sleep 86400"]
     stop_grace_period: 1s
     volumes:
       - ./data:/data
@@ -195,6 +195,74 @@ status=0
 wait "$backup_pid" || status=$?
 rm -- "$tar_wrapper"
 [[ $status == 143 && $(state "$app") == running && $(state "$idle") == exited && $(inventory) == "$before" ]]
+
+# Lose a required mount after stop or during tar. Count attempts, even if
+# Docker would refuse a start. The symlink target is outside the archive.
+export fixture_dir=$work
+docker stop "$app" >/dev/null
+mkdir "$work/backing"
+cp -a "$work/external/." "$work/backing/"
+printf 'underlying\n' > "$work/external/nested/value"
+rm -- "$work/external/.started"
+cat > "$docker_wrapper" <<'WRAPPER'
+#!/usr/bin/env bash
+set -eu
+case $* in
+    '--host unix:///var/run/docker.sock container start '*)
+        echo start >> "$fixture_dir/attempts" ;;
+    '--host unix:///var/run/docker.sock container stop '*)
+        /usr/bin/docker "$@"
+        if [[ $loss == stop || $loss == waived ]]; then umount "$fixture_dir/external"; fi
+        exit 0 ;;
+esac
+exec /usr/bin/docker "$@"
+WRAPPER
+cat > "$tar_wrapper" <<'WRAPPER'
+#!/usr/bin/env bash
+set -eu
+if [[ $* == *' -czf '* ]]; then
+    case $loss in
+        remount) mount --bind "$fixture_dir/backing" "$fixture_dir/external" ;;
+        signal) umount "$fixture_dir/external"; kill -TERM "$PPID" ;;
+    esac
+fi
+exec /usr/bin/tar "$@"
+WRAPPER
+chmod +x "$docker_wrapper" "$tar_wrapper"
+export loss
+for loss in stop waived remount signal; do
+    if [[ $loss == waived ]]; then
+        # Synthetic extension only. No metadata schema is assumed.
+        printf '\nx-docker-kit: {lint: {waivers: [{rule: STOR-03, reason: "Fixture"}]}}\n' >> "$stack/compose.yaml"
+    fi
+    mount --bind "$work/backing" "$work/external"
+    [[ $work/external -ef $work/backing ]]
+    docker start "$app" >/dev/null
+    : > "$work/attempts"
+    status=0
+    backup --require-mount "$work/external" > "$work/loss-$loss.log" 2>&1 || status=$?
+    if [[ $loss == signal ]]; then [[ $status == 143 ]]; else [[ $status == 1 ]]; fi
+    grep -Fq 'Restart failed or unsafe' "$work/loss-$loss.log"
+    grep -Fq "$app" "$work/loss-$loss.log"
+    [[ ! -s $work/attempts && $(inventory) == "$before" ]]
+    [[ $(state "$app") == exited && $(state "$idle") == exited && $(state "$stopped_replica") == exited ]]
+    if [[ $loss == remount ]]; then
+        grep -Fq 'Storage changed' "$work/loss-$loss.log"
+        umount "$work/external"
+        umount "$work/external"
+    fi
+    [[ ! -e $work/external/.started && $(cat "$work/external/nested/value") == underlying ]]
+    if [[ $loss == waived ]]; then cp "$work/source.yml" "$stack/compose.yaml"; fi
+    mount --bind "$work/backing" "$work/external"
+    [[ $work/external -ef $work/backing ]]
+    docker start "$app" >/dev/null
+    [[ $(docker exec "$app" /bin/busybox cat /external/nested/value) == 'external data' ]]
+    docker stop "$app" >/dev/null
+    umount "$work/external"
+done
+rm -- "$docker_wrapper" "$tar_wrapper"
+printf 'external data\n' > "$work/external/nested/value"
+docker start "$app" >/dev/null
 
 reject restore --no-start "$preserved"
 compose --profile manual stop app
