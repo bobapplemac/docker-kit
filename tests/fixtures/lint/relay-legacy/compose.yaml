@@ -1,0 +1,30 @@
+# Two host-network peers share keys.
+
+name: relay
+
+services:
+  relay-id:
+    image: example.invalid/relay:${VERSION:-1}
+    container_name: relay-id
+    restart: unless-stopped
+    command: ["id", "--relay", "relay.example.invalid"]
+
+    network_mode: host
+    expose: [21116/tcp, "21116/udp"]
+
+    volumes:
+      - ./keys:/keys
+
+
+  relay-router:
+    image: example.invalid/relay:${VERSION:-1}
+    container_name: relay-router
+    restart: unless-stopped
+
+    command: ["router"]
+
+    network_mode: host
+    expose: [21117]
+
+    volumes:
+      - ./keys:/keys

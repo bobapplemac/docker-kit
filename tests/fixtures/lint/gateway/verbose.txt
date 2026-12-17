@@ -1,0 +1,107 @@
+Docker Kit · Compose Linter · UNREDACTED
+
+  gateway · compose.yaml · Source
+
+  WARN  IMG-01/explicit-tag  5:12  Specify an explicit image tag or digest.
+     4 │   gateway:
+     5 │     image: registry.example.invalid:5000/team/proxy
+       │            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     6 │     hostname: gateway
+
+      An implicit latest hides the update choice.
+      Choose the intended version or digest. Explicit :latest is acceptable.
+
+  WARN  FMT-05/property-order  6:5  Place hostname after container_name.
+     5 │     image: registry.example.invalid:5000/team/proxy
+     6 │     hostname: gateway
+       │     ^^^^^^^^
+     7 │     container_name: gateway
+       │     ~~~~~~~~~~~~~~ reference
+     8 │     restart: unless-stopped
+
+      Expected order: image → container_name → hostname → restart
+      Keep the value and attached comments together.
+
+  WARN  FMT-05/group-gap  9:5  Insert a blank line before environment.
+     7 │     container_name: gateway
+     8 │     restart: unless-stopped
+       │ + blank line
+     9 │     environment:
+       │     ^
+    10 │       - TZ=America/New_York
+    11 │       - ACCESS_TOKEN
+    12 │       - EMPTY=
+    13 │     ports:
+
+      Separate populated groups with one empty line.
+
+  WARN  CFG-01/mapping-style  10:7  Use mapping syntax for environment.
+     9 │     environment:
+    10 │       - TZ=America/New_York
+       │       ^
+    11 │       - ACCESS_TOKEN
+    12 │       - EMPTY=
+    13 │     ports:
+
+      Changing representation can change native resolution.
+      Check duplicates, pass-through names, empty values and interpolation before converting.
+
+  WARN  FMT-05/group-gap  13:5  Insert a blank line before ports.
+    11 │       - ACCESS_TOKEN
+    12 │       - EMPTY=
+       │ + blank line
+    13 │     ports:
+       │     ^
+    14 │       - "127.0.0.1:8080:80"
+    15 │       - "8443:443/tcp"
+
+      Separate populated groups with one empty line.
+
+  WARN  NET-04/explicit-protocol  14:9  Specify an explicit transport protocol.
+    13 │     ports:
+    14 │       - "127.0.0.1:8080:80"
+       │         ^^^^^^^^^^^^^^^^^^^
+    15 │       - "8443:443/tcp"
+
+      Docker Kit makes the implicit TCP default visible.
+      Append /tcp to retain the default. Preserve the address and port mapping.
+
+  WARN  FMT-05/service-gap  19:3  Leave two blank lines before service gateway-db.
+    17 │     volumes:
+    18 │       - ./config:/etc/proxy:ro
+       │ + blank lines
+    19 │   gateway-db:
+       │   ^
+    20 │     image: postgres:${POSTGRES_VERSION}
+
+      Keep attached comments with the following service.
+
+  WARN  CFG-01/quoted-value  24:11  Quote the environment value.
+    23 │     environment:
+    24 │       TZ: UTC
+       │           ^^^
+    25 │       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set locally}"
+
+      Quoting can change YAML types and leading zeros.
+      Confirm the intended string and compare native resolution.
+
+  WARN  FMT-05/group-order  27:5  Place volumes after expose.
+    27 │     volumes:
+       │     ^^^^^^^
+    28 │       - ./postgres:/var/lib/postgresql/data
+    29 │     expose:
+       │     ~~~~~~ reference
+    30 │       - "5432"
+
+      Expected order: expose → volumes
+      Keep the value and attached comments together.
+
+  WARN  NET-04/explicit-protocol  30:9  Specify an explicit transport protocol.
+    29 │     expose:
+    30 │       - "5432"
+       │         ^^^^^^
+
+      Docker Kit makes the implicit TCP default visible.
+      Append /tcp to retain the default. Preserve the address and port mapping.
+
+  10 warnings · 0 errors

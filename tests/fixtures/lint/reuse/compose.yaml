@@ -1,0 +1,14 @@
+name: workers
+
+x-defaults: &defaults
+  image: example.invalid/worker:2
+  restart: unless-stopped
+
+services:
+  worker:
+    <<: *defaults
+    environment:
+      TZ: UTC
+
+
+  helper: *defaults

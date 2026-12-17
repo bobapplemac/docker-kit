@@ -1,0 +1,16 @@
+Docker Kit · Compose Linter
+
+  gateway · compose.yaml · Source
+
+   5:12  WARN  IMG-01  Specify an explicit image tag or digest.
+   6:5   WARN  FMT-05  Place hostname after container_name.
+   9:5   WARN  FMT-05  Insert a blank line before environment.
+  10:7   WARN  CFG-01  Use mapping syntax for environment.
+  13:5   WARN  FMT-05  Insert a blank line before ports.
+  14:9   WARN  NET-04  Specify an explicit transport protocol.
+  19:3   WARN  FMT-05  Leave two blank lines before service gateway-db.
+  24:11  WARN  CFG-01  Quote the environment value.
+  27:5   WARN  FMT-05  Place volumes after expose.
+  30:9   WARN  NET-04  Specify an explicit transport protocol.
+
+  10 warnings · 0 errors

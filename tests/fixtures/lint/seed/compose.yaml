@@ -1,0 +1,31 @@
+name: panel
+
+services:
+  panel-init:
+    image: example.invalid/panel:${VERSION:-1}
+    restart: "no"
+    command: ["seed", "--", "defaults"]
+
+    volumes:
+      - ./data:/data
+
+
+  panel:
+    image: example.invalid/panel:${VERSION:-1}
+    depends_on:
+      panel-init:
+        condition: service_completed_successfully
+    command: ["start", "--", "run"]
+
+    environment:
+      SCRIPT: |
+        # Literal application config
+        output = "$$HOME"
+
+        enabled = true
+
+    network_mode: host
+    expose: ["8088/tcp", "8089/udp"]
+
+    volumes:
+      - ./data:/data

@@ -1,0 +1,6 @@
+name: beacon
+
+services:
+  beacon:
+    image: nginx:1.28-alpine
+    image: nginx:stable

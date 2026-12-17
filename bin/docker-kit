@@ -3,8 +3,8 @@
 # File:        bin/docker-kit
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r5
-# Modified:    2026-12-14
+# Revision:    r6
+# Modified:    2026-12-16
 # Description: Manage Docker hosts, validate Compose stacks, and refresh Docker Kit.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -52,6 +52,7 @@ Usage:
   ./install.sh [INSTALL OPTIONS]
   docker-kit install [--tools-only | --with-engine [ENGINE OPTIONS]]
   docker-kit update [--check]
+  docker-kit lint [FILE] [--verbose | --json] [--strict]  (checkout only)
   docker-kit validate [COMPOSE_FILE] [--project NAME] [--format text|json]
   docker-kit validate --host [STACK] [--definitions-only] [--format text|json]
   docker-kit doctor
@@ -938,6 +939,15 @@ case $operation in
     install) shift; install_kit "$@"; exit ;;
     uninstall) shift; uninstall_kit "$@"; exit ;;
     doctor|repair) shift; maintain_kit "$operation" "$@"; exit ;;
+    lint)
+        shift
+        root=${source_script%/bin/docker-kit}
+        if [[ $root == "$source_script" || ! -f $root/docs/specification.md ||
+              ! -f $root/tools/lint.py || ! -x /usr/bin/python3 ]]; then
+            printf '%s\n' 'Use bin/docker-kit lint from a trusted checkout with Debian python3 and python3-yaml.' >&2
+            exit 2
+        fi
+        exec /usr/bin/python3 -I -B "$root/tools/lint.py" "$@" ;;
     validate) shift; validate_stacks "$@"; exit ;;
     validate-model) shift; validate_model "$@"; exit ;;
     engine)

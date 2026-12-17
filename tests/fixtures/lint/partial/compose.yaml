@@ -1,0 +1,9 @@
+name: beacon
+
+services:
+  beacon:
+    image: "${BEACON_IMAGE:?supply a local image reference}"
+    restart: unless-stopped
+
+    environment:
+      ACCESS_TOKEN: "${ACCESS_TOKEN:?supply locally}"

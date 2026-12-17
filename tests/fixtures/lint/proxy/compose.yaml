@@ -1,0 +1,21 @@
+name: proxy
+
+services:
+  proxy:
+    image: ${REGISTRY}/team/proxy
+    container_name: proxy
+    hostname: edge.example.invalid
+    environment:
+      TZ: UTC
+      DATABASE_URL: "postgres://demo:synthetic-pass@db.example.invalid/demo"
+      API_KEY: "${API_KEY:-synthetic-key}"
+      ACCESS_TOKEN: "${ACCESS_TOKEN}"
+      MEDIA_ROOT: /srv/media
+    labels:
+      - com.example.route=internal
+
+    ports:
+      - "${PG_PORT:-5432}:5432"
+      - target: 80
+        published: "${HTTP_PORT}"
+        host_ip: 192.0.2.8

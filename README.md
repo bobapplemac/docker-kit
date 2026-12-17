@@ -39,6 +39,18 @@ To refresh from a checkout, run `git pull --ff-only` and `sudo ./install.sh --to
 
 `sudo docker-kit doctor` checks the toolkit, Engine, and deployed stacks. `sudo docker-kit uninstall` removes the toolkit and leaves Docker running. To remove Docker Engine explicitly, use `sudo docker-kit engine uninstall`. [Repair and removal](docs/host.md#doctor-repair-and-uninstall)
 
+## Lint Compose source from a checkout
+
+Use Debian `python3` and `python3-yaml`. Run without sudo, Docker or a deployment environment.
+
+```bash
+./bin/docker-kit lint tests/fixtures/lint/beacon/compose.yaml
+./bin/docker-kit lint --verbose --redact tests/fixtures/lint/gateway/compose.yaml
+./bin/docker-kit lint --strict --json ./compose.yaml
+```
+
+[Source lint](docs/lint.md) checks authored conventions without modifying files. **Verbose output is unredacted even in pipes and files.** Use `--redact` for best-effort credential masking and review before sharing. JSON defaults to redacted. Installed distribution and native integration are planned separately.
+
 ## Validate Compose stacks
 
 ```bash

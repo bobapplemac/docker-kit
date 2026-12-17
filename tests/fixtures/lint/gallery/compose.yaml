@@ -1,0 +1,32 @@
+name: gallery
+
+services:
+  gallery:
+    image: example.invalid/gallery:2
+    container_name: gallery
+    hostname: photos.example.invalid
+    restart: unless-stopped
+    stop_grace_period: 45s
+    init: true
+
+    user: "1000:1000"
+    read_only: true
+
+    environment:
+      TZ: "America/New_York"
+
+      THUMBNAILS: "true"
+      STORAGE_TOKEN: "${STORAGE_TOKEN:?supply locally}"
+    labels:
+      org.example.title: "Photo service"
+
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:80/tcp"
+
+    volumes:
+      - ./photos:/photos:ro
+    tmpfs:
+      - /tmp
+
+    cpus: 2
+    mem_limit: 1g

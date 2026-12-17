@@ -6,6 +6,10 @@ Each shell script has its own revision sequence. Compare the `Revision` in your 
 
 | Script | Revision | Change |
 | --- | --- | --- |
+| [`bin/docker-kit`](bin/docker-kit) | `r6` | Dispatch read-only checkout lint independently of host validation. C4 refines source checks, annotated locations, credential disclosure, short options and strict JSON reports. |
+
+| Script | Revision | Change |
+| --- | --- | --- |
 | [`bin/docker-backup`](bin/docker-backup) | `r6` | Report IEC sizes and contributors, bound cold backup estimates, reject unclassified mounts and link targets, and verify the exact archive inventory. |
 | [`tests/backup-recovery.sh`](tests/backup-recovery.sh) | `r2` | Exercise synthetic mount records and supply archive roots to the recovery checks. |
 | [`tests/backup-vm.sh`](tests/backup-vm.sh) | `r4` | Approve the fixture's external target explicitly for include-mode round trips and refusals. |

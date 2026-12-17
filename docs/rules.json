@@ -1,0 +1,320 @@
+{
+  "standard": "0.3.0-draft",
+  "ruleset": "source-2",
+  "sections": [
+    "name",
+    "x-docker-kit",
+    "x-*",
+    "networks",
+    "volumes",
+    "configs",
+    "secrets",
+    "include",
+    "services"
+  ],
+  "groups": [
+    [
+      "profiles",
+      "platform",
+      "image",
+      "build",
+      "pull_policy",
+      "container_name",
+      "hostname",
+      "domainname",
+      "restart",
+      "stop_signal",
+      "stop_grace_period",
+      "init",
+      "depends_on",
+      "working_dir",
+      "entrypoint",
+      "command",
+      "pre_start",
+      "post_start",
+      "pre_stop"
+    ],
+    [
+      "user",
+      "group_add",
+      "privileged",
+      "cap_add",
+      "cap_drop",
+      "security_opt",
+      "read_only",
+      "userns_mode",
+      "pid",
+      "ipc",
+      "sysctls"
+    ],
+    [
+      "env_file",
+      "environment",
+      "label_file",
+      "labels"
+    ],
+    [
+      "network_mode",
+      "networks",
+      "extra_hosts",
+      "dns",
+      "dns_opt",
+      "dns_search",
+      "ports",
+      "expose"
+    ],
+    [
+      "gpus",
+      "devices",
+      "device_cgroup_rules",
+      "volumes",
+      "tmpfs",
+      "configs",
+      "secrets"
+    ],
+    [
+      "cpus",
+      "mem_limit",
+      "mem_reservation",
+      "shm_size",
+      "pids_limit",
+      "ulimits",
+      "deploy"
+    ],
+    [
+      "logging"
+    ],
+    [
+      "healthcheck"
+    ]
+  ],
+  "rules": {
+    "CORE-01": {
+      "coverage": "outside"
+    },
+    "CORE-02": {
+      "coverage": "invariant",
+      "section": "lint.md"
+    },
+    "HOST-01": {
+      "coverage": "outside"
+    },
+    "HOST-02": {
+      "coverage": "outside"
+    },
+    "HOST-03": {
+      "coverage": "outside"
+    },
+    "ID-01": {
+      "coverage": "outside"
+    },
+    "ID-02": {
+      "coverage": "partial",
+      "checks": [
+        "explicit-name",
+        "expected-name",
+        "name-style"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "ID-03": {
+      "coverage": "outside"
+    },
+    "ID-04": {
+      "coverage": "outside"
+    },
+    "NET-01": {
+      "coverage": "outside"
+    },
+    "NET-02": {
+      "coverage": "outside"
+    },
+    "NET-03": {
+      "coverage": "outside"
+    },
+    "NET-04": {
+      "coverage": "partial",
+      "checks": [
+        "explicit-protocol",
+        "consistent-quoting"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "NET-05": {
+      "coverage": "outside"
+    },
+    "NET-06": {
+      "coverage": "outside"
+    },
+    "NET-07": {
+      "coverage": "outside"
+    },
+    "NET-08": {
+      "coverage": "outside"
+    },
+    "STOR-01": {
+      "coverage": "outside"
+    },
+    "STOR-02": {
+      "coverage": "outside"
+    },
+    "STOR-03": {
+      "coverage": "outside"
+    },
+    "STOR-04": {
+      "coverage": "outside"
+    },
+    "STOR-05": {
+      "coverage": "outside"
+    },
+    "STOR-06": {
+      "coverage": "outside"
+    },
+    "SET-01": {
+      "coverage": "outside"
+    },
+    "SET-02": {
+      "coverage": "outside"
+    },
+    "SET-03": {
+      "coverage": "outside"
+    },
+    "SET-04": {
+      "coverage": "outside"
+    },
+    "SET-05": {
+      "coverage": "outside"
+    },
+    "SET-06": {
+      "coverage": "outside"
+    },
+    "CFG-01": {
+      "coverage": "partial",
+      "checks": [
+        "mapping-style",
+        "quoted-value",
+        "label-mapping",
+        "label-quoted-value"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "CFG-02": {
+      "coverage": "outside"
+    },
+    "CFG-03": {
+      "coverage": "outside"
+    },
+    "CFG-04": {
+      "coverage": "outside"
+    },
+    "CFG-05": {
+      "coverage": "outside"
+    },
+    "CFG-06": {
+      "coverage": "outside"
+    },
+    "FMT-01": {
+      "coverage": "partial",
+      "checks": [
+        "filename",
+        "document-marker",
+        "obsolete-version",
+        "section-order",
+        "anchor",
+        "alias",
+        "merge-key"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "FMT-02": {
+      "coverage": "outside"
+    },
+    "FMT-03": {
+      "coverage": "invariant",
+      "section": "lint.md"
+    },
+    "FMT-04": {
+      "coverage": "outside"
+    },
+    "FMT-05": {
+      "coverage": "partial",
+      "checks": [
+        "line-ending",
+        "final-newline",
+        "indent",
+        "section-gap",
+        "group-order",
+        "property-order",
+        "group-gap",
+        "service-gap",
+        "leading-blank",
+        "header-gap",
+        "trailing-space",
+        "separator-space",
+        "property-gap"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "LIFE-01": {
+      "coverage": "outside"
+    },
+    "LIFE-02": {
+      "coverage": "outside"
+    },
+    "LIFE-03": {
+      "coverage": "outside"
+    },
+    "LIFE-04": {
+      "coverage": "outside"
+    },
+    "LOG-01": {
+      "coverage": "outside"
+    },
+    "LOG-02": {
+      "coverage": "outside"
+    },
+    "IMG-01": {
+      "coverage": "partial",
+      "checks": [
+        "explicit-tag"
+      ],
+      "section": "specification.md#7-compose-source-conventions"
+    },
+    "IMG-02": {
+      "coverage": "outside"
+    },
+    "IMG-03": {
+      "coverage": "outside"
+    },
+    "IMG-04": {
+      "coverage": "outside"
+    },
+    "IMG-05": {
+      "coverage": "outside"
+    },
+    "MON-01": {
+      "coverage": "outside"
+    },
+    "MON-02": {
+      "coverage": "outside"
+    },
+    "MON-03": {
+      "coverage": "outside"
+    },
+    "BAK-01": {
+      "coverage": "outside"
+    },
+    "BAK-02": {
+      "coverage": "outside"
+    },
+    "BAK-03": {
+      "coverage": "outside"
+    },
+    "BAK-04": {
+      "coverage": "outside"
+    },
+    "CLEAN-01": {
+      "coverage": "outside"
+    }
+  }
+}

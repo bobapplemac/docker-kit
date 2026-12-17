@@ -8,8 +8,9 @@ The first suite below is development history. No production host has adopted Doc
 |---|---|
 | A | Guard cold backup recovery. Verify mounts, binds, project membership and original running IDs before any start. Exercise interruption and loss in a disposable VM. |
 | B | Bound archive traversal **before estimating**. Classify nested mounts including same-device binds, links, overlaps and host resources. Refuse unknown boundaries. Add a configurable included-data size safeguard. |
-| C | First useful read-only source lint in the checkout, with deterministic fixtures, stable rule IDs, Option G checks, and source positions. Ratify the diagnostic contract first. No metadata dependency. |
+| C | First useful read-only source lint in the checkout, with deterministic fixtures, stable rule IDs, Option G checks, and source positions. Approved contract and checkout delivery in [lint](lint.md). No metadata dependency. |
 | D | Integrate native resolution and installed lint, replace public validate once useful checks transfer. Verify packaging, update, repair and uninstall. |
+| Show | Separately authorize a read-only interpolated preview after D. Defer the settings view until metadata evaluation exists. |
 | E | Dedicated metadata design review before implementing a schema, override precedence or precise waivers. Keep operational predicates independent. |
 | F | Runtime evidence and protection of local builds, storage and cleanup candidates. |
 | G | Host defaults and safe adoption, then persistent bridge allocation and drift checks. |
@@ -22,13 +23,42 @@ The first suite below is development history. No production host has adopted Doc
 
 A is accepted. B uses the existing archive walk for logical bytes, hardlink accounting and largest contributors. The [backup contract](backup-restore.md#size-and-capacity) defines the 5 GiB default, bounded CLI and cron settings, interactive approval and cold recheck. Mount and capacity checks always apply. Keep the checksum pair. Defer selective policies and manifest changes to E and H.
 
+### C · checkout lint and show investigation
+
+- C1 covers source evidence, bounded diagnostics, JSON, presentation controls, explicit identity and image references.
+- C2 adds Option G group and property ordering, indentation, spacing and source layout.
+- C3 adds environment mapping and quoting, explicit transport checks and reviewed [fixtures](../tests/fixtures/lint). Keep the installed validator and operational model interface until D.
+- C4 refines source diagnostics, disclosure, rules and policy consistency. Preserve the [catalog](rules.json) and test complete canonical documentation examples under strict mode. Revisit module boundaries when packaging. Future AGENTS.md guidance should use `docker-kit lint --strict --json`, review a small behavior-preserving diff, then recheck. Review redaction before sending reports externally.
+- After D, follow the [approved show design](show-design.md). No preview becomes a deployment input.
+- Treat active and inactive Compose profiles deliberately in setup, monitoring, backup, doctor and show. Experiment with native pre_start initialization containers on disposable bind mounts before relying on their availability or semantics.
+
+### Later selection contract
+
+Use consistent selection across applicable commands once host discovery is authorized. Today checkout lint accepts a file or defaults to compose.yaml.
+
+| Future invocation | Source |
+|---|---|
+| `docker-kit lint` or `docker-kit lint .` | Current compose.yaml |
+| `docker-kit lint nextcloud` | /opt/nextcloud/compose.yaml |
+| `docker-kit lint ./nextcloud` | Local directory |
+| `docker-kit lint /opt/nextcloud` | Explicit directory |
+| `docker-kit lint example.yaml` | Explicit file |
+
+Validate the effective installed identity against `/opt/<stack>` with native evidence. Do not infer identity from arbitrary checkout directories.
+
+### Metadata design constraints for E
+
+Highest precedence first, explicit CLI arguments → stack-local `.docker-kit.yaml` → tracked Compose `x-docker-kit` → host-wide configuration → built-in defaults. Keep `.env` for Compose variables. The optional local YAML stays out of Git by default. Include it and `.env` in ordinary stack backups.
+
+Preserve provenance through inheritance, explicit overrides, removal of inherited entries, resets to built-in defaults, clearing collections and withdrawal of individual inherited waivers. Recipe waivers live in the extension. Deployment waivers live in local YAML. Automated acknowledgement should default to local scope unless the operator explicitly selects recipe scope. Waivers never bypass operational prerequisites. A dedicated workshop must settle syntax, schema, selectors and combination behavior before implementation.
+
 ### Accepted validation architecture
 
 | Boundary today | Input, consumer and result | Disposition |
 |---|---|---|
 | `docker-kit validate` | Operators and `check_host_stacks` in doctor/repair. `validate_stacks` discovers an explicit file or canonical host projects, renders all profiles offline, optionally inspects containers, compares paths, aliases and host profile, then emits text or aggregated JSON v1 PASS/WARN/FAIL. A failed render currently conflates missing inputs, tool failure and invalid source. | Replace with one public `docker-kit lint` entry point. Keep explicit selection, inventory and drift checks. Update README, host guide, error hints, doctor and tests together. No permanent alias or v1 adapter needed. |
 | `docker-kit validate-model` | Private command. Reads caller-selected JSON without discovery or re-render. `storage` for backup checks project, storage types and input files. `runtime` compares the same model to captured container labels and binds. `staged-storage` for restore maps final paths to staging and defers existence checks. `monitor` validates active project identity and service definitions without rejecting volume conventions. Emits individual JSON findings and nonzero on policy failure. | Keep this narrow process boundary for Bash callers initially. They already render different views and use a sibling executable. Preserve the useful predicates, not necessarily the command spelling. Avoid invoking the public linter in these operations. |
-| Proposed lint | Authors and operators need source bytes and locations, optional native semantics and explicitly requested runtime facts. Emit deterministic text/JSON with domain, rule/subcheck, stable target, evidence, expected/observed safe facts, action and applicability. Separate native or inspection errors, unavailable evidence, warnings and acknowledged deviations. | Python 3 with packaged source-aware parser is appropriate. Source-only must work without Docker. Apply waiver matching only to eligible standards findings after evaluation. Never rewrite ordinary inputs or infer readiness from a clean report. |
+| Checkout `docker-kit lint` and future integration | Authors and operators need source bytes and locations, optional native semantics and explicitly requested runtime facts. Emit deterministic text/JSON with domain, rule/subcheck, stable target, evidence, expected/observed safe facts, action and applicability. Separate native or inspection errors, unavailable evidence, warnings and acknowledged deviations. | Python 3 with packaged source-aware parser is appropriate. Source-only must work without Docker. Apply waiver matching only to eligible standards findings after evaluation. Never rewrite ordinary inputs or infer readiness from a clean report. |
 
 **Share observations, separate authority.** Both current paths use `model_findings`, `input_paths`, `check_paths` and `validate_runtime`. They mix data collection, legacy severity and policy. Extract the repeated facts at the point the second implementation would need them. For example, report the normalized bind target, resolved host path, existence and observed type. Lint may warn about layout. Backup independently requires current data coverage and safe recovery. Restore validates projected paths, then actual startup readiness. Monitor requires reliable active service identity and counts. Keep the backup mount snapshot, archive checks and recovery state private to backup.
 

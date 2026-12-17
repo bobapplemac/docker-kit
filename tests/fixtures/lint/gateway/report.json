@@ -1,0 +1,337 @@
+{
+  "schema": "docker-kit.lint/1",
+  "standard": "0.3.0-draft",
+  "ruleset": "source-2",
+  "scope": {
+    "stage": "template",
+    "files": [
+      "compose.yaml"
+    ],
+    "expectedProject": null,
+    "declaredProject": "gateway"
+  },
+  "strict": false,
+  "coverage": {
+    "source": "complete",
+    "native": "not_requested",
+    "runtime": "not_requested"
+  },
+  "redacted": true,
+  "findings": [
+    {
+      "domain": "standard",
+      "rule": "IMG-01",
+      "check": "explicit-tag",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "image"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 5,
+        "column": 12,
+        "endLine": 5,
+        "endColumn": 52
+      },
+      "message": "Specify an explicit image tag or digest.",
+      "observed": "no tag or digest",
+      "expected": "explicit tag or digest",
+      "why": "An implicit latest hides the update choice.",
+      "action": "Choose the intended version or digest. Explicit :latest is acceptable.",
+      "snippet": "    image: registry.example.invalid:5000/team/proxy"
+    },
+    {
+      "domain": "standard",
+      "rule": "FMT-05",
+      "check": "property-order",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "hostname"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 6,
+        "column": 5,
+        "endLine": 6,
+        "endColumn": 13
+      },
+      "message": "Place hostname after container_name.",
+      "observed": "out of order",
+      "expected": "image → container_name → hostname → restart",
+      "why": null,
+      "action": "Keep the value and attached comments together.",
+      "snippet": "    hostname: gateway",
+      "related": [
+        {
+          "file": "compose.yaml",
+          "line": 7,
+          "column": 5,
+          "endLine": 7,
+          "endColumn": 19
+        }
+      ]
+    },
+    {
+      "domain": "standard",
+      "rule": "FMT-05",
+      "check": "group-gap",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "environment"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 9,
+        "column": 5,
+        "endLine": 9,
+        "endColumn": 16
+      },
+      "message": "Insert a blank line before environment.",
+      "observed": "0",
+      "expected": "1",
+      "why": null,
+      "action": "Separate populated groups with one empty line.",
+      "snippet": "    environment:",
+      "related": [
+        {
+          "file": "compose.yaml",
+          "line": 8,
+          "column": 28,
+          "endLine": 8,
+          "endColumn": 28
+        }
+      ]
+    },
+    {
+      "domain": "standard",
+      "rule": "CFG-01",
+      "check": "mapping-style",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "environment"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 10,
+        "column": 7,
+        "endLine": 10,
+        "endColumn": 7
+      },
+      "message": "Use mapping syntax for environment.",
+      "observed": "list",
+      "expected": "mapping",
+      "why": "Changing representation can change native resolution.",
+      "action": "Check duplicates, pass-through names, empty values and interpolation before converting.",
+      "snippet": "      - TZ=America/New_York"
+    },
+    {
+      "domain": "standard",
+      "rule": "FMT-05",
+      "check": "group-gap",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "ports"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 13,
+        "column": 5,
+        "endLine": 13,
+        "endColumn": 10
+      },
+      "message": "Insert a blank line before ports.",
+      "observed": "0",
+      "expected": "1",
+      "why": null,
+      "action": "Separate populated groups with one empty line.",
+      "snippet": "    ports:",
+      "related": [
+        {
+          "file": "compose.yaml",
+          "line": 12,
+          "column": 15,
+          "endLine": 12,
+          "endColumn": 15
+        }
+      ]
+    },
+    {
+      "domain": "standard",
+      "rule": "NET-04",
+      "check": "explicit-protocol",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway",
+        "field": "ports",
+        "item": {
+          "protocol": "tcp",
+          "target": 80,
+          "published": 8080,
+          "host": "127.0.0.1"
+        }
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 14,
+        "column": 9,
+        "endLine": 14,
+        "endColumn": 28
+      },
+      "message": "Specify an explicit transport protocol.",
+      "observed": "implicit protocol",
+      "expected": "explicit protocol",
+      "why": "Docker Kit makes the implicit TCP default visible.",
+      "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
+      "snippet": "      - \"127.0.0.1:8080:80\""
+    },
+    {
+      "domain": "standard",
+      "rule": "FMT-05",
+      "check": "service-gap",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway-db"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 19,
+        "column": 3,
+        "endLine": 19,
+        "endColumn": 13
+      },
+      "message": "Leave two blank lines before service gateway-db.",
+      "observed": "0",
+      "expected": "2",
+      "why": null,
+      "action": "Keep attached comments with the following service.",
+      "snippet": "  gateway-db:",
+      "related": [
+        {
+          "file": "compose.yaml",
+          "line": 18,
+          "column": 31,
+          "endLine": 18,
+          "endColumn": 31
+        }
+      ]
+    },
+    {
+      "domain": "standard",
+      "rule": "CFG-01",
+      "check": "quoted-value",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway-db",
+        "field": "environment",
+        "item": {
+          "key": "TZ"
+        }
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 24,
+        "column": 11,
+        "endLine": 24,
+        "endColumn": 14
+      },
+      "message": "Quote the environment value.",
+      "observed": "plain scalar",
+      "expected": "quoted string",
+      "why": "Quoting can change YAML types and leading zeros.",
+      "action": "Confirm the intended string and compare native resolution.",
+      "snippet": "      TZ: UTC"
+    },
+    {
+      "domain": "standard",
+      "rule": "FMT-05",
+      "check": "group-order",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway-db",
+        "field": "volumes"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 27,
+        "column": 5,
+        "endLine": 27,
+        "endColumn": 12
+      },
+      "message": "Place volumes after expose.",
+      "observed": "out of order",
+      "expected": "expose → volumes",
+      "why": null,
+      "action": "Keep the value and attached comments together.",
+      "snippet": "    volumes:",
+      "related": [
+        {
+          "file": "compose.yaml",
+          "line": 29,
+          "column": 5,
+          "endLine": 29,
+          "endColumn": 11
+        }
+      ]
+    },
+    {
+      "domain": "standard",
+      "rule": "NET-04",
+      "check": "explicit-protocol",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway-db",
+        "field": "expose",
+        "item": {
+          "protocol": "tcp",
+          "target": 5432
+        }
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 30,
+        "column": 9,
+        "endLine": 30,
+        "endColumn": 15
+      },
+      "message": "Specify an explicit transport protocol.",
+      "observed": "implicit protocol",
+      "expected": "explicit protocol",
+      "why": "Docker Kit makes the implicit TCP default visible.",
+      "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
+      "snippet": "      - \"5432\""
+    }
+  ],
+  "summary": {
+    "errors": 0,
+    "warnings": 10,
+    "unknown": 0,
+    "info": 0,
+    "waived": 0
+  },
+  "exitCode": 0
+}

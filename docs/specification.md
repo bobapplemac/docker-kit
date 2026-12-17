@@ -22,9 +22,9 @@ Host owns networking, storage and administration; Compose describes and manages 
 
 ## 3. Filesystem and Compose
 
-- STACK-001: All infrastructure stacks MUST reside at `/opt/<stack-name>/compose.yaml`. Lowercase descriptive names; explicit `name:` matching directory is recommended. Modern Compose syntax, no obsolete `version:` field. Two-space YAML indentation, readable mapping-style environment variables.
+- STACK-001: All infrastructure stacks MUST reside at `/opt/<stack-name>/compose.yaml`. Lowercase descriptive names; explicit `name:` matching directory is the standard. See §7 for template inspection. Modern Compose syntax, no obsolete `version:` field. Two-space YAML indentation, readable mapping-style environment variables.
 - STACK-002: Single-service stacks SHOULD be flat: compose.yaml, config files, data/ and config/ directly under the stack root. No redundant same-name service directory.
-- STACK-003: Multi-service stacks SHOULD put service-specific files, bind-mount directories and Dockerfiles under `/opt/<stack>/<service>/`. No empty directories for stateless services. Shared files, `.env`, `.env.example` and README at stack root.
+- STACK-003: Multi-service stacks SHOULD put service-specific files, bind-mount directories and Dockerfiles under `/opt/<stack>/<service>/`. No empty directories for stateless services. Keep shared files, local untracked `.env` and README at the stack root. No hand-maintained environment example is required.
 - STORE-001: Infrastructure Compose stacks MUST NOT use named or anonymous Docker volumes. Explicitly bind mount persistent paths, including image-declared VOLUME paths that would otherwise create anonymous volumes. Temporary build-only volumes outside infrastructure scope are fine. Disposable runtime scratch can use container writable layer or tmpfs, never persistent data.
 - STORE-002: All application data and host-side config MUST be represented as files/directories inside the stack directory; use bind mounts, preferably relative paths. External storage SHOULD be represented by symlinks inside that directory, not raw `/mnt/...` application paths in Compose. This keeps the stack root canonical even if physical storage is distributed.
 - STORE-003: Genuine host resources (e.g. /etc/localtime, /dev devices, /proc, /sys, Docker socket if essential) MAY use direct host paths, with justification. This is not an exception for application data. Docker socket access is privileged even with a read-only bind.
@@ -49,3 +49,28 @@ Host owns networking, storage and administration; Compose describes and manages 
 ## 6. Toolkit boundaries
 
 Commands: docker-kit, docker-cleanup, docker-backup, docker-restore, docker-monitor, eventually docker-upgrade. Monitor observes and reports, upgrade modifies deployments, cleanup reclaims unused resources, and backup and restore protect data. Docker Kit manages the host and provides [read-only Compose validation](host.md#validate-compose-stacks). A failed check identifies a required assumption. Warnings report recommendations or deployment-specific dependencies. Utilities are native host scripts and use ordinary Docker/Compose CLI, tar, curl, cron, flock, and jq/yq as justified. Native Docker and Compose remain sufficient to run stacks. See individual contracts.
+
+## 7. Compose source conventions
+
+The 0.3.0-draft source rules below take precedence over older style guidance. [Coverage](rules.json) identifies the active subset. Legacy host validation retains its own identifiers pending native integration. A source warning never authorizes or prevents an operation.
+
+- **ID-02**. Declare the project name explicitly. Prefer a literal lowercase kebab-case name matching `^[a-z0-9]+(-[a-z0-9]+)*$`. Parameterized names are acceptable. Installed project identity should ultimately match `/opt/<stack>` one to one. A checkout need not be named after the installation. Review the effects on existing resources before changing names.
+- **IMG-01**. Spell out an image tag or digest. An intentional `:latest` counts, a registry port alone does not. A visible tag slot such as `postgres:${VERSION}` establishes syntax only. A whole interpolated reference needs separate evidence. Build-only services need no invented tag.
+- **FMT-01**. Use `compose.yaml`, omit the leading document marker and obsolete version. Order populated sections as name, x-docker-kit, x-*, networks, volumes, configs, secrets, include, services. Leave source order within equivalent extension fragments alone. Prefer the primary application first when there is one. A seed task can precede its dependent. Lint does not guess roles. Prefer explicit definitions over anchors, aliases and merge keys. Repetition can improve readability. Interpolate deployment values where useful.
+- **FMT-05**. Use LF with exactly one final newline and two spaces per block level. Separate populated top-level sections and populated logical service groups with one blank line. Leave two blank lines between services. Start on line one. An optional comment header takes one blank line before the first section. Avoid trailing spaces, whitespace-only separators and blank lines within a group. Preserve scalar content and allow blank lines in nested configuration. Omit empty groups. Follow the order of groups **and the order of properties within each row** below. Do not alphabetize application keys, arguments or sequences.
+
+| Group | Properties in order |
+|---|---|
+| 1 · Identity, lifecycle and execution | profiles, platform, image, build, pull_policy, container_name, hostname, domainname, restart, stop_signal, stop_grace_period, init, depends_on, working_dir, entrypoint, command, pre_start, post_start, pre_stop |
+| 2 · Process and privileges | user, group_add, privileged, cap_add, cap_drop, security_opt, read_only, userns_mode, pid, ipc, sysctls |
+| 3 · Configuration | env_file, environment, label_file, labels |
+| 4 · Networking | network_mode, networks, extra_hosts, dns, dns_opt, dns_search, ports, expose |
+| 5 · Devices and storage | gpus, devices, device_cgroup_rules, volumes, tmpfs, configs, secrets |
+| 6 · Operational resources | cpus, mem_limit, mem_reservation, shm_size, pids_limit, ulimits, deploy |
+| 7 · Logging | logging |
+| 8 · Health | healthcheck |
+
+Unclassified keys interrupt adjacent spacing comparisons only. Leave volume_driver unclassified. Prefer direct service limits for ordinary cases. Nested deploy.resources is equally valid. This table governs presentation only. Check native support before using a property, especially pre_start. Retain useful comments, inline syntax and application-specific multiline values. Do not introduce empty sections to satisfy ordering.
+
+- **CFG-01**. Use environment mappings. Quote ordinary string values, preferably with double quotes. Single quotes are fine. Prefer bare keys for pass-through and accept equivalent null spellings. Empty strings are distinct. Keep author grouping and order. Check duplicates, YAML typing and interpolation before converting a list. Use required expressions or useful defaults where appropriate. Prefer mappings and quoted values for labels, allowing lists for interpolated keys.
+- **NET-04**. Specify protocols on ports and expose, including expose under host networking. Use consistent quoting across short forms throughout the file. Both quote styles count as quoted. Long port mappings should specify protocol and do not participate in the comparison. Group related ports logically without automatic reordering. Preserve bindings and ranges.
