@@ -1,15 +1,16 @@
 # docker-monitor
 
+Paths below assume the default `stack_root: /opt` in `/etc/docker-kit.yaml`. A different validated root changes discovery and stack paths without moving data. Install the complete toolkit, including Python 3 and python3-yaml. See [shared checks](checks.md).
+
 `docker-monitor health` checks expected Compose services and optionally pushes to Uptime Kuma. `docker-monitor status` shows the same checks without pushing or updating saved expectations. Run them as root on Debian 13 with the Docker CLI, Compose plugin, `jq`, and `util-linux` with network namespace access. Push delivery also uses `curl` and CA certificates.
 
-Install with the [Quick Start](../README.md#quick-start) or from a checkout.
+Install with the [Quick Start](../README.md#quick-start) or run directly from a trusted checkout.
 
 ```bash
-sudo install -m 0755 -t /usr/local/sbin bin/docker-kit bin/docker-monitor
 sudo docker-monitor status
 ```
 
-Health and status use the shared Compose model checks in `docker-kit`. Validation warnings appear in the local report and do not affect service health or Kuma status. Use [host validation](host.md#validate-compose-stacks) to review stack layout and storage.
+Health and status use the shared Compose model checks in [checks.py](checks.md). Validation warnings appear in the local report and do not affect service health or Kuma status. Use [lint](lint.md) to review stack layout and storage.
 
 ## Expected services
 
@@ -23,7 +24,7 @@ Health and status use the shared Compose model checks in `docker-kit`. Validatio
 
 Create a Push monitor in Kuma for each destination. Use its URL through the token and omit the query string. Use HTTPS with a trusted certificate. Plain HTTP is accepted for `127.0.0.1`. The monitor URL-encodes the status and message and requires Kuma's success response. It keeps tokens out of curl arguments and monitor output. [Kuma push API](https://github.com/louislam/uptime-kuma/wiki/Internal-API)
 
-Save `/etc/docker-kit/monitor.json` as a root-owned regular file with mode `0600` or `0400`. Use `--config FILE` to select another file. When the default file is absent, the monitor checks local health without push destinations.
+Put these settings under `monitor:` in root-owned `/etc/docker-kit.yaml` with mode `0600` or `0400`. The JSON examples below show just the monitor mapping, also accepted directly as a private YAML or JSON file via `--config FILE`. When the default file is absent, the monitor checks local health without push destinations.
 
 ```json
 {
@@ -58,7 +59,7 @@ A failed push is reported by its configured name. Other pushers are still attemp
 With Debian cron installed and running, add this line to a root-owned mode-`0644` file at `/etc/cron.d/docker-kit-health` after verifying a manual run.
 
 ```cron
-* * * * * root /usr/local/sbin/docker-monitor health >/dev/null
+* * * * * root /usr/local/bin/docker-monitor health >/dev/null
 ```
 
 Start with a three-minute Kuma Push interval for the minute schedule. Discovery and push requests use timeouts, and overlapping health runs are rejected. A backup pause or other planned stop counts as downtime when it overlaps a check. Configure maintenance windows in Kuma.
@@ -98,7 +99,7 @@ The optional `updates` section lives alongside `health` in the same config. The 
 For a six-hour update schedule, put a line like this in a separate root-owned cron file.
 
 ```cron
-17 */6 * * * root /usr/local/sbin/docker-monitor updates
+17 */6 * * * root /usr/local/bin/docker-monitor updates
 ```
 
 Registry checks use a separate lock. A health pusher can set `"include_updates": true` to include a count from the fresh cache for matching deployed containers. If no usable snapshot matches the deployed images, the push reports update information as unavailable. Update results do not affect UP or DOWN, and health never contacts registries.
@@ -145,13 +146,13 @@ Install `msmtp` and add an `email` object under `updates`. The SMTP account can 
       "from": "docker-kit@example.com",
       "recipients": ["ops@example.com"],
       "username": "docker-kit@example.com",
-      "password_file": "/etc/docker-kit/smtp-password"
+      "password_file": "/etc/docker-kit-smtp-password"
     }
   }
 }
 ```
 
-Store the password on one line in a regular root-owned file with mode `0600` or `0400`. You can instead set `password` in the protected JSON config. Omit both credentials for a relay that permits unauthenticated submission over TLS. Enable notifications explicitly with `enabled: true`. Notifications use the `updates` schedule.
+Store the password on one line in a regular root-owned file with mode `0600` or `0400`. You can instead set `password` in the protected configuration. Omit both credentials for a relay that permits unauthenticated submission over TLS. Enable notifications explicitly with `enabled: true`. Notifications use the `updates` schedule.
 
 - `on-change` sends newly outstanding same-tag updates and version suggestions. Replicas of a Compose service sharing the same deployed image and target are grouped. A newly observed target or a new workload can produce another email.
 - `daily` and `weekly` send a digest of outstanding changes on the first eligible check after 24 hours or seven days since delivery. `always` sends the outstanding report at every check. All modes send only when there is something to report.

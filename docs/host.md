@@ -6,20 +6,37 @@ The [Milestone 0 review](milestone-0.md) records the exact revision of Andrew J.
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie with systemd, root access, and APT access to the configured Debian repositories. Engine setup also needs HTTPS access to Docker’s repository. Toolkit installation installs missing prerequisites through APT, including `jq`, `iproute2`, `util-linux`, `curl`, `ca-certificates`, `python3`, and `acl`. The streamed command needs Bash, curl, and CA certificates for the initial HTTPS download. Engine management state is root-only under `/var/lib/docker-kit/host`.
-
-The [README quick start](../README.md#quick-start) downloads one `main` archive and runs that snapshot’s `docker-kit install`. A trusted checkout uses its local files. Both routes reuse identical executables, replace copies that match a recorded checksum, and stop if a destination contains an unrecognized file or symlink. Some older copies are recognized by their original checksums.
-
-After installing the toolkit, an interactive run offers to install Docker Engine on a clean host or standardize an existing installation. Press Enter or answer no to keep the Engine as it is. An already managed Engine is skipped. Unattended installs default to toolkit only. Use `--tools-only` to skip the offer, or `--with-engine` to explicitly run Engine setup, optionally with `--profile` or restart flags. Git is unnecessary.
-
-If the host still uses `docker-host`, rerun the [Quick Start](../README.md#quick-start) bootstrap to install `docker-kit`. The bootstrap migrates the managed executable checksum and removes recognized copies of `docker-host`. Locally modified copies are flagged for review. Use `docker-kit` in schedules and scripts after the migration. Docker packages, settings, and running containers stay in place.
+Use Debian 13 Trixie, root or sudo, Bash, GNU tar, curl and CA certificates. The Engine requires systemd and access to Docker's APT repository. Docker Kit installs missing prerequisites from Debian with APT. These include jq, iproute2, util-linux, curl, ca-certificates, python3, python3-yaml and acl. A minimal host without Python first needs the bootstrap's Python installation.
 
 ```bash
-sudo ./install.sh --tools-only
-sudo docker-kit engine install --dry-run
-sudo docker-kit engine install
-sudo docker-kit doctor
+curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
+
+The streamed installer uses one main archive and reads prompts from the controlling terminal. Run a trusted checkout's `./install.sh` instead to use the actual local files. Both routes run the same installer. A fresh host offers the toolkit and Engine together, toolkit alone or cancellation. With Docker present, toolkit alone is the default. Review adoption before choosing it. Existing installations offer update or repair, verification and Engine review. Without a terminal the installer installs or refreshes the toolkit only. Use explicit arguments in automation.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash -s -- --tools-only
+sudo ./install.sh --with-engine --profile regular
+sudo docker-kit engine install --dry-run
+sudo docker-kit doctor --check
+```
+
+For a previously published development installation, rerun the bootstrap once. Its protected checksums identify managed commands in `/usr/local/sbin`. The installer verifies their replacements before removing the old files. Change absolute command paths in operator schedules to `/usr/local/bin` and clear shell command caches with `hash -r`. Unrecorded files, unexpected links, conflicting ownership or unsafe directory permissions need manual review.
+
+### Files and settings
+
+| Path | Purpose |
+|---|---|
+| `/usr/local/bin/docker-*` | Five commands, mode 0755 |
+| `/usr/local/lib/docker-kit/*.py` | Interpreter-invoked Python implementation, mode 0644 |
+| `/usr/local/share/docker-kit/rules.json` | Installed machine-readable catalog |
+| `/etc/docker-kit.yaml` | Optional operator settings |
+| `/var/lib/docker-kit/installed.json` | Public receipt with no operator configuration |
+| `/var/lib/docker-kit/tools` | Protected integrity record and preserved edits |
+| `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
+| `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
+
+Initial installation creates a commented reference. Missing, empty and commented YAML use built-in defaults. Set `stack_root: /srv/docker` to use a dedicated, existing root-owned directory instead of `/opt`. Use an absolute path with real directory components protected against group or other writes. Changing it moves no data. Protect the file with `chmod 600 /etc/docker-kit.yaml` **before** adding [monitor settings](monitor.md). If the YAML is absent on migration, the installer imports protected `/etc/docker-kit/monitor.json` and leaves the original intact. Review and archive that original separately to avoid a future reimport. Existing YAML stays operator-owned. If inaccessible, use an explicit source path with `lint --source` or run discovery as an authorized user.
 
 Run `sudo tests/bootstrap-vm.sh --disposable-vm` on a fresh Debian 13 VM to verify both toolkit installation routes and self-updates. The streamed install and self-update tests use a local archive fixture. See the [Quick Start](../README.md#quick-start) for streaming from `main` or testing from a checkout.
 
@@ -32,47 +49,28 @@ When you omit `--profile`, the installer chooses in this order.
 3. A desktop prompts for regular or networkless. A configured systemd display manager or a local X11 or Wayland login counts as a desktop. For unattended desktop installs, supply `--profile`. [systemd display manager unit](https://freedesktop.org/software/systemd/man/latest/systemd.special.html#display-manager.service) · [systemd login session properties](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html)
 4. A console-only Debian host defaults to regular.
 
-Use `--profile regular` or `--profile networkless` to override detection on a new installation. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-kit --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
+Use `--profile regular` or `--profile networkless` to override detection on a new installation. Regular on a new Proxmox host requires typing `regular` at a terminal. Networkless requires a clean host. An existing Docker installation can be taken over with the regular profile. For regular, optionally use `--subnet 172.30.80.0/24` with a subnet suited to the host and LAN. Run `./install.sh --help` or `docker-kit --help` to see all commands and options. Engine upgrades remain an explicit administrator operation through APT.
 
 ## Update Docker Kit
 
 ```bash
-/usr/local/sbin/docker-kit update --check
+docker-kit update --check
+docker-kit update --check --json
 sudo docker-kit update
+sudo docker-kit update --yes
 ```
 
-Both commands fetch one archive of GitHub's `main` branch over HTTPS using curl and the host's CA certificates. The check can run as an ordinary user. The full path works even when `/usr/local/sbin` is absent from the user's `PATH`. The check compares script contents and prints the installed and upstream header revisions, including when bytes differ under the same revision. A successful check exits zero whether or not differences are reported. The check reads the archived scripts without executing them.
+Checks work without root. They fetch one main archive, inspect the fixed component list without executing candidate code and compare actual installed bytes. A successful inspection exits zero even with changes. JSON includes `installed`, `available`, `changed_components` and `update_available`. The installed receipt describes the last successful publication. The changed list uses current disk contents, including missing files and edits under unchanged revisions.
 
-The update runs the downloaded installer with `--tools-only` using the scripts from that same archive. It lists each replaced or newly installed script with its previous and new revision. When no scripts change, it reports that all scripts are already current. The updater uses the bootstrap's checksum checks to preserve local edits and can be retried after an interruption. Docker's packages, daemon settings, service, and running containers are unaffected. Git is optional.
+The receipt records script revisions, ruleset, UTC installation time and component SHA-256 hashes. Its digest hashes sorted logical paths, a tab, the corresponding lowercase SHA-256 and a newline per component. A 40-character lowercase hexadecimal Git commit in archive PAX metadata identifies the observed upstream snapshot when available. Checkout installations use no commit claim. Documentation-only upstream changes leave installed files and receipt untouched. These measures detect differences and describe provenance. They cannot authenticate a compromised upstream. Installation trusts the selected source and HTTPS transport.
+
+Review the preview and confirm to apply. Ordinary `--yes` refuses local edits. Run interactively without it to inspect differences and preserve originals under `tools/saved-*` before replacement. The default cancels. Always protect terminal output when inspecting local code. Toolkit updates leave Docker Engine, Compose, workloads and network settings alone. The fixed list of components and dependencies belongs to the installer. Use the bootstrap if a future release changes that list.
 
 ## Validate Compose stacks
 
-```bash
-/usr/local/sbin/docker-kit validate ./compose.yaml
-/usr/local/sbin/docker-kit validate ./compose.yaml --project my-stack --format json
-sudo docker-kit validate --host
-sudo docker-kit validate --host my-stack
-```
+Use [docker-kit lint](lint.md) for stack diagnostics, inventory and operational readiness. Doctor checks the host independently.
 
-File validation uses the Compose plugin to render the project offline for all profiles. The checkout can be anywhere. The intended name defaults to the parent directory name. Use `--project` to supply a different intended name and ensure Compose resolves to that name. Rendering needs access to the stack files and a network namespace. Ordinary users need unprivileged user namespaces, and restricted runners need to grant namespace access. Host validation also needs access to the local Docker socket.
-
-Host validation adds the canonical `/opt/<stack>/compose.yaml` check and compares the model with running and stopped containers and their mounts. With no stack specified it also discovers Compose files without containers and flags standalone containers. Inventory can cover deleted containers only through a Compose file that remains on disk. The command runs without changing or stopping projects, and reports rule IDs and affected services or paths.
-
-Use `docker-kit validate --host --definitions-only` to check the files under `/opt` without inspecting a daemon.
-
-- **PASS** means the applicable checks succeeded. The current checks cover project identity and layout, volume types, required local inputs, bind mount paths, bind drift, shared-network aliases, and the networkless profile on managed hosts.
-- **WARN** covers host dependencies, external symlink targets, missing checkout paths that must be provisioned, or advice such as declaring a health check. Audit external data separately, especially when a backup preserves the symlink without copying the target.
-- **FAIL** means a requirement was violated or required evidence such as local Docker inventory was unavailable. Examples include named or anonymous data volumes, external file inputs, a missing deployed bind source, and a mount that differs from Compose.
-
-The command exits zero for pass and warn, and nonzero for fail or command errors. `--format json` returns a versioned report with the overall `status` and a `findings` array. Backup and restore use the shared project and storage checks. Backup also compares deployed binds before stopping containers. Monitor reports shared model warnings separately from service health. Review external Compose includes, data in container writable layers, and filesystem mount intent separately. Use a test restore to verify recovery.
-
-Run `sudo tests/validate-vm.sh --disposable-vm` on a disposable regular Debian 13 Docker VM with access to the BusyBox image.
-
-## Installation requirements
-
-Use official Debian Docker packages (Engine, CLI, containerd, Compose plugin, Buildx as appropriate), modern deb822 source/keyring, correct architecture and underlying Debian release. Validate OS, conflicts, existing installation and config. Require root or elevate once. Idempotently install scripts and optional dependencies; install sample configs without overwriting local settings. Validate daemon config before restart; restart only when required and disclose impact. Never silently overwrite unrelated settings. Record selected profile and owned files/settings; doctor read-only; repair changes only owned/approved settings; uninstall preserves application data and Docker state by default. Explicit purge, if later implemented, requires clear authorization and must never delete /opt stacks. Handle partial installs and report errors.
-
-Suggested paths: `/usr/local/sbin/docker-*`, `/etc/docker-kit/`, `/var/lib/docker-kit/` (only as needed), `/run/docker-kit/` (locks), `/etc/cron.d/` (configured jobs). `/usr/local/lib/docker-kit/` only if real reusable helpers emerge. Config secrets root-owned 0600. Preserve host-specific settings. `/opt` reserved for stacks.
+## Engine installation requirements
 
 Regular daemon baseline proposal:
 ```json
@@ -106,30 +104,31 @@ The preview lists the intended package replacement. During apply, Docker Kit ref
 
 ```bash
 sudo docker-kit doctor
-sudo docker-kit repair --dry-run
-sudo docker-kit repair --allow-restart
-sudo docker-kit uninstall --dry-run
-sudo docker-kit uninstall --yes
+sudo docker-kit doctor --check
+sudo docker-kit doctor --json
+sudo docker-kit doctor --repair --yes
 sudo docker-kit engine doctor
 sudo docker-kit engine repair --dry-run
-sudo docker-kit engine uninstall --dry-run
+sudo docker-kit uninstall --dry-run
+sudo docker-kit uninstall --purge
 ```
 
-Top-level doctor checks toolkit files and prerequisites, runs Engine doctor on managed hosts, and validates Compose stacks when the Compose plugin is available. Top-level repair can restore missing toolkit commands or prerequisites from `main` and runs Engine repair on managed hosts. Both report stack findings. Stack files remain operator-owned. Locally modified commands require review before repair. Use the `engine` subcommands for Engine-only checks and repair. Engine repair reconciles tracked daemon defaults and recreates a missing regular bridge. Use `--defer-restart` to stage daemon changes.
+Doctor checks protected installation records, files, dependencies, configuration and a managed Engine. With a terminal it offers review or repair. `--check` and `--json` only inspect. An unhealthy installation returns nonzero. `--repair` previews a refresh from main, which can also upgrade toolkit components. Use `--yes` to approve deterministic replacements and missing packages. Correct invalid operator settings by hand. Reconcile infrastructure separately with `docker-kit engine repair`. Review the preview before approving any restart with `--allow-restart`, or stage changes with `--defer-restart`.
 
-Top-level uninstall removes the toolkit commands and their checksum ledger. It leaves Docker running and preserves its configuration, APT sources, containers, workload data, and Engine management record. Operator-authored toolkit configuration and data also stay in place. The preview flags references in cron files it recognizes. Reinstall the toolkit to resume managing the same Engine.
-
-`docker-kit engine uninstall` previews and removes the managed official Docker packages after approval. This stops Docker and leaves the Docker Kit commands, workload data, daemon settings, and APT configuration in place. Use `--yes` to confirm unattended removal. Refresh older Docker Kit installations before using the new toolkit-only uninstall.
+Toolkit uninstall requires confirmation or `--yes`. It removes verified components and their installation records. `--purge` also removes the recognized YAML. Both retain Debian prerequisites, preserved edits, legacy configuration, host and monitoring state, Docker, volumes, stacks and backups. Docker Kit installs no service or scheduled job of its own. Check operator-managed schedules for obsolete references. The separate existing `docker-kit engine uninstall` removes managed official Engine packages after explicit approval and stops Docker. Review `docker-kit engine uninstall --dry-run` first.
 
 ## Recover from a failed run
 
-- If a script refresh stops, rerun the bootstrap after resolving the reported error. It records executable checksums under `/var/lib/docker-kit/tools` and can finish an interrupted replacement. If interrupted while replacing `docker-kit`, doctor may report a checksum mismatch until the refresh finishes. If the installer reports a locally modified command, back up the file and move it out of `/usr/local/sbin` before retrying.
+Toolkit maintenance coordinates with host operations through a nonblocking lock on the existing `/var/lib` directory. Retry after other operations finish. The installer records accepted hashes and the target hashes before replacing individual files atomically. The private marker blocks installed stack operations until verification and record publication succeed. Run `sudo docker-kit doctor --repair` or rerun the curl bootstrap if commands, Python or private modules are broken. Do not delete the marker. A changed file outside the accepted hashes still requires interactive preservation. If protected evidence is missing or contradictory, verify ownership and archive ambiguous files before retrying. Never reconstruct authority from the public receipt.
+
 - Check the reported stage and run `systemctl status docker.service docker.socket` and `journalctl -u docker.service`. Retry the Docker host install with the original profile after correcting the problem.
 - If installation stopped after writing a first-start guard, leave the toolkit’s systemd drop-ins in place until the retry has validated and published the daemon config. They keep package or boot activation from starting Docker with the wrong profile. A failed package transaction may need administrator recovery before retrying. For replacement, check `dpkg --audit` and review the package transaction before using native APT recovery commands.
 - Adoption backs up the original legacy source to `/var/lib/docker-kit/host/docker.list.original` before conversion. If interrupted in between, rerunning uses that backup to finish the conversion. A backup of an existing changed daemon config is stored as `daemon.json.original` in the same directory.
 - Replacement retains the previous storage settings and checks the active store on the new daemon. If it reports a mismatch, inspect the recorded and active paths before recreating workloads. Recover using the host snapshot or the original configuration and matching packages.
 
 ## Acceptance
+
+Milestone D guest checks covered the published bin-only installation and protected monitor JSON migration, fresh toolkit-only setup, streamed and checkout installs, regular Engine setup and profile detection fixtures. The bootstrap suite uses a local archive in place of codeload. It exercises both commit evidence paths, unchanged and changed content, malformed archives, unprivileged checks, saved edits, a killed publication, dependency recovery and safe purge. A separate existing-Engine guest kept its daemon invocation, running BusyBox container, named volume and legacy configuration through toolkit installation and purge. Earlier adoption and networkless results below are historical.
 
 Disposable Debian 13 VM: clean install and repeat, adopt a running gist-style installation and repeat, confirm preview is read-only, check package and workload preservation through adoption and uninstall, and test interrupted adoption and refusal of ambiguous legacy configurations. See the [Milestone 1 acceptance matrix](milestone-0.md#milestone-1-acceptance) for the adoption fixtures. Also test doctor drift, repair, daemon down, package failures, Compose smoke test and pull. Networkless: capture before/after links/routes/forwarding/firewall/NAT; no Docker-created bridges/rules or forwarding changes; host-mode app works, no accidental default networks; confirm before declaring PVE/LMDE supported. Explicit profile migration may be deferred; refuse unsafe transitions. Doctor can later report toolkit config, cron, missing mounts, stack conventions, backup/update status without rewriting application files.
 

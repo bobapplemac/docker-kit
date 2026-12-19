@@ -1,13 +1,14 @@
 # docker-cleanup
 
+Paths below assume the default `stack_root: /opt` in `/etc/docker-kit.yaml`. A different validated root changes discovery and stack paths without moving data. Install the complete toolkit, including Python 3 and python3-yaml. See [shared checks](checks.md).
+
 Run `docker-cleanup` manually after verifying an upgrade. It reviews unused images and build cache on the local rootful Docker Engine.
 
 ## Install and run
 
-Use Bash, `jq`, the standard Debian `util-linux` and coreutils commands, and a local Docker Engine. Install the Compose plugin for stack protection and the Buildx plugin for cache cleanup. The command runs as root so it can inspect every stack under `/opt`. The [README quick start](../README.md#quick-start) includes `docker-cleanup`. To install it from a checkout, run the first command below.
+Use Bash, `jq`, the standard Debian `util-linux` and coreutils commands, and a local Docker Engine. Install the Compose plugin for stack protection and the Buildx plugin for cache cleanup. The command runs as root so it can inspect every stack under `/opt`. The [README quick start](../README.md#quick-start) includes `docker-cleanup`. Use the toolkit installer or run directly from a trusted checkout.
 
 ```bash
-sudo install -m 0755 bin/docker-cleanup /usr/local/sbin/docker-cleanup
 sudo docker-cleanup --dry-run --keep local/my-app:rollback
 sudo docker-cleanup --keep local/my-app:rollback
 ```
