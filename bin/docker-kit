@@ -3,8 +3,6 @@
 # File:        bin/docker-kit
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r7
-# Modified:    2026-12-19
 # Description: Manage Docker hosts, validate Compose stacks, and refresh Docker Kit.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -12,6 +10,28 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Help and version are available without host configuration or dependencies.
+case ${1:-} in
+    --version|--help|-h)
+        command_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+        revision_file=$command_dir/../REVISION
+        if [[ $command_dir == /usr/local/bin ]]; then
+            revision_file=/usr/local/share/docker-kit/REVISION
+            if [[ $(stat -c '%u:%g:%a' -- "$revision_file" 2>/dev/null) != 0:0:644 ]]; then
+                printf '%s\n' 'Cannot verify installed revision. Check installation permissions.' >&2
+                exit 2
+            fi
+        fi
+        if [[ -L $revision_file || ! -f $revision_file ]] || ! read -r revision < "$revision_file" ||
+            [[ ! $revision =~ ^r[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Cannot verify Docker Kit revision. Check the checkout or rerun the installer.' >&2
+            exit 2
+        fi
+        printf '%s · Docker Kit %s\n' 'docker-kit' "$revision"
+        if [[ $1 == --version ]]; then exit 0; fi
+        printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
+        ;;
+esac
 
 state=/var/lib/docker-kit/host
 source_dir=/etc/apt/sources.list.d
@@ -21,7 +41,8 @@ key=/etc/apt/keyrings/docker.asc
 repo=https://download.docker.com/linux/debian
 daemon=/etc/docker/daemon.json
 entry=/usr/local/bin/docker-kit
-block=$state/block-start
+standalone=0
+settings=
 packages=(docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin)
 native_packages=(docker.io docker-cli docker-compose docker-doc docker-buildx containerd runc)
 source_script=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -48,13 +69,15 @@ usage() {
     cat <<'HELP'
 Usage:
   ./install.sh [INSTALL OPTIONS]
-  docker-kit install [--tools-only | --with-engine [ENGINE OPTIONS]]
+  docker-kit install [--tools-only | --with-engine | --engine-only] [ENGINE OPTIONS]
+  ./install.sh --uninstall [--dry-run] [--purge] [--yes]
   docker-kit update [--check [--json] | --yes]
   docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json]
   docker-kit doctor [--check | --json | --repair [--yes]]
   docker-kit uninstall [--dry-run] [--purge] [--yes]
   docker-kit engine install [ENGINE OPTIONS]
   docker-kit engine doctor
+  docker-kit engine network [--dry-run] [--subnet IPv4/CIDR]
   docker-kit engine repair [--dry-run] [--allow-restart|--defer-restart]
   docker-kit engine uninstall [--dry-run] [--yes]
   docker-kit help
@@ -63,6 +86,10 @@ Usage:
 Options:
   --tools-only                   Install the toolkit without offering Engine setup.
   --with-engine                  Install or adopt Docker Engine after installing the toolkit.
+  --engine-only                  Install just Docker Engine on a clean host.
+  --upstream | --recommended     Engine only. Upstream defaults or bounded logs
+                                 and a regular-profile docker-internal bridge.
+                                 Networkless always disables bridge setup and NAT.
   --profile regular|networkless  Select the profile for Engine install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --dry-run                      Preview install, repair, or uninstall without changes.
@@ -78,12 +105,12 @@ Options:
 With no --profile, managed hosts reuse their recorded profile. On new installs,
 Proxmox VE defaults to networkless, desktops prompt for a profile, and headless
 Debian defaults to regular. Unattended desktop installs require --profile.
-Regular install automatically adopts official Docker packages or replaces Debian
-Docker packages. Networkless requires a clean host.
-Interactive toolkit installs offer Engine setup on hosts without a managed
-Engine. Unattended installs default to toolkit only. Toolkit uninstall leaves
-Docker running. Use engine uninstall to remove Engine packages explicitly.
-Engine install prompts before restarting Docker to apply daemon settings.
+Engine-only defaults to upstream settings and requires a clean host, as does
+networkless. Managed regular install adopts official Docker packages or offers
+replacement of Debian packages. Approve downtime separately. Use engine network
+to provision docker-internal without adopting Docker. Unattended installs default
+to toolkit only. Toolkit uninstall leaves Docker running. The separate engine
+uninstall command removes managed Engine packages only.
 HELP
 }
 
@@ -110,33 +137,58 @@ maintenance() {
 }
 
 install_kit() (
-    local mode=offer dry_run=0 archive='' arg
-    local -a engine_options=() options=()
+    local mode=offer dry_run=0 archive='' restart='' selected_subnet=''
+    local -a engine_options=() options=() removal=()
+    local defaults=
     while (( $# )); do
         case $1 in
             --help|-h) usage; return ;;
-            --tools-only|--with-engine)
-                [[ $mode == offer ]] || die 'Choose only one of --tools-only or --with-engine.'
+            --tools-only|--with-engine|--engine-only|--uninstall)
+                [[ $mode == offer ]] || die 'Choose a single installation or removal mode.'
                 mode=$1 ;;
+            --yes|--purge) removal+=("$1") ;;
+            --upstream|--recommended)
+                [[ -z $defaults ]] || die 'Choose either --upstream or --recommended.'
+                defaults=$1
+                engine_options+=("$1") ;;
             --archive)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a path."
                 archive=$2
                 shift ;;
             --dry-run) dry_run=1 ;;
-            --allow-restart|--defer-restart) engine_options+=("$1") ;;
+            --allow-restart|--defer-restart)
+                [[ -z $restart || $restart == "$1" ]] || die 'Choose only one restart option.'
+                restart=$1
+                engine_options+=("$1") ;;
             --profile|--subnet)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
                 if [[ $1 == --profile && $2 != regular && $2 != networkless ]]; then
                     die 'Choose --profile regular or networkless.'
                 fi
+                if [[ $1 == --subnet ]]; then selected_subnet=$2; fi
                 engine_options+=("$1" "$2")
                 shift ;;
             *) die "Unknown install option: $1" ;;
         esac
         shift
     done
-    if [[ $mode != --with-engine ]] && (( dry_run || ${#engine_options[@]} )); then
-        die 'Pass --with-engine with Engine options, or use docker-kit engine install.'
+    if [[ $mode == --uninstall ]]; then
+        (( ! ${#engine_options[@]} )) || die 'Engine options cannot be combined with --uninstall.'
+        if (( dry_run )); then removal+=(--dry-run); fi
+        [[ -x /usr/bin/python3 ]] || die 'Removal requires Python 3. Restore the Debian python3 package first.'
+        maintenance uninstall "${removal[@]}"
+        return
+    elif (( ${#removal[@]} )); then
+        die '--yes and --purge require --uninstall.'
+    fi
+    if [[ $mode == --engine-only ]]; then
+        [[ -z $restart ]] || die 'Engine-only setup requires a clean host.'
+        [[ -z $selected_subnet || $defaults != --upstream ]] || die '--subnet requires --recommended.'
+        if (( dry_run )); then engine_options+=(--engine-only); fi
+    elif [[ -n $defaults ]]; then
+        die '--upstream and --recommended require --engine-only.'
+    elif [[ $mode != --with-engine ]] && (( dry_run || ${#engine_options[@]} )); then
+        die 'Pass --with-engine or --engine-only with Engine options.'
     fi
     (( EUID == 0 )) || die 'Run sudo docker-kit install.'
     if (( dry_run )); then
@@ -144,14 +196,6 @@ install_kit() (
         return
     fi
 
-    # Reject incompatible Engine options before changing installed commands.
-    if [[ $mode == --with-engine ]]; then
-        local allow=0 defer=0
-        for arg in "${engine_options[@]}"; do
-            case $arg in --allow-restart) allow=1 ;; --defer-restart) defer=1 ;; esac
-        done
-        (( ! allow || ! defer )) || die 'Choose only one restart option.'
-    fi
     if [[ -n $archive ]]; then
         options+=(--archive "$archive")
     elif [[ $source_script != "$entry" ]]; then
@@ -183,7 +227,7 @@ case $operation in
         operation=${1:-help}
         case $operation in
             -h|--help|help) usage; exit 0 ;;
-            install|doctor|repair|uninstall) shift ;;
+            install|doctor|repair|uninstall|network) shift ;;
             *) die "Unknown Engine operation: $operation" ;;
         esac ;;
     *) usage >&2; die "Unknown operation: $operation" ;;
@@ -192,6 +236,11 @@ esac
 while (( $# )); do
     case $1 in
         --help|-h) usage; exit 0 ;;
+        --engine-only) standalone=1; shift ;;
+        --upstream|--recommended)
+            [[ -z $settings ]] || die 'Choose either --upstream or --recommended.'
+            settings=${1#--}
+            shift ;;
         --dry-run) dry=1; shift ;;
         --allow-restart) allow_restart=1; shift ;;
         --defer-restart) defer_restart=1; shift ;;
@@ -207,8 +256,18 @@ done
 if [[ $operation == install ]]; then
     [[ -z $profile || $profile == regular || $profile == networkless ]] ||
         die 'Choose --profile regular or networkless.'
+elif [[ $operation == network ]]; then
+    [[ -z $profile ]] || die 'Profile selection requires install.'
 else
     [[ -z $profile && -z $subnet ]] || die 'Profile and subnet are install options.'
+fi
+if (( standalone )); then
+    [[ $operation == install && $allow_restart == 0 && $defer_restart == 0 ]] ||
+        die 'Engine-only setup is for fresh installations without restart options.'
+elif [[ -n $settings ]]; then
+    die '--upstream and --recommended require --engine-only.'
+else
+    settings=recommended
 fi
 [[ $operation == uninstall || $yes == 0 ]] || die '--yes is an uninstall option.'
 [[ $operation == install || $operation == repair || ( $allow_restart == 0 && $defer_restart == 0 ) ]] ||
@@ -334,7 +393,7 @@ choose_profile() {
     elif graphical_host; then
         [[ -t 0 ]] || die 'Desktop detected. Specify --profile regular or --profile networkless for unattended install.'
         note 'Desktop detected. Choose a Docker networking profile.'
-        note '  1) regular      Standard Docker networking and the docker-internal bridge'
+        note '  1) regular      Standard Docker networking'
         note '  2) networkless  Host or disconnected container networking'
         while read -r -p 'Profile [1/2, q to cancel]: ' answer; do
             case $answer in
@@ -478,10 +537,14 @@ apply_repo() {
 }
 
 baseline() {
+    local network_settings='{}'
     if [[ $profile == networkless ]]; then
-        printf '%s\n' '{"bridge":"none","iptables":false,"ip6tables":false,"ip-forward":false,"ip-masq":false,"userland-proxy":false,"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+        network_settings='{"bridge":"none","iptables":false,"ip6tables":false,"ip-forward":false,"ip-masq":false,"userland-proxy":false}'
+    fi
+    if [[ $settings == recommended ]]; then
+        jq -c '. + {"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' <<< "$network_settings"
     else
-        printf '%s\n' '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+        printf '%s\n' "$network_settings"
     fi
 }
 
@@ -508,7 +571,7 @@ plan_daemon() {
     else
         owned=$(jq -c --argjson wanted "$wanted" '. as $current |
             ($wanted | del(."log-opts", .features) | with_entries(select(.key as $k | $current | has($k) | not))) *
-            {"log-opts": ($wanted."log-opts" | with_entries(select(.key as $k |
+            {"log-opts": ($wanted."log-opts" // {} | with_entries(select(.key as $k |
                 ($current."log-opts" // {}) | has($k) | not)))} |
             if ."log-opts" == {} then del(."log-opts") else . end |
             if ($wanted.features | has("containerd-snapshotter")?) and
@@ -520,7 +583,7 @@ plan_daemon() {
     if ! jq -e --argjson wanted "$wanted" '. as $actual |
         ($wanted | del(."log-opts", .features) | to_entries | all(. as $entry | $actual[$entry.key] == $entry.value)) and
         ($wanted.features == null or $wanted.features."containerd-snapshotter" == $actual.features."containerd-snapshotter") and
-        ($wanted."log-opts" | to_entries | all(. as $entry | $actual."log-opts"[$entry.key] == $entry.value))' \
+        ($wanted."log-opts" // {} | to_entries | all(. as $entry | $actual."log-opts"[$entry.key] == $entry.value))' \
         <<< "$candidate" >/dev/null; then
         die "Settings in $daemon conflict with the $profile profile. Review the existing logging or networking options."
     fi
@@ -532,7 +595,7 @@ plan_daemon() {
             <<< "$candidate" >/dev/null || die 'Networkless requires the default Docker firewall backend.'
     fi
     daemon_change=0
-    [[ $candidate == "$current" && -f $daemon ]] || daemon_change=1
+    [[ $candidate == "$current" ]] || daemon_change=1
 }
 
 validate_daemon() {
@@ -838,10 +901,10 @@ check_fresh_host() {
             die 'An existing Docker socket listener is outside the supported Docker packages. Review its installation first.'
         fi
     fi
-    if [[ $profile == networkless ]]; then
-        [[ ! -e $daemon ]] || die 'Networkless setup requires a clean Docker configuration.'
+    if (( standalone )) || [[ $profile == networkless ]]; then
+        [[ ! -e $daemon ]] || die 'This setup requires a clean Docker configuration.'
         for path in /var/lib/docker /var/lib/containerd; do
-            [[ ! -e $path ]] || die "Networkless setup found existing data at $path."
+            [[ ! -e $path ]] || die "This setup found existing data at $path."
         done
         ! ip link show dev docker0 >/dev/null 2>&1 || die 'A pre-existing docker0 requires administrator review.'
     fi
@@ -870,16 +933,49 @@ install_entry() {
     fi
 }
 
-if [[ $operation == install || $operation == repair ]] && (( ! dry )); then
+# Keep durable first-start guards across interruptions without recording ownership.
+temporary_state=/var/lib/docker-kit-engine-setup
+if (( standalone )); then
+    ! available "$state/identity" || die 'Already managed. Use docker-kit engine doctor.'
+    state=$temporary_state
+    if [[ -z $settings && -t 0 ]]; then
+        note '  [1] Upstream defaults'
+        note '  [2] Recommended (bounded logs and a shared bridge on regular hosts)'
+        note 'Networkless applies networking restrictions to either choice.'
+        read -r -p 'Engine settings [1]: ' answer || die 'Installation cancelled.'
+        case $answer in
+            1|'') settings=upstream ;;
+            2) settings=recommended ;;
+            *) die 'Installation cancelled.' ;;
+        esac
+    fi
+    settings=${settings:-upstream}
+elif available "$temporary_state"; then
+    die 'Incomplete Engine-only setup. Retry ./install.sh --engine-only with the original options.'
+fi
+block=$state/block-start
+if [[ $operation == install || $operation == repair ]] && (( ! dry && ! standalone )); then
     [[ $source_script == "$entry" && -f /var/lib/docker-kit/tools/integrity.json ]] ||
         die 'Install the toolkit first with ./install.sh --with-engine.'
 fi
 entry_digest=$(checksum "$source_script")
 regular_file "$entry"
 [[ ! -L $state && ! -L ${state%/*} ]] || die 'The Docker Kit state path must not be a symlink.'
+for path in "${state%/*}" "$state"; do
+    if available "$path"; then
+        [[ -d $path && $(stat -c '%u:%a' "$path") =~ ^0:[0-7]*[0145][0145]$ ]] || die "Unsafe host state directory: $path."
+    fi
+done
+regular_file "$state/identity"
 managed=0
 recorded_subnet=
 if [[ -f $state/identity ]]; then
+    [[ $(stat -c '%u:%a:%h' "$state/identity") == 0:600:1 ]] ||
+        die 'Unsafe Engine identity. Verify its origin, root ownership and mode 0600 before proceeding.'
+    if (( standalone )); then
+        [[ -f $state/settings && $(cat "$state/settings") == "$settings" ]] ||
+            die 'Retry with the original Engine-only settings.'
+    fi
     managed=1
     mapfile -t identity < "$state/identity"
     [[ ${#identity[@]} == 3 ]] || die 'Invalid Docker Kit host metadata.'
@@ -889,7 +985,10 @@ if [[ -f $state/identity ]]; then
     [[ $kind == fresh || $kind == adopted || $kind == replaced ]] || die 'Invalid host origin in Docker Kit state.'
     [[ $recorded_profile == regular || $recorded_profile == networkless ]] ||
         die 'Invalid profile in Docker Kit state.'
-    if [[ $operation == install ]]; then
+    if (( standalone )); then
+        [[ $kind == fresh ]] || die 'Unexpected Engine-only recovery metadata.'
+    fi
+    if [[ $operation == install || $operation == network ]]; then
         [[ -z $profile || $profile == "$recorded_profile" ]] ||
             die 'Changing a managed host profile is unsupported.'
         [[ ! -f $state/complete || -z $subnet || $subnet == "$recorded_subnet" ]] ||
@@ -897,6 +996,9 @@ if [[ -f $state/identity ]]; then
     fi
     profile=$recorded_profile
     subnet=${subnet:-$recorded_subnet}
+elif [[ $operation == doctor || $operation == network ]]; then
+    kind=unmanaged
+    profile=regular
 else
     [[ $operation == install ]] || die 'Docker Kit has no managed host state.'
     if [[ -z $profile ]]; then choose_profile; fi
@@ -906,11 +1008,13 @@ else
     elif pkg_present docker.io; then
         kind=replaced
     fi
+    [[ $kind == fresh || $standalone == 0 ]] ||
+        die 'Docker already exists. Engine-only setup will not take it over. Review docker-kit engine install --dry-run for adoption.'
     [[ $kind == fresh || $profile == regular ]] ||
         die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
 fi
 
-if (( ! managed && ! dry )) && [[ $profile == regular ]] && proxmox_host; then
+if (( ! managed && ! dry )) && [[ $operation != doctor && $profile == regular ]] && proxmox_host; then
     if [[ ! -t 0 ]] || ! read -r -p 'Regular Docker networking changes Proxmox networking. Type regular to proceed: ' answer ||
             [[ $answer != regular ]]; then
         die 'Regular networking on Proxmox requires interactive confirmation.'
@@ -932,8 +1036,63 @@ if [[ $kind == replaced && -f $state/replacement.json ]]; then
     snapshotter=$(jq -er 'if .snapshotter then "true" else "false" end' <<< "$replacement")
 fi
 
+check_socket_activation() {
+    if ! active; then
+        # A read-only check must not start a stopped socket-activated daemon.
+        if timeout 15 systemctl is-active --quiet docker.socket &&
+            ! ss -H -xlpn | grep -E '[[:space:]]/(var/)?run/docker\.sock[[:space:]].*"dockerd"' >/dev/null; then
+            die 'Docker socket awaits activation. Start the daemon before checking runtime operations.'
+        fi
+        note 'docker.service is inactive. Checking the local socket directly.'
+    fi
+}
+
+ensure_network() {
+    plan_network
+    if [[ $operation == network ]]; then note "docker-internal: $network_action."; fi
+    if (( ! dry )) && [[ $network_action == create ]]; then
+        local -a network_args=(--driver bridge)
+        if [[ -n $subnet ]]; then network_args+=(--subnet "$subnet"); fi
+        local_docker network create "${network_args[@]}" docker-internal >/dev/null
+        plan_network
+        [[ $network_action == keep ]] || die 'Cannot verify docker-internal.'
+        note 'Created docker-internal.'
+    fi
+}
+
+if [[ $operation == network ]]; then
+    [[ $profile == regular && ( $managed == 0 || -f $state/complete ) ]] ||
+        die 'Requires regular networking and a completed installation.'
+    check_socket_activation
+    local_docker network inspect bridge --format '{{.Driver}}' 2>/dev/null | grep -qx bridge ||
+        die 'Default bridge unavailable. Check for networkless settings.'
+    ensure_network
+    exit
+fi
+
 doctor() {
     local package
+    if (( ! managed )); then
+        note 'Docker Engine is independently managed.'
+        local result=0
+        if ! local_docker compose version; then
+            note 'Compose unavailable. Resolved inspection and Compose operations require the plugin.'
+            result=1
+        fi
+        check_socket_activation
+        if ! local_docker info --format 'Docker Engine: {{.ServerVersion}}'; then
+            die 'Docker service unavailable. Runtime inspection and workload operations require a running local daemon.'
+        fi
+        plan_network
+        if [[ $network_action == keep ]]; then
+            note 'docker-internal is compatible.'
+        elif local_docker network inspect bridge --format '{{.Driver}}' 2>/dev/null | grep -qx bridge; then
+            note 'No docker-internal bridge. For stacks requiring it, run docker-kit engine network.'
+        else
+            note 'No default or shared bridge detected. Check networkless constraints before deploying stacks.'
+        fi
+        return "$result"
+    fi
     note "Profile: $profile ($kind)"
     check_repo
     [[ $repo_action == keep ]] || die "APT source needs $repo_action."
@@ -1025,7 +1184,7 @@ else
     if [[ -x /usr/bin/dockerd ]]; then check_unit; fi
 fi
 
-if [[ -f $entry ]]; then
+if (( ! standalone )) && [[ -f $entry ]]; then
     [[ -x $entry && $entry_digest == "$(checksum "$entry")" ]] ||
         die "The existing command is not an executable copy of this release at $entry."
 fi
@@ -1033,7 +1192,7 @@ fi
 check_repo
 plan_daemon
 if [[ -x /usr/bin/dockerd || ( $kind == replaced && -x /usr/sbin/dockerd ) ]]; then validate_daemon; fi
-if [[ $profile == regular ]]; then
+if [[ $profile == regular && $settings == recommended ]]; then
     if active; then
         plan_network
     else
@@ -1045,7 +1204,12 @@ if [[ $profile == networkless ]] && active; then
     networkless_check || die 'Unexpected Docker networking on this networkless host.'
 fi
 
+if [[ $settings == upstream && -n $subnet ]]; then die '--subnet requires --recommended.'; fi
 note "Plan: $operation $profile ($kind)."
+if (( standalone )); then
+    note "Engine only ($settings). No toolkit or ongoing management."
+    if [[ $profile == networkless ]]; then note 'Disable automatic bridge, firewall, forwarding, masquerading and userland proxy.'; fi
+fi
 case $repo_action in
     convert) note "Back up $legacy and convert the Docker APT source to deb822." ;;
     create) note 'Set up the Docker stable APT source for Debian Trixie.' ;;
@@ -1063,7 +1227,7 @@ elif [[ $kind == replaced && ! -f $state/complete ]]; then
 else
     note 'Install missing official Docker packages when required.'
 fi
-if (( daemon_change )); then note "Set managed daemon defaults in $daemon."; fi
+if (( daemon_change )); then note "Set daemon defaults in $daemon."; fi
 if need_restart; then
     if (( defer_restart )) ||
         [[ $operation == install && $kind == adopted && $allow_restart == 0 && ! -t 0 ]]; then
@@ -1075,8 +1239,8 @@ fi
 if [[ $kind == adopted ]] && ! active && [[ ! -f $state/restart-from ]]; then
     note 'Docker Engine is stopped. Start it to complete adoption.'
 fi
-if [[ $profile == regular ]]; then note "docker-internal: $network_action."; fi
-if [[ ! -f $entry ]]; then note "Install the command at $entry."; fi
+if [[ $profile == regular && $settings == recommended ]]; then note "docker-internal: $network_action."; fi
+if (( ! standalone )) && [[ ! -f $entry ]]; then note "Install the command at $entry."; fi
 (( ! dry )) || exit 0
 
 if [[ $kind == adopted && $operation == install ]] && ! active && [[ ! -f $state/restart-from ]] &&
@@ -1104,10 +1268,12 @@ fi
 
 if (( ! managed )); then
     install -d -m 0700 -- "$state"
+    if (( standalone )); then printf '%s\n' "$settings" | atomic_write "$state/settings" 0600; fi
     if [[ $kind == replaced ]]; then
         printf '%s\n' "$replacement" | atomic_write "$state/replacement.json" 0600
     fi
 fi
+if (( ! standalone )); then install_entry; fi
 if (( ! managed )) || [[ $subnet != "$recorded_subnet" ]]; then
     printf '%s\n' "$kind" "$profile" "$subnet" | atomic_write "$state/identity" 0600
 fi
@@ -1165,17 +1331,17 @@ if [[ $kind == replaced && ! -f $state/complete ]]; then
 fi
 if ! pending_restart; then rm -f -- "$state/restart-from" "$state/daemon-target"; fi
 
-if [[ $profile == regular ]]; then
-    plan_network
-    if [[ $network_action == create ]]; then
-        network_args=(--driver bridge)
-        if [[ -n $subnet ]]; then network_args+=(--subnet "$subnet"); fi
-        local_docker network create "${network_args[@]}" docker-internal >/dev/null
-    fi
-else
+if [[ $profile == networkless ]]; then
     networkless_check || die 'Unexpected Docker networking on this networkless host.'
+elif [[ $settings == recommended ]]; then
+    ensure_network
 fi
 
-install_entry
-: > "$state/complete"
-note "Docker Kit $profile profile is configured. Run docker-kit engine doctor to check it."
+if (( standalone )); then
+    rm -f -- "$state"/{identity,settings,daemon-keys.json,daemon-was-absent}
+    rmdir -- "$state"
+    note 'Docker Engine installed. Manage it independently with Docker and APT.'
+else
+    : > "$state/complete"
+    note "Docker Kit $profile profile is configured. Run docker-kit engine doctor to check it."
+fi

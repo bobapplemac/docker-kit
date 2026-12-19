@@ -1,28 +1,31 @@
 # Shared Compose prerequisites
 
-The [catalog](../standards/rules.json) separates source coverage from the `inspection` table. Each resolved or runtime subcheck names its standard, severity and required phases. A warning can block some operations while leaving others ready. Lint reports the prerequisites it could inspect. It cannot authorize an operation.
+[Lint](lint.md) reports which prerequisites it could inspect. Each operation obtains fresh evidence before acting. A warning can block one phase and remain advisory in another. Never use a saved lint report, display filter, waiver or cache to authorize work.
 
-[checks.py](../lib/checks.py) evaluates caller-owned native JSON. Lint imports it. Backup, restore and monitoring run the same code under isolated system Python with private temporary inputs. The private process accepts no saved lint results. Each operation requests fresh evidence. Missing results and unavailable mandatory evidence prevent approval. The evaluator checks the SHA-256 of the sorted JSON serialization of the inspection table to detect an incompatible catalog. Update REQUIREMENTS only after reviewing a table change. This compatibility check does not prove authenticity.
+## What each phase requires
 
-## Migration from validate and validate-model
+The [catalog](../standards/rules.json) records mandatory phases in `inspection.required_by`. The following checks accumulate across applicable rows.
 
-| Former evidence | Current subchecks | Enforcement |
-|---|---|---|
-| STACK-001 model identity | project, services | Backup, both restore phases, monitor |
-| Active profile and replica counts | active-services | Monitor. The caller still owns health, state, jobs and delivery |
-| STORE-001 declarations | volumes-from, mount-type | Backup and both restore phases. Bind or tmpfs only |
-| STORE-002 location | input-location, bind-location | Backup and both restore phases. Project staged and absolute final paths onto the same destination |
-| STORE-004 availability | input-available, bind-available | Backup and restore-start. Stage-only permits missing targets. Optional env files are exempt |
-| STORE-003 host exceptions, STORE-004 external dependencies | host-resource, external-link | Advisory. A permitted bind exception never permits an external Compose input |
-| STACK-001 deployed labels | runtime-path, runtime-service | Backup. Compare every project container against all profiles |
-| STORE-001 and STORE-002 deployed storage | runtime-type, runtime-bind, runtime-extra, runtime-location, runtime-available | Backup. Check declared bind source, target and access, recognize config and secret targets |
-| NET-005 host restrictions | networkless | Restore-start on networkless hosts |
-| NET-002 alias, LIFE-001 health | shared-alias, healthcheck | Advisory. Only the external docker-internal network needs the qualified alias. For workshop, db and workshop-db both qualify as workshop-db.docker.internal |
+| Phase | Evidence |
+|---|---|
+| All | Resolved project matches the installed stack and defines services (`project`, `services`). |
+| Monitor | Active services and valid replica counts (`active-services`). Health, job state and notifications are evaluated separately. |
+| Backup and both restore phases | Bind or tmpfs storage, no inherited volumes, normalized bind paths and stack-local configuration inputs (`volumes-from`, `mount-type`, `bind-location`, `input-location`). |
+| Backup and restore-start | Required paths exist (`bind-available`, `input-available`). Optional service environment files are exempt. |
+| Restore-start | On networkless hosts, use host or disconnected networking without published ports (`networkless`). |
+| Backup | Check the mount table for nested filesystems and bind mounts (`nested-mount`). Require running, exited or created states (`runtime-state`). Match project container paths, ordered Compose files and services against all profiles (`runtime-path`, `runtime-service`). |
+| Backup | Compare deployed bind sources, targets and access, recognize config and secret targets, reject unsupported mounts and check availability (`runtime-type`, `runtime-bind`, `runtime-extra`, `runtime-location`, `runtime-available`). |
 
-Cleanup retains its own image protection, confirmation and immediate deletion rechecks. Restore retains safe extraction, checks every staged symlink before startup, verifies networks and active images, then re-renders at the published destination and checks required mounts again. A final failure leaves files for review. Backup retains scope, size, identity, cold verification and per-start recovery guards. Keep other writers idle throughout.
+A direct external application bind is supported and excluded from the archive. Protect its data separately. Verify host resources and external links. An existing directory alone cannot prove that its intended filesystem is mounted. Specify required mounts explicitly. Missing ordinary health checks and shared alias advice do not independently block these phases.
 
-## Architectural checkpoint
+## What the commands still check
 
-Review found duplicated bind allowlists, alias construction, replica count validation and a risk of reporting readiness from partial results. The shared implementation now owns those predicates and compares returned keys with the mandatory set before approval. Restore no longer repeats an approximate hostname-prefix check. Review host-specific names manually. Presentation, suppression and extension data have no role in the decision. A missing inventory differs from a successful empty inventory. Full runtime drift and application availability remain outside these gates.
+[Backup](backup-restore.md) requires separate approval for confirmed material configuration drift. Interactive approval defaults to no. Unattended use requires `--allow-drift` for these differences. This permission lasts one run and cannot override the table above, storage topology, archive boundaries, capacity, size approval or recovery checks. Keep other writers idle.
 
-Run `python3 -B tests/test_checks.py` and `bash tests/backup-recovery.sh` from the checkout. These use temporary files and simulated evidence. The operational guides describe the separate disposable guest suites.
+Restore-stage can accept missing bind targets for a files-only recovery. Before startup, restore also checks links, networks, images and required mounts. It resolves the published files again at the destination. A failure there leaves files for review. Cleanup has its own resource protection and immediate deletion rechecks.
+
+## Changing a prerequisite
+
+[checks.py](../lib/checks.py) consumes caller-owned evidence. A failed mandatory row blocks the phase. Missing or unknown mandatory results prevent approval even when there are no visible findings. A successful empty inventory differs from an unavailable one.
+
+Add the subcheck and its phases to the catalog, implement the raw observation and test success, failure and missing evidence in [test_checks.py](../tests/test_checks.py). Review the full inspection table before updating `REQUIREMENTS`, the SHA-256 of Python's `json.dumps(table, sort_keys=True).encode()`. This detects incompatible copies. Installation integrity is checked separately. See [engineering tests](development/testing.md).

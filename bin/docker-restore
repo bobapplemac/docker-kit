@@ -3,8 +3,6 @@
 # File:        bin/docker-restore
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
-# Modified:    2026-12-19
 # Description: Safely stage and restore a local Docker Compose stack archive.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -12,6 +10,29 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Help and version are available without host configuration or dependencies.
+case ${1:-} in
+    --version|--help|-h)
+        command_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+        revision_file=$command_dir/../REVISION
+        if [[ $command_dir == /usr/local/bin ]]; then
+            revision_file=/usr/local/share/docker-kit/REVISION
+            if [[ $(stat -c '%u:%g:%a' -- "$revision_file" 2>/dev/null) != 0:0:644 ]]; then
+                printf '%s\n' 'Cannot verify installed revision. Check installation permissions.' >&2
+                exit 2
+            fi
+        fi
+        if [[ -L $revision_file || ! -f $revision_file ]] || ! read -r revision < "$revision_file" ||
+            [[ ! $revision =~ ^r[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Cannot verify Docker Kit revision. Check the checkout or rerun the installer.' >&2
+            exit 2
+        fi
+        printf '%s · Docker Kit %s\n' 'docker-restore' "$revision"
+        if [[ $1 == --version ]]; then exit 0; fi
+        printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
+        ;;
+esac
+
 unset DOCKER_CONTEXT DOCKER_HOST
 
 die() { printf 'docker-restore: %s\n' "$*" >&2; exit 1; }
@@ -228,9 +249,11 @@ for command in docker jq; do
     command -v "$command" >/dev/null || die "Install the prerequisite: $command."
 done
 
-timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-    --file "$source/compose.yaml" --profile '*' config --no-env-resolution --format json > "$work/compose.json" 2>/dev/null ||
-    die 'Cannot render staged compose.yaml in an isolated network namespace. Check it locally.'
+compose_inputs() {
+    timeout -k 5 240 /usr/bin/python3 -I -B "$lib/native.py" "$1" "$2" "$work" "$destination" ||
+        die "Cannot complete Compose $1. Check the project and its inputs before starting."
+}
+compose_inputs stage "$source"
 check_project() {
     timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" "$1" "$stack" "$2" \
         "$work/compose.json" "$destination" "${profile:-regular}" ||
@@ -240,9 +263,17 @@ check_project restore-stage "$source"
 
 check_mounts() {
     local mount
+    : > "$work/mounts.current"
     for mount in "${mounts[@]}"; do
         timeout -k 2 10 mountpoint -q -- "$mount" || die "Required mount is unavailable: $mount"
+        timeout 10 findmnt -M "$mount" -nro ID,MAJ:MIN,FSROOT,TARGET >> "$work/mounts.current" ||
+            die 'Cannot identify required mount.'
     done
+    if [[ -f $work/mounts ]]; then
+        cmp -s "$work/mounts.current" "$work/mounts" || die 'Required mount identity changed before startup.'
+    else
+        mv "$work/mounts.current" "$work/mounts"
+    fi
 }
 
 if (( ! no_start )); then
@@ -254,34 +285,35 @@ if (( ! no_start )); then
     timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" links "$work/links" "$source" "$destination" ||
         die 'Unresolved links. Restore with --no-start to review or repoint paths.'
 
-    security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
-    jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
-    existing=$(docker_local 30 container ls --all --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}') ||
-        die 'Cannot check for existing project containers.'
-    [[ -z $existing ]] || die 'Containers with this Compose project name already exist.'
-    jq -j '.networks[]? | select(.external == true) | .name, "\u0000"' "$work/compose.json" > "$work/networks"
-    while IFS= read -r -d '' network; do
-        docker_local 30 network inspect -- "$network" >/dev/null 2>&1 || die 'A required external network is missing.'
-    done < "$work/networks"
+    check_runtime() {
+        local security existing network service image
+        security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
+        jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
+        existing=$(docker_local 30 container ls --all --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}') ||
+            die 'Cannot check for existing project containers.'
+        [[ -z $existing ]] || die 'Containers with this Compose project name already exist.'
+        jq -j '.networks[]? | select(.external == true) | .name, "\u0000"' "$work/compose.json" > "$work/networks"
+        while IFS= read -r -d '' network; do
+            docker_local 30 network inspect -- "$network" >/dev/null 2>&1 || die 'A required external network is missing.'
+        done < "$work/networks"
 
-    # Review the images that will actually start, with the usual active profiles.
-    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-        --file "$source/compose.yaml" config --no-env-resolution --format json > "$work/active.json" 2>/dev/null ||
-        die 'Cannot render active Compose services. Restore with --no-start to review profiles.'
-    jq -e '.services | type == "object" and length > 0' "$work/active.json" >/dev/null ||
-        die 'No active services. Restore with --no-start to review profiles.'
-    jq -c '.services[]' "$work/active.json" > "$work/services"
-    while IFS= read -r service; do
-        printf '%s\n' "$service" > "$work/service.json"
-        image=$(jq -er '.image | strings | select(length > 0)' <<< "$service") ||
-            die 'Each active service needs a local image reference. Restore with --no-start to prepare images.'
-        docker_local 30 image inspect -- "$image" > "$work/image.json" 2>/dev/null ||
-            die 'An active service image is unavailable locally. Restore with --no-start to prepare images.'
-        jq -e --slurpfile service "$work/service.json" '
-            all(.[0].Config.Volumes // {} | keys[];
-                . as $target | any($service[0].volumes[]?; .target == $target))
-        ' "$work/image.json" >/dev/null || die 'An image declares an uncovered volume. Add an explicit bind or tmpfs.'
-    done < "$work/services"
+        # Review the images that will actually start, with the usual active profiles.
+        jq -e '.services | type == "object" and length > 0' "$work/active.json" >/dev/null ||
+            die 'No active services. Restore with --no-start to review profiles.'
+        jq -c '.services[]' "$work/active.json" > "$work/services"
+        while IFS= read -r service; do
+            printf '%s\n' "$service" > "$work/service.json"
+            image=$(jq -er '.image | strings | select(length > 0)' <<< "$service") ||
+                die 'Each active service needs a local image reference. Restore with --no-start to prepare images.'
+            docker_local 30 image inspect -- "$image" > "$work/image.json" 2>/dev/null ||
+                die 'An active service image is unavailable locally. Restore with --no-start to prepare images.'
+            jq -e --slurpfile service "$work/service.json" '
+                all(.[0].Config.Volumes // {} | keys[];
+                    . as $target | any($service[0].volumes[]?; .target == $target))
+            ' "$work/image.json" >/dev/null || die 'An image declares an uncovered volume. Add an explicit bind or tmpfs.'
+        done < "$work/services"
+    }
+    check_runtime
 fi
 
 printf 'Restore %s into %s\n' "$stack" "$destination"
@@ -293,16 +325,10 @@ if ! mv -nT -- "$source" "$destination" || [[ -e $source ]]; then
 fi
 if (( ! no_start )); then
     # Re-render under the real project directory, including absolute paths.
-    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$destination" \
-        --file "$destination/compose.yaml" --profile '*' config --no-env-resolution --format json \
-        > "$work/compose.json" 2>/dev/null || die "Check the restored Compose project at $destination."
+    compose_inputs published "$destination"
     check_project restore-start "$destination"
-    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$destination" \
-        --file "$destination/compose.yaml" config --quiet >/dev/null 2>&1 ||
-        die "Check the restored service environment at $destination before attempting startup."
+    check_runtime
     check_mounts
-    docker_local 240 compose --project-directory "$destination" --file "$destination/compose.yaml" \
-        up --pull never --no-build --wait --wait-timeout 120 ||
-        die "Files are restored at $destination, but startup failed. Check Compose status there before retrying."
+    compose_inputs start "$destination"
 fi
 printf 'Restore complete: %s\n' "$destination"

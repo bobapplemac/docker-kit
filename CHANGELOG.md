@@ -1,6 +1,18 @@
-# Script changelog
+# Docker Kit changelog
 
-Each shell script has its own revision sequence. Compare the `Revision` in your copy's header with the newest entry for that path below. Dates use `YYYY-MM-DD`, with newer entries first.
+[REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
+
+## r11 · 2026-12-19
+
+- Replace per-file revisions with one global revision in all five commands, help, installation provenance and update checks.
+- Separate exact repair from updating to main. Protect local changes and support removal through the bootstrap.
+- Offer independent Engine installation with upstream or recommended settings. Distinguish ownership from compatibility and support explicit shared network provisioning.
+- Select conventional overrides across inspection, backup, restore, monitoring and cleanup. Support DOCKER_HOSTNAME and isolate Docker control inputs.
+- Account for replicas, intentional jobs, optional containers and effective health checks. Report deployment differences with DRIFT-01 and HEALTH-01.
+- Exclude direct external application binds with warnings. Require deliberate consent for eligible drift and recheck storage, project inputs and restore prerequisites.
+- Publish a standalone Compose guide, working Beacon and Ledger recipes, and consolidated operator and development guidance.
+
+## Earlier script revisions
 
 ## 2026-12-19
 

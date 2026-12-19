@@ -1,0 +1,30 @@
+# Architecture and responsibilities
+
+Docker Kit serves persistent infrastructure on Debian 13 with a local rootful Engine. Repository-specific builds and transient CI resources fall outside the [Compose conventions](../../standards/compose.md). Operators own the host, storage and application lifecycle. A configured stack must remain usable with native Docker Compose after the toolkit is removed.
+
+Keep public commands in [bin](../../bin) and orchestration in Bash. Use packaged Debian tools and isolated system Python for structured evidence, archive safety and managed publication. The [private modules](../../lib) ship with the commands. Copying an executable alone can omit its dependencies. Keep the [portable standards](../../standards/README.md) independently useful without installed code.
+
+## Evidence flow
+
+1. **Source** reads authored YAML without evaluating the project. Preserve source positions and comments. Bound parsing and diagnostic output. Keep this path available without Docker.
+2. **Resolved** uses native Compose to interpolate and merge trusted inputs. `native.py` selects ordered files, constrains process controls and obtains all-profile definitions and active settings as needed. Preserve these distinctions when adding a consumer. A service environment file supplies container variables and has different semantics from an interpolation file. Network isolation cannot make a malicious local project safe.
+3. **Runtime** associates local containers with projects. Consider stopped containers, scale and inactive services when assessing identity or coverage. `runtime.py` compares supported fields and classifies lifecycle evidence. Never follow an untrusted path from a container label.
+4. **Decisions** depend on fresh evidence. [Shared checks](../checks.md) supply phase prerequisites. [Lint](../lint.md) presents available evidence. Missing rows and an unavailable inventory cannot establish readiness. Keep redaction and display preferences independent of evaluation. Never log raw subprocess output containing credentials.
+
+## Transaction boundaries
+
+Keep separate commands where failures demand different recovery.
+
+- [Backup and restore](../backup-restore.md) share deployment assumptions. Backup owns archive traversal, capacity and cold recovery. A bind describes a dependency and grants no permission to archive an external dataset. Compare identities again before resuming each original container. Restore validates an archive into staging, projects paths onto the intended destination and repeats checks after publication before startup.
+- [Cleanup](../cleanup.md) owns protection of resources, preview, consent and rechecking deletion candidates. A candidate can become referenced between enumeration and deletion.
+- [Monitoring](../monitor.md) owns service expectations, cache freshness and notification state. Publish state only after successful writes. Compare equivalent platform identities across local images, registry indexes and image configurations. Operators decide when to upgrade.
+
+## Host and distribution
+
+Distinguish Engine capability, Engine ownership and permission to manage a shared bridge. A compatible unmanaged Engine can run stacks and support toolkit operations. Engine-only provisioning creates no ongoing management obligation. Adopting packages, changing daemon settings, replacing a package family and restarting a daemon have separate consequences. Toolkit removal must leave Engine and applications intact. See [Engine management](../engine.md).
+
+Guard package-triggered daemon and socket startup before first networkless activation. Verify actual forwarding, bridge and firewall state. Preserve unrelated host policy and account for both Docker and containerd storage when reviewing a package transition.
+
+The [bootstrap](../../install.sh) and [installer](../../lib/install.py) publish a fixed component set. The repository [revision](../../REVISION) identifies the functional release. Component hashes and protected records govern replacement. A public receipt or Git commit alone cannot authorize overwriting files. Preserve interruption evidence across partial publication. Repair targets the intended installation, while update evaluates current main. See [installation and recovery](../host.md).
+
+Read the [testing guide](testing.md) before publication. Keep proposals in the [roadmap](roadmap.md).

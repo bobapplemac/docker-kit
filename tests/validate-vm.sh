@@ -3,8 +3,6 @@
 # File:        tests/validate-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-19
 # Description: Verify Compose validation and deployed inventory on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -86,12 +84,12 @@ networks:
     external: true
 COMPOSE
 inspect --resolved "$work/external.yaml" --project "${stack##*/}"
-jq -e 'any(.findings[]; .check == "bind-location") and
+jq -e 'any(.findings[]; .check == "external-bind") and
     any(.findings[]; .rule == "NET-02" and .target.service == "probe")' "$work/report" >/dev/null
 printf 'FIXTURE=local\n' > "$work/outside.env"
 sed -i "/image: busybox/a\    env_file: $work/outside.env" "$stack/compose.yaml"
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'Cannot establish Compose' "$work/backup"
+grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
 cp -- "$work/compose.yaml" "$stack/compose.yaml"
 
 docker pull "$image" >/dev/null
@@ -111,7 +109,7 @@ sed -i 's|./data:/data|./other:/data|' "$stack/compose.yaml"
 inspect --runtime "${stack##*/}"
 jq -e 'any(.findings[]; .check == "runtime-bind")' "$work/report" >/dev/null
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'Cannot establish Compose' "$work/backup"
+grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
 
 docker create --name kit-validate-legacy \
     --label com.docker.compose.project=kit-validator-test \
@@ -152,5 +150,5 @@ COMPOSE
 inspect --runtime "${stack##*/}"
 jq -e 'any(.findings[]; .check == "mount-type" and .target.service == "probe")' "$work/report" >/dev/null
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'Cannot establish Compose' "$work/backup"
+grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
 printf '%s\n' 'Compose checkout, host inventory, drift and backup validation passed.'

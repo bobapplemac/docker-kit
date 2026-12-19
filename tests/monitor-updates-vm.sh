@@ -3,8 +3,6 @@
 # File:        tests/monitor-updates-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
-# Modified:    2026-12-14
 # Description: Verify registry updates, cached reports, and independent health.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------

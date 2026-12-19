@@ -3,8 +3,6 @@
 # File:        tests/backup-scope-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
-# Modified:    2026-12-16
 # Description: Verify archive boundaries, size authorization and cold rechecks.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------

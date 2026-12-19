@@ -3,8 +3,6 @@
 # File:        tests/host-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r5
-# Modified:    2026-12-19
 # Description: Verify Docker host profiles, takeover, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -13,10 +11,10 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 if [[ $# != 2 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt --vm --quiet; then
-    printf 'Usage on a disposable Debian 13 VM: sudo tests/host-vm.sh --disposable-vm regular|networkless|adopt|replace|profiles\n' >&2
+    printf 'Usage on a disposable Debian 13 VM: sudo tests/host-vm.sh --disposable-vm regular|networkless|adopt|replace|profiles|upstream|recommended|restricted\n' >&2
     exit 2
 fi
-case $2 in regular|networkless|adopt|replace|profiles) kind=$2 ;; *) exit 2 ;; esac
+case $2 in regular|networkless|adopt|replace|profiles|upstream|recommended|restricted) kind=$2 ;; *) exit 2 ;; esac
 root=$(mktemp -d)
 trap 'rm -r -- "$root"' EXIT
 profile_args=()
@@ -84,6 +82,9 @@ UNIT
 
     sed -i 's/Enabled: no/Enabled: yes/' "$local_sources"
     plan_profile networkless
+    ./install.sh --engine-only --upstream --dry-run </dev/null | grep -F 'Plan: install networkless'
+    reject ./install.sh --engine-only --profile regular --upstream </dev/null
+    [[ ! -e /var/lib/docker-kit-engine-setup && ! -e /usr/bin/docker ]]
     plan_profile regular --profile regular
     rm "$local_sources" "$display_manager"
     systemctl daemon-reload
@@ -156,14 +157,77 @@ case $kind in
         check_profile_defaults
         exit
         ;;
+    upstream|recommended|restricted)
+        reject ./install.sh --engine-only --recommended --upstream
+        reject ./install.sh --engine-only --profile regular --upstream --subnet 172.30.80.0/24 --dry-run
+        case $kind in
+            upstream)
+                printf '2\n\n' | script -qec './install.sh' /dev/null
+                [[ ! -e /etc/docker/daemon.json ]]
+                reject docker network inspect docker-internal
+                systemctl stop docker.service
+                reject bin/docker-kit engine doctor
+                reject systemctl is-active --quiet docker.service
+                systemctl start docker.service
+                ;;
+            recommended)
+                ./install.sh --engine-only --recommended --profile regular
+                jq -e '."log-opts" == {"max-size":"10m","max-file":"3"}' /etc/docker/daemon.json
+                docker network inspect docker-internal --format '{{.Id}}'
+                ;;
+            restricted)
+                capture_networking > "$root/before"
+                ./install.sh --engine-only --profile networkless --upstream
+                jq -e '.bridge == "none" and (has("log-opts") | not)' /etc/docker/daemon.json
+                reject bin/docker-kit engine network
+                capture_networking > "$root/after"
+                diff -u "$root/before" "$root/after"
+                ;;
+        esac
+        for path in "$entry" /etc/docker-kit.yaml /var/lib/docker-kit /usr/local/lib/docker-kit \
+            /var/lib/docker-kit-engine-setup /usr/local/share/docker-kit; do
+            [[ ! -e $path && ! -L $path ]]
+        done
+        invocation=$(systemctl show docker.service -p InvocationID --value)
+        reject ./install.sh --engine-only --upstream </dev/null
+        ./install.sh --tools-only
+        "$entry" doctor --json | jq -e '.engine == "unmanaged" and .healthy'
+        reject "$entry" engine repair --allow-restart
+        reject "$entry" engine uninstall --yes
+        if [[ $kind == upstream ]]; then
+            reject "$entry" engine network --subnet 127.0.0.0/8
+            "$entry" engine network --dry-run
+            reject docker network inspect docker-internal
+            "$entry" engine network --subnet 172.30.80.0/24
+            [[ ! -e /etc/docker/daemon.json ]]
+        fi
+        if [[ $kind != restricted ]]; then
+            network=$(docker network inspect docker-internal --format '{{.Id}}')
+            "$entry" engine network
+            reject "$entry" engine network --subnet 192.0.2.0/24
+            [[ $(docker network inspect docker-internal --format '{{.Id}}') == "$network" ]]
+        fi
+        [[ ! -e $state/identity ]]
+        # Simulate missing Python in this private namespace. No bootstrap APT work.
+        unshare -m bash -ec '
+            mount --bind /dev/null /usr/bin/python3
+            test ! -x /usr/bin/python3
+            if ./install.sh --uninstall --dry-run; then exit 1; fi
+        ' 2>&1 | grep -F 'Removal requires Python 3.'
+        ./install.sh --uninstall --yes --purge
+        [[ ! -e $entry && $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
+        docker info --format '{{.ServerVersion}}'
+        printf 'Passed %s\n' "$kind"
+        exit
+        ;;
     regular)
-        output=$(printf '3\n' | script -qc './install.sh' /dev/null)
-        grep -F 'Toolkit and Docker Engine' <<< "$output"
+        output=$(printf '4\n' | script -qc './install.sh' /dev/null)
+        grep -F 'Docker Engine and Docker Kit' <<< "$output"
         [[ ! -e $state && ! -x /usr/bin/docker ]]
         install_host --dry-run
         [[ ! -e $state ]]
         output=$(printf '1\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Toolkit and Docker Engine' <<< "$output"
+        grep -F 'Docker Engine and Docker Kit' <<< "$output"
         "$entry" doctor
         validation_stack=/opt/kit-lifecycle-validation
         [[ ! -e $validation_stack ]]
@@ -268,10 +332,10 @@ COMPOSE
         rm /etc/docker/daemon.json
         systemctl stop docker.service docker.socket
         output=$(printf '\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Docker detected.' <<< "$output"
+        grep -F 'Docker Engine     ' <<< "$output"
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
-        if output=$(printf '3\ny\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
+        if output=$(printf '4\ny\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
         grep -F 'Start Docker Engine to complete adoption? [y/N]' <<< "$output"
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
@@ -290,7 +354,7 @@ COMPOSE
         grep -F 'Review Docker Engine' <<< "$output"
         [[ ! -e $state && -f /etc/apt/sources.list.d/docker.list ]]
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
-        output=$(printf '3\ny\n\n' | script -qec './install.sh' /dev/null)
+        output=$(printf '4\ny\n\n' | script -qec './install.sh' /dev/null)
         grep -F 'Review Docker Engine' <<< "$output"
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Daemon defaults are staged.' <<< "$output"
@@ -337,7 +401,7 @@ CONTROL
             grep -x installed
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         dpkg -r docker-kit-test-dependent
-        printf '3\ny\ny\n' | script -qec './install.sh' /dev/null
+        printf 'y\n' | script -qec '/usr/local/bin/docker-kit engine install' /dev/null
         dpkg-query -W -f='${db:Status-Status}\n' docker-ce | grep -x installed
         "$entry" engine doctor
         check_workloads
@@ -348,6 +412,12 @@ esac
 invocation=$(systemctl show docker.service -p InvocationID --value)
 daemon_hash=$(sha256sum < /etc/docker/daemon.json)
 identity_hash=$(sha256sum < "$state/identity")
+chmod 0666 "$state/identity"
+reject "$entry" engine uninstall --dry-run
+chmod 0600 "$state/identity"
+chown nobody "$state/identity"
+reject "$entry" engine repair --dry-run
+chown root "$state/identity"
 before_containers=$(docker ps -q --no-trunc | sort)
 commands=(docker-kit docker-backup docker-restore docker-cleanup docker-monitor)
 ./install.sh --tools-only
@@ -365,7 +435,7 @@ for command in "${commands[@]}"; do [[ ! -e /usr/local/bin/$command ]]; done
 [[ $(docker ps -q --no-trunc | sort) == "$before_containers" ]]
 
 output=$(printf '\n' | script -qec './install.sh' /dev/null)
-grep -F 'Docker detected.' <<< "$output"
+grep -F 'Docker Engine     ' <<< "$output"
 "$entry" engine doctor
 [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
 "$entry" engine uninstall --dry-run

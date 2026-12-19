@@ -3,8 +3,6 @@
 # File:        bin/docker-cleanup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-19
 # Description: Review and remove unused Docker images and build cache.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -12,6 +10,28 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Help and version are available without host configuration or dependencies.
+case ${1:-} in
+    --version|--help|-h)
+        command_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+        revision_file=$command_dir/../REVISION
+        if [[ $command_dir == /usr/local/bin ]]; then
+            revision_file=/usr/local/share/docker-kit/REVISION
+            if [[ $(stat -c '%u:%g:%a' -- "$revision_file" 2>/dev/null) != 0:0:644 ]]; then
+                printf '%s\n' 'Cannot verify installed revision. Check installation permissions.' >&2
+                exit 2
+            fi
+        fi
+        if [[ -L $revision_file || ! -f $revision_file ]] || ! read -r revision < "$revision_file" ||
+            [[ ! $revision =~ ^r[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Cannot verify Docker Kit revision. Check the checkout or rerun the installer.' >&2
+            exit 2
+        fi
+        printf '%s · Docker Kit %s\n' 'docker-cleanup' "$revision"
+        if [[ $1 == --version ]]; then exit 0; fi
+        printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
+        ;;
+esac
 
 dry_run=0
 yes=0
@@ -111,10 +131,7 @@ protect_stacks() {
         [[ ! -L $stack && ! -L $compose_file && -f $compose_file && -r $compose_file ]] || die "Could not read $compose_file."
         # Compose config needs neither a Docker daemon nor network access.
         # Keep warnings private and fail closed on unresolved interpolation.
-        if ! rendered=$(cd -- "$stack" &&
-            unshare --net timeout 30 docker --host unix:///dev/null compose \
-                --project-directory "$stack" -f "$compose_file" --profile '*' \
-                config --no-env-resolution --images 2>"$scratch/compose.err") ||
+        if ! rendered=$(timeout 35 /usr/bin/python3 -I -B "$lib/native.py" images "$stack" "$scratch" 2>"$scratch/compose.err") ||
             [[ -s $scratch/compose.err || -z $rendered ]]; then
             die "Could not resolve every image in $compose_file. Check its Compose configuration and environment."
         fi

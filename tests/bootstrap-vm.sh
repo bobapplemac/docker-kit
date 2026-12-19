@@ -3,8 +3,6 @@
 # File:        tests/bootstrap-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r9
-# Modified:    2026-12-19
 # Description: Check streamed and checkout toolkit installation and refresh on a clean VM.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -36,7 +34,8 @@ assert_tools_installed() {
     for tool in "${tools[@]}"; do
         cmp -- "bin/$tool" "$destination/$tool"
         [[ $(stat -c '%a:%u:%g' -- "$destination/$tool") == '755:0:0' ]]
-        "$destination/$tool" --help >/dev/null
+        [[ $(runuser -u nobody -- "$destination/$tool" --version) == "$tool · Docker Kit $(<REVISION)" ]]
+        runuser -u nobody -- "$destination/$tool" --help | grep -F "Docker Kit $(<REVISION)" >/dev/null
     done
     [[ ! -x /usr/bin/docker && ! -e /var/lib/docker-kit/host/identity ]]
 }
@@ -57,15 +56,20 @@ assert_absent
 before_packages=$(package_status)
 mkdir -p "$work/docker-kit-main/bin" "$work/mock-bin"
 for tool in "${tools[@]}"; do cp -- "bin/$tool" "$work/docker-kit-main/bin/$tool"; done
-cp -r lib standards "$work/docker-kit-main/"
+cp -r REVISION lib standards "$work/docker-kit-main/"
 snapshot() { tar -C "$work" -czf "$work/main.tar.gz" docker-kit-main; }
 snapshot
 cat > "$work/mock-bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 15 && $1 == --disable && ${13} == -o && ${15} == https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ]]
+[[ $# == 15 && $1 == --disable && ${13} == -o  ]]
+case ${15} in
+    https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main) file=main ;;
+    https://codeload.github.com/bobapplemac/docker-kit/tar.gz/0123456789abcdef0123456789abcdef01234567) file=exact ;;
+    *) exit 1 ;;
+esac
 if (( EUID == 0 )); then touch -- "$KIT_BOOTSTRAP_FIXTURE/downloaded"; fi
-cp -- "$KIT_BOOTSTRAP_FIXTURE/main.tar.gz" "${14}"
+cp -- "$KIT_BOOTSTRAP_FIXTURE/$file.tar.gz" "${14}"
 MOCK
 chmod +x "$work/mock-bin/curl"
 
@@ -100,7 +104,7 @@ assert_tools_installed
 grep -Fq 'To configure Docker Engine, run sudo docker-kit engine install.' "$work/noninteractive"
 [[ -f $work/downloaded ]]
 output=$(printf '2\n' | script -qec 'cat install.sh | bash' /dev/null)
-grep -F 'Verify only' <<< "$output"
+grep -F 'Verify installation' <<< "$output"
 grep -F 'Toolkit commands and prerequisites passed.' <<< "$output"
 assert_tools_installed
 for package in "${packages[@]}"; do
@@ -116,7 +120,7 @@ paths=("${tools[@]/#/$destination/}")
 runuser -u nobody -- cat "$state/installed.json" | jq -e '.commit == null and .ruleset and .digest'
 reject runuser -u nobody -- cat "$state/tools/integrity.json"
 source_dir=$(mktemp -d)
-install -m 0644 standards/examples/beacon/compose.yaml "$source_dir/compose.yaml"
+install -m 0644 "$(find standards/examples -name compose.yaml -print -quit)" "$source_dir/compose.yaml"
 chmod 755 "$source_dir"
 runuser -u nobody -- docker-kit lint --source --strict "$source_dir/compose.yaml"
 rm "$source_dir/compose.yaml"
@@ -171,7 +175,7 @@ mv "$work/main.tar.gz" "$work/held"
 reject docker-kit update --yes
 [[ ! -e $work/executed ]]
 mv "$work/held" "$work/main.tar.gz"
-printf '3\nn\n' | script -qec 'cat install.sh | bash' /dev/null
+script -qec 'cat install.sh | bash' /dev/null <<< $'3\nn'
 reject script -qec 'cat install.sh | bash' /dev/null <<< $'1\nn'
 [[ ! -e $work/executed ]]
 reject docker-kit update </dev/null
@@ -180,6 +184,36 @@ docker-kit update --yes
 cmp "$conflict" "$work/docker-kit-main/bin/docker-cleanup"
 cp "$work/baseline" "$work/main.tar.gz"
 bash -s -- --tools-only < install.sh
+assert_tools_installed
+
+# A newer revision on main never authorizes an unattended upgrade during repair.
+commit=0123456789abcdef0123456789abcdef01234567
+tar --format=pax --pax-option=comment=$commit --transform="s/^docker-kit-main/docker-kit-$commit/" \
+    -C "$work" -czf "$work/exact.tar.gz" docker-kit-main
+# Reject even a matching commit claim if component hashes differ.
+cp -r lib bin "$work/docker-kit-main/"
+printf 'r99999\n' > "$work/docker-kit-main/REVISION"
+snapshot
+docker-kit update --check --json | jq -e --arg rev "$(<REVISION)" \
+    '.installed.revision == $rev and .available.revision == "r99999" and .changed_components == ["REVISION"]'
+rm "$destination/docker-monitor"
+reject docker-kit doctor --repair --yes
+[[ ! -e $destination/docker-monitor ]]
+cp REVISION "$work/docker-kit-main/"
+tar --format=pax --pax-option=comment=$commit --transform="s/^docker-kit-main/docker-kit-$commit/" \
+    -C "$work" -czf "$work/exact.tar.gz" docker-kit-main
+docker-kit doctor --repair --yes
+assert_tools_installed
+mv "$work/exact.tar.gz" "$work/held"
+rm "$destination/docker-monitor"
+reject docker-kit doctor --repair --yes
+reject script -qec 'docker-kit doctor --repair' /dev/null <<< ''
+[[ ! -e $destination/docker-monitor ]]
+script -qec 'docker-kit doctor --repair' /dev/null <<< $'y\ny'
+[[ $(docker-kit --version) == *r99999 ]]
+mv "$work/held" "$work/exact.tar.gz"
+cp "$work/baseline" "$work/main.tar.gz"
+docker-kit update --yes
 assert_tools_installed
 
 # Protected edits survive spoofing the public receipt, ordinary consent and purge.
@@ -244,7 +278,9 @@ grep -F 'Concurrent change' "$work/preview"
 assert_tools_installed
 cp "$work/before-purge" /etc/docker-kit.yaml
 touch "$state/unknown"
-docker-kit uninstall --purge --yes
+bash -s -- --uninstall --purge --dry-run < install.sh
+assert_tools_installed
+./install.sh --uninstall --purge --yes
 assert_absent
 [[ ! -e /etc/docker-kit.yaml && -e $state/unknown ]]
 cmp "$work/local-edit" "$saved"

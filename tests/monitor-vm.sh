@@ -3,8 +3,6 @@
 # File:        tests/monitor-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r3
-# Modified:    2026-12-19
 # Description: Verify Compose health, scheduled checks, and real Kuma pushes.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -119,6 +117,9 @@ name: docker-kit-health-proof
 services:
   web:
     image: kit-monitor-fixture:local
+    depends_on:
+      init:
+        condition: service_completed_successfully
     command: ["/bin/busybox", "sleep", "86400"]
     stop_grace_period: 1s
     network_mode: none
@@ -149,6 +150,8 @@ services:
     command: ["/bin/busybox", "false"]
     network_mode: none
     restart: always
+    healthcheck:
+      disable: true
     profiles: ["chaos"]
 YAML
 
@@ -161,6 +164,10 @@ grep -Fq 'starting within grace' "$work/status"
 grep -Fq 'running without healthcheck' "$work/status"
 grep -Fq 'WARN LIFE-01 docker-kit-health-proof/plain' "$work/status"
 grep -Eq '^SKIP .*one-shot completed' "$work/status"
+jq 'del(.health.jobs)' "$work/config.json" > "$work/inferred.json"
+"$kit" status --config "$work/inferred.json" > "$work/inferred"
+grep -Eq '^SKIP .*init .*one-shot completed' "$work/inferred"
+if grep -Eq '^WARN LIFE-01 .*/(init|web)' "$work/inferred"; then exit 1; fi
 if grep -Eq 'docker-kit-health-proof/(ignored|flap)' "$work/status"; then exit 1; fi
 [[ ! -e $state ]]
 jq '.health.startup_grace_seconds=0' "$work/config.json" > "$work/no-grace.json"
@@ -227,6 +234,12 @@ done
 grep -Fq 'container restarting' "$work/flap"
 compose stop flap
 rm -- "$stack/.env"
+reject monitor status > "$work/manual-profile"
+grep -Fq 'DOWN docker-kit-health-proof/flap' "$work/manual-profile"
+grep -Fq 'WARN LIFE-01 docker-kit-health-proof/flap | Deployed health check is disabled.' "$work/manual-profile"
+compose --profile chaos rm -f flap
+monitor status > "$work/without-profile"
+if grep -Fq 'docker-kit-health-proof/flap' "$work/without-profile"; then exit 1; fi
 
 # Break just Docker inventory, keeping Kuma alive on the same test host.
 cat > "$wrapper" <<'WRAPPER'

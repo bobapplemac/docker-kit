@@ -9,13 +9,13 @@ Give an author the [standard](compose.md), [catalog](rules.json), the relevant e
 
 ## Tested examples
 
-- [Beacon](examples/beacon/compose.yaml) illustrates a shared external bridge, DNS, loopback-independent exposure and host integration.
-- [Gallery](examples/gallery/compose.yaml) groups settings, resources, bind storage and a required local credential.
-- [Relay](examples/relay/compose.yaml) shares key storage between two host-network services with explicit transports.
-- [Panel](examples/seed/compose.yaml) combines a one-shot initializer, dependency condition and literal script.
+- [Beacon](examples/beacon/README.md) serves a persistent web page using BusyBox, a one-shot seeding service and an HTTP probe.
+- [Ledger](examples/ledger/README.md) runs PostgreSQL 17 on a local data bind with a required local password and a readiness check.
 
-These are synthetic source references, not ready-to-run deployments. Each must pass strict source lint. Runtime paths and images are illustrative. Extra personal or application-specific formatting should remain readable.
+Both examples use isolated project networks and loopback listeners for standalone testing. Read each recipe's prerequisites. Test a new installation in an empty directory. Keep data, .env and local settings out of Git even if copying an example separately.
 
 ## Reading the catalog
 
 All 59 original IDs remain. The rules table describes source coverage only. Partial entries enumerate implemented source subchecks. Invariants describe behavior of the inspector. Outside means no source verdict. The inspection table independently records resolved and runtime checks, severity and mandatory operation phases. A failed warning can block a specific operation. Absence of mandatory evidence cannot mean success. Do not infer a pass for planned checks or invent an exception format. Metadata, selectors and waivers await a dedicated workshop.
+
+DRIFT-01 and HEALTH-01 group runtime and lifecycle diagnostics. The diagnostics table lists their subchecks independently of the original 59 rule identifiers.

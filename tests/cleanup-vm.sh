@@ -3,8 +3,6 @@
 # File:        tests/cleanup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-19
 # Description: Verify Docker cleanup and resource protection on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------

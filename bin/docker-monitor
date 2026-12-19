@@ -3,8 +3,6 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r6
-# Modified:    2026-12-19
 # Description: Report Compose health and image updates, with optional alerts.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -12,6 +10,29 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Help and version are available without host configuration or dependencies.
+case ${1:-} in
+    --version|--help|-h)
+        command_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+        revision_file=$command_dir/../REVISION
+        if [[ $command_dir == /usr/local/bin ]]; then
+            revision_file=/usr/local/share/docker-kit/REVISION
+            if [[ $(stat -c '%u:%g:%a' -- "$revision_file" 2>/dev/null) != 0:0:644 ]]; then
+                printf '%s\n' 'Cannot verify installed revision. Check installation permissions.' >&2
+                exit 2
+            fi
+        fi
+        if [[ -L $revision_file || ! -f $revision_file ]] || ! read -r revision < "$revision_file" ||
+            [[ ! $revision =~ ^r[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Cannot verify Docker Kit revision. Check the checkout or rerun the installer.' >&2
+            exit 2
+        fi
+        printf '%s · Docker Kit %s\n' 'docker-monitor' "$revision"
+        if [[ $1 == --version ]]; then exit 0; fi
+        printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
+        ;;
+esac
+
 unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
 
 die() { printf 'docker-monitor: %s\n' "$*" >&2; exit 1; }
@@ -673,9 +694,7 @@ while IFS= read -r stack; do
         continue
     fi
     # Render Compose without registry access and discard errors that may contain secrets.
-    if ! timeout -k 1 6 unshare --net -- docker --host unix:///dev/null compose \
-        --project-directory "$dir" --file "$dir/compose.yaml" config --format json \
-        > "$work/compose.json" 2>/dev/null; then
+    if ! timeout -k 1 8 /usr/bin/python3 -I -B "$lib/native.py" monitor "$dir" "$work" 2>/dev/null; then
         issue "$stack" 'cannot render compose.yaml'
         continue
     fi
@@ -699,6 +718,9 @@ elif [[ -n $ids ]]; then
             {stack:$labels["com.docker.compose.project"], service:$labels["com.docker.compose.service"],
              dir:$labels["com.docker.compose.project.working_dir"], files:$labels["com.docker.compose.project.config_files"],
              container:(.Name | ltrimstr("/")), image_id:.Image, state:.State.Status, health:.State.Health.Status,
+             probe:(if .Config.Healthcheck.Test == ["NONE"] then "disabled"
+                    elif (.Config.Healthcheck.Test // [] | length) == 0 and .State.Health.Status == null
+                    then "missing" else null end),
              exit:.State.ExitCode, started:.State.StartedAt})' > "$work/inspect.json" 2>/dev/null; then
         issue '' 'Docker container inspection failed'
     else
@@ -738,6 +760,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
         if $job and .state == "exited" then
             if .exit == 0 then ["SKIP","one-shot completed"] else ["DOWN", ("one-shot exit " + (.exit|tostring))] end
         elif .state != "running" then ["DOWN", ("container " + (.state // "unknown"))]
+        elif .health == null and .probe == null then ["UP","running, health status unavailable"]
         elif .health == null then ["UP","running without healthcheck"]
         elif .health == "healthy" then ["UP","healthy"]
         elif .health == "starting" then
@@ -745,7 +768,8 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
             if $started != null and $now >= $started and $now - $started < ($config.startup_grace_seconds // 120)
             then ["UP","starting within grace"] else ["DOWN","startup grace expired"] end
         else ["DOWN", ("health " + .health)] end |
-        row($container.stack; $container.service; $container.container; .[0]; .[1]) + {image_id:$container.image_id};
+        row($container.stack; $container.service; $container.container; .[0]; .[1]) +
+            {image_id:$container.image_id, warning:(if $job then null else $container.probe end)};
     def ref: if .stack == "" then (.container // "host")
              elif .container != null then .stack + "/" + .service + " (" + .container + ")"
              elif .service != null then .stack + "/" + .service else .stack end;
@@ -783,11 +807,12 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
             end
         end;
     ($issues + [
-        $models[] as $model | $model.services | to_entries[] | .key as $service | .value as $count |
-        select($count > 0) |
+        $models[] as $model | (($model.optional // {}) + $model.services) | to_entries[] |
+        .key as $service | .value as $count |
         ($inventory[0] | map(select(.stack == $model.stack and .service == $service and
             .dir == $model.dir and .files == $model.files))) as $members |
-        (in_list($config.jobs; ($model.stack + "/" + $service))) as $job |
+        select(if ($model.services | has($service)) then $count > 0 else ($members | length) > 0 end) |
+        (in_list($model.jobs; $service) or in_list($config.jobs; ($model.stack + "/" + $service))) as $job |
         ($members[] | examine($job)),
         (if any($issues[]; .stack == "") or ($members | length) == $count then empty
          else row($model.stack;$service;null;"DOWN";
@@ -808,6 +833,8 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
 
 jq -r '"Host: \(.host.status | ascii_upcase) | \(.host.message)"' "$work/report.json"
 cat "$work/validation"
+jq -r '.rows | map(select(.warning != null)) | unique_by(.stack,.service,.warning)[] |
+    "WARN LIFE-01 \(.stack)/\(.service) | Deployed health check is \(.warning)."' "$work/report.json"
 failed=0
 jq -e '.host.status == "up"' "$work/report.json" >/dev/null || failed=1
 if [[ $mode == status ]]; then

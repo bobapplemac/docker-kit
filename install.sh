@@ -3,8 +3,6 @@
 # File:        install.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r10
-# Modified:    2026-12-19
 # Description: Launch the Docker Kit installer from a checkout or GitHub archive.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -42,7 +40,8 @@ main() (
         fi
     fi
     if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-        printf '%s\n' 'Usage: bash install.sh [--tools-only | --with-engine [ENGINE OPTIONS]]' \
+        printf '%s\n' 'Usage: bash install.sh [--tools-only | --with-engine | --engine-only] [ENGINE OPTIONS]' \
+            '       bash install.sh [--uninstall [--purge] [--dry-run] [--yes]]' \
             'Install Docker Kit. With a terminal, offer Engine setup or adoption.' \
             'Use --with-engine to request Engine setup explicitly. Without a terminal, the default installs the toolkit only.'
         return
@@ -55,8 +54,8 @@ main() (
     curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 --max-filesize 16777216 \
         -o "$work/main.tar.gz" https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main
     mkdir "$work/bin" "$work/lib"
-    for member in bin/docker-kit lib/install.py; do
-        # Check both entry points before executing either one. GNU tar writes
+    for member in bin/docker-kit lib/install.py REVISION; do
+        # Check all bootstrap files before executing either one. GNU tar writes
         # only the named regular file to stdout, never archive paths to disk.
         listing=$(LC_ALL=C timeout 30 tar --numeric-owner -tvzf "$work/main.tar.gz" -- "docker-kit-main/$member")
         if [[ $listing != -* || $listing == *$'\n'* || $listing != *" docker-kit-main/$member" ]]; then

@@ -7,6 +7,14 @@ Docker Kit backs up one native Compose project under `/opt/<stack>` as an ordina
 
 Use Debian 13 with Bash, Python 3.13, GNU tar and coreutils, `jq`, `util-linux` (including `unshare` with network namespace access), and the Docker Compose plugin. Restore of archives with ACLs also uses `setfacl` from the `acl` package. Run as root to read the stack and preserve numeric ownership. Compose must be in a regular `compose.yaml`, with the project name matching the stack directory.
 
+## Deployment inputs and drift
+
+Use one canonical compose.yaml and at most one [conventional override](lint.md#evidence-boundaries). Run native Compose from the stack directory. Keep Compose files and local interpolation and service environment files under that directory, owned by root without group or public writes. Select active profiles in .env. Operations use deployment-local inputs in an isolated environment. Ambiguous definitions, unavailable required inputs and unsupported composition can prevent operation. Restore checks the archived inputs while staged and verifies them again under the final directory before launching with the same file order.
+
+A direct external bind can remain in Compose. Its dataset is **excluded** from ordinary backup. Verify external mounts, preserve that data separately and make it available at the intended location before startup. Prefer a stack-local symlink for deliberate inclusion through the controls below. The [storage guide](../standards/compose.md#external-data-and-backups) illustrates a canary.
+
+Compare `sudo docker-kit lint my-stack --for backup` with the current deployment. Resolve unexpected changes before backup. If the definition deliberately differs, interactive backup can ask for consent. Default is no. Unattended runs require explicit `sudo docker-backup my-stack --allow-drift` for that invocation. This acknowledges the supported material configuration differences only. Backup still archives the current files and resumes the original containers. Restoring those files can produce different application behavior. The flag cannot authorize a storage mismatch, unsafe state, unclassified mount, missing input, excess size, insufficient capacity or unsafe restart. If the deployment inputs, container configuration or network membership change during review, repeat the inspection. Keep writers and native administration idle.
+
 ## Make a cold backup
 
 ```bash
@@ -33,7 +41,7 @@ sudo docker-backup nextcloud --dry-run
 sudo docker-backup nextcloud --max-size 50G
 ```
 
-The default threshold is **5 GiB** of included uncompressed regular file data. Sparse files count at logical size and hardlinked data counts once, attributed to the first path encountered. The estimate covers ordinary stack files as well as included link targets. When over budget, the same walk reports up to five largest contributors. Root files appear individually. Files directly in `data` count toward `data`, and files under `data/media` count only toward `data/media`, including deeper descendants. Displayed IEC sizes are rounded. Authorization and capacity comparisons use exact byte counts. Dry run warns without prompting or stopping anything. Independent errors such as insufficient space still fail a dry run.
+The default threshold is **5 GiB** of included uncompressed regular file data. Sparse files count at logical size and hardlinked data counts once, attributed to the first path encountered. The estimate covers ordinary stack files as well as included link targets. When over budget, the same walk reports up to five largest contributors. Root files appear individually. Files directly in `data` count toward `data`, and files under `data/media` count only toward `data/media`, including deeper descendants. Displayed IEC sizes are rounded. Authorization and capacity comparisons use exact byte counts. For size alone, dry run warns without prompting or stopping anything. The drift authorization gate still applies to `--dry-run`. Independent errors such as insufficient space still fail a dry run.
 
 Set `DOCKER_BACKUP_MAX_SIZE=10G` in the operator-managed root crontab or job environment to change the default. Use `--max-size 50G` for a hard ceiling on estimated included file data for one invocation, including a scheduled command. CLI wins. Use positive integer bytes or uppercase K, M, G or T in powers of 1024. There is no unlimited mode.
 
@@ -129,16 +137,6 @@ On a disposable Debian 13 VM with Docker Kit's regular profile, install `python3
 
 With the same prerequisites, run `sudo tests/backup-scope-vm.sh --disposable-vm` separately. It uses temporary Docker and tar wrappers, a real Compose service, bind mounts, tmpfs and `script` for terminal prompts. Expect unchanged startup time on preflight refusal, recovery after ordinary cold failures, no published pair on rejection and zero start attempts on unsafe storage. Use a fresh guest after an interrupted run.
 
-On 2026-12-16, both local VM suites passed with `docker-backup` r6 on Debian 13.8 amd64, kernel 6.12.121+deb13-cloud-amd64, Engine 29.10.2 and Compose 5.8.1. Tests used real mounts and containers. Wrappers injected checkpoint growth, excess growth, capacity loss, a redirected link, a new bind after stop, late writes and a successful tar command that omitted a hidden file. The new bind caused zero start attempts. The incomplete archive never published. A separate local upload dry run accepted a VM-produced pair and rejected corruption. The two-VM transport test below was not repeated for r6.
-
-Milestone 3a passed on a disposable Debian 13 amd64 VM with Docker Engine 29.10.2 and Compose 5.8.1. Both restored projects served the original data through their bind mounts. The included archive restored external data after the original link target was moved away. The tests confirmed that a deliberately stopped replica stayed stopped during backup and that the local image and external network kept their IDs. A local download fixture also verified installation of both new commands through the streamed bootstrap.
-
-### Guarded recovery acceptance · 2026-12-16
-
-The r3 VM suite passed on a disposable Debian 13.8 amd64 QEMU guest with kernel 6.12.121+deb13-cloud-amd64, Docker Engine 29.10.2 and Compose 5.8.1. The fixture counts start attempts and writes a harmless startup marker to an excluded external dataset. It verified **zero starts**, no fallback writes and no new archive after mount loss at stop, the same case with synthetic waiver-shaped metadata, a different bind mount over the same source during tar, and mount loss with SIGTERM. Signal exit status remained 143. After verifying the correct backing directory, manual recovery read the original data. The extension is inert input, not a test of future waiver matching.
-
-A separate disposable VM experiment injected a partial stop of two running replicas with a third already stopped. Only the stopped member of the original running pair restarted. Replacing that member under the same name blocked all automatic starts. The local failure-injection suite also covers inspection timeouts and source changes between starts. These tests do not establish remote filesystem availability, consistency with concurrent writers or safety across power loss.
-
 ### Remote transfer acceptance
 
 Use a disposable Debian 13 sender named `dk-remote-sender` with Docker Kit's regular profile, `rsync`, and `busybox-static`. Configure the sender's root SSH alias `backup-fixture` to reach a separate disposable Debian 13 receiver named `dk-remote-receiver`. The receiver uses rsync and a clean mode-`0700` vault at `/home/debian/archive-vault` owned by the `debian` SSH account. Configure the sender's `backup-fixture-unknown` alias to the same receiver with an unregistered `HostKeyAlias` for the rejection test.
@@ -149,6 +147,5 @@ sudo tests/backup-remote-vm.sh --disposable-vms
 
 The suite drops the SSH connection while rsync is sending, checks that only private partial files remain, and checks that retry reuses them with the stack lock held. It verifies the same running container startup timestamp before and after the retry. It also corrupts a staged remote archive after rsync succeeds, checks that the receiver refuses to publish it, then retries and restores from a downloaded published copy.
 
-The suite passed between two disposable Debian 13 amd64 VMs with rsync 3.5.0. The retry reused 2,490,080 bytes from the partial archive and the restored service read data with the original SHA-256. An unknown SSH host key and a conflicting published archive were also rejected. The local Milestone 3a suite passed again on the sender.
 
-Retention, per-path symlink rules, other transports, replacement restore, and recording exact image identities remain deferred. See the [roadmap](roadmap.md).
+Retention, per-path symlink rules, other transports, replacement restore, and recording exact image identities remain deferred. See the [roadmap](development/roadmap.md).

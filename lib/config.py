@@ -1,5 +1,9 @@
-"""Host configuration. Never read an application file as toolkit configuration."""
+# File:        lib/config.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Host configuration.
 # SPDX-License-Identifier: 0BSD
+"""Host configuration. Never read an application file as toolkit configuration."""
 import json
 import os
 from pathlib import Path

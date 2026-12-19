@@ -1,5 +1,9 @@
-"""Raw Compose checks, shared by lint and the transaction owners."""
+# File:        lib/checks.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Raw Compose checks, shared by lint and the transaction owners.
 # SPDX-License-Identifier: 0BSD
+"""Raw Compose checks, shared by lint and the transaction owners."""
 from collections import deque
 from functools import cache
 import hashlib
@@ -11,7 +15,7 @@ import sys
 
 # Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
 # changes need no update. This detects mismatches, it does not authenticate code.
-REQUIREMENTS = "bcfb3d75a6b2f7e289f6627d91f8512235dfb4d7eefd85240042d92a2d74ddb2"
+REQUIREMENTS = "2e5f47c9c9d466c273f65c9c3e1cb3b36ceb07df00e31e5932237fdf4618b9d2"
 PREFIX = "com.docker.compose."
 OPERATIONS = ("backup", "restore", "monitor")
 
@@ -54,13 +58,13 @@ def qualified(project, service):
     return f"{project}-{service}"
 
 
-def deployment_paths(root):
-    return str(root), str(root / "compose.yaml")
+def deployment_paths(root, files=None):
+    return str(root), ",".join(map(str, files or [root / "compose.yaml"]))
 
 
-def canonical(labels, root):
+def canonical(labels, root, files=None):
     observed = labels.get(PREFIX + "project.working_dir"), labels.get(PREFIX + "project.config_files")
-    return observed == deployment_paths(root)
+    return observed == deployment_paths(root, files)
 
 
 def projected(path, root, destination):
@@ -108,7 +112,7 @@ def replicas(spec):
 
 
 def inspect(model, project, root, inventory=None, *, catalog=None, networkless=False,
-            active_model=None, destination=None, phase=None):
+            active_model=None, destination=None, phase=None, files=None):
     """Use all-profile definitions and raw inspect records. Never run Docker here."""
     rules = requirements(catalog)
     root = Path(root)
@@ -119,7 +123,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
     def record(key, status, message="", service=None):
         rule = rules[key]
         if phase and phase not in rule["required_by"] and not (
-                (phase == "monitor" and key == "healthcheck") or
+                (phase == "backup" and key in ("external-bind", "external-link")) or
                 (phase == "restore-start" and key == "shared-alias")):
             return
         if service and not re.fullmatch(r"[A-Za-z0-9_.-]+", service):
@@ -146,9 +150,14 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 str(path) in ("/etc/localtime", "/run/docker.sock", "/var/run/docker.sock") or
                 any(path.is_relative_to(p) for p in ("/dev", "/proc", "/sys"))
             ):
-                record(kind + "-location", "fail", "Keep inputs and application binds under the stack directory.", service)
-                return
-            record("host-resource", "fail", "Verify this direct host resource on the restore host.", service)
+                if kind == "input":
+                    record("input-location", "fail", "Keep Compose inputs under the stack directory.", service)
+                    return
+                if kind == "bind":
+                    record("external-bind", "fail", f"External bind {ascii(str(path))} excluded from backup. "
+                           "Verify its mount and protect it separately.", service)
+            else:
+                record("host-resource", "fail", "Verify this direct host resource on the restore host.", service)
         if phase == "restore-stage":
             return
         try:
@@ -181,10 +190,6 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
         for service, spec in services.items():
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", service) or not isinstance(spec, dict):
                 raise ValueError
-            health = spec.get("healthcheck")
-            if spec.get("restart") in ("always", "unless-stopped") and (
-                    not health or health.get("disable") or health.get("test") == ["NONE"]):
-                record("healthcheck", "fail", "Verify the image supplies a health check.", service)
             if phase == "monitor":
                 continue
             for section in ("volumes", "env_file", "configs", "secrets", "volumes_from"):
@@ -227,7 +232,15 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                     if "file" in entry:
                         path_check(entry["file"], "input", None)
 
-        completed.update(("healthcheck", "volumes-from", "mount-type", "input-location",
+        if phase in (None, "backup"):
+            with open("/proc/self/mountinfo", "rb") as table:
+                for line in table:
+                    point = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), line.split()[4])
+                    if point.startswith(os.fsencode(root) + b"/"):
+                        record("nested-mount", "fail", f"Unclassified nested mount {ascii(os.fsdecode(point))}. "
+                               "Review archive boundaries before backup.")
+            completed.add("nested-mount")
+        completed.update(("external-bind", "volumes-from", "mount-type", "input-location",
                           "input-available", "bind-location", "bind-available", "host-resource",
                           "external-link", "shared-alias", "networkless"))
 
@@ -241,7 +254,9 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                     raise ValueError
                 continue
             service = labels.get(PREFIX + "service")
-            if not canonical(labels, final):
+            if container["State"]["Status"] not in ("running", "exited", "created"):
+                record("runtime-state", "fail", "Resolve the unsupported container state before backup.", service)
+            if not canonical(labels, final, files):
                 record("runtime-path", "fail", "Container deployment path differs from the canonical compose.yaml.", service)
             declared = model["services"].get(service)
             if declared is None:
@@ -254,7 +269,13 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 for section, prefix in (("configs", "/"), ("secrets", "/run/secrets/")):
                     for entry in declared.get(section, []):
                         target = entry.get("target") or entry["source"]
-                        targets.add(target if target.startswith("/") else prefix + target)
+                        target = target if target.startswith("/") else prefix + target
+                        source = model[section][entry["source"]].get("file")
+                        if source:
+                            targets.add(target)
+                            if not any(m["Type"] == "bind" and m["Source"] == source
+                                       and m["Destination"] == target and m["RW"] is False for m in mounts):
+                                record("runtime-bind", "fail", "Verify the deployed read-only config or secret mount.", service)
                 for bind in declared.get("volumes", []):
                     if bind["type"] == "bind":
                         targets.add(bind["target"])
@@ -270,7 +291,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 elif mount["Type"] != "tmpfs":
                     record("runtime-type", "fail", "Container uses unsupported volume storage.", service)
 
-        completed.update(("runtime-service", "runtime-path", "runtime-type", "runtime-bind",
+        completed.update(("runtime-state", "runtime-service", "runtime-path", "runtime-type", "runtime-bind",
                           "runtime-extra", "runtime-location", "runtime-available"))
 
     for stage, evidence, evaluate in (("resolved", model, definitions), ("runtime", inventory, runtime)):
@@ -304,10 +325,16 @@ def main():
     root = Path(directory)
     model = json.loads(Path(model_path).read_bytes())
     options = {}
+    import native
+    if (root/"compose.yaml").exists():
+        options["files"] = native.operational_files(root)
     if phase == "backup":
         options["inventory"] = json.loads(Path(args[0]).read_bytes())
     elif phase == "monitor":
         options["active_model"] = model
+        definitions = Path(model_path).with_name("definitions.json")
+        if definitions.exists():
+            model = json.loads(definitions.read_bytes())
     elif phase in ("restore-stage", "restore-start"):
         if Path(args[0]) != root:
             options["destination"] = Path(args[0])
@@ -327,15 +354,35 @@ def main():
     if outcome(rows, {phase}) != "ready":
         return 1
     if phase == "monitor":
-        counts = {name: replicas(spec) for name, spec in model["services"].items()}
-        directory, files = deployment_paths(root)
-        data = dict(stack=project, services=counts, dir=directory, files=files)
+        counts = {name: replicas(spec) for name, spec in options["active_model"]["services"].items()}
+        optional = {name: replicas(spec) for name, spec in model["services"].items() if name not in counts}
+        directory, files = deployment_paths(root, options.get("files"))
+        jobs = sorted({name for spec in model["services"].values()
+                       for name, dependency in spec.get("depends_on", {}).items()
+                       if dependency.get("condition") == "service_completed_successfully"})
+        data = dict(stack=project, services=counts, optional=optional, dir=directory, files=files, jobs=jobs)
         Path(args[0]).write_text(json.dumps(data) + "\n")
+    if phase == "backup" and len(args) == 2:
+        import runtime
+        inventory = options["inventory"]
+        native.attach_images(inventory)
+        active = json.loads(Path(args[1]).read_bytes())
+        report = runtime.evaluate(model, active, inventory)
+        changes = [r for r in report["differences"] if r["material"]]
+        for change in changes:
+            target = change.get("container") or change["service"]
+            print("DRIFT-01", target, change["message"], file=sys.stderr)
+            if change["expected"] is not None:
+                print("  Expected", ascii(change["expected"]), "· Running", ascii(change["observed"]), file=sys.stderr)
+        if changes:
+            return 5
     return 0
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import native
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+    except (native.Failure, OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
         sys.exit("Cannot inspect Compose evidence. Verify the toolkit installation and inputs.")

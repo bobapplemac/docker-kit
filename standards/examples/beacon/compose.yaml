@@ -1,19 +1,38 @@
 name: beacon
 
-networks: { docker-internal: { external: true } }
-
 services:
   beacon:
-    image: nginx:1.28-alpine
+    image: busybox:1.37
     container_name: beacon
     hostname: beacon
     restart: unless-stopped
+    depends_on:
+      beacon-seed:
+        condition: service_completed_successfully
+    command: ["httpd", "-f", "-p", "8080", "-h", "/www"]
 
-    networks: { docker-internal: { aliases: ["beacon.docker.internal"] } }
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    expose:
-      - "80/tcp"
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080/tcp"
 
     volumes:
-      - ./site:/usr/share/nginx/html:ro
+      - ./site:/www:ro
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+
+  beacon-seed:
+    image: busybox:1.37
+    container_name: beacon-seed
+    hostname: beacon-seed
+    restart: "no"
+    command: ["cp", "-n", "/seed/index.html", "/www/index.html"]
+
+    network_mode: none
+
+    volumes:
+      - ./index.html:/seed/index.html:ro
+      - ./site:/www

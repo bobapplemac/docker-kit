@@ -1,5 +1,9 @@
-"""Read-only Docker Kit diagnostics and source inspection."""
+# File:        lib/lint.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Read-only Docker Kit diagnostics and source inspection.
 # SPDX-License-Identifier: 0BSD
+"""Read-only Docker Kit diagnostics and source inspection."""
 import argparse
 from bisect import bisect_right
 import json
@@ -41,8 +45,8 @@ def arguments():
     parser.add_argument("--host", action="store_true", help="Inspect all local definitions and containers")
     mode = parser.add_mutually_exclusive_group()
     for stage, explanation in (("source", "Only authored source. No Docker or .env"),
-                               ("resolved", "Require native Compose resolution of a trusted stack"),
-                               ("runtime", "Require native evidence and local Docker inventory")):
+                               ("resolved", "Require Compose resolution of a trusted stack"),
+                               ("runtime", "Require resolved evidence and local Docker inventory")):
         mode.add_argument("--" + stage, dest="stage", action="store_const", const=stage, help=explanation)
     parser.add_argument("--for", dest="operation", choices=("backup", "restore", "monitor"),
                         help="Require read-only operation prerequisites")
@@ -229,6 +233,14 @@ class Review:
         self.scalar_lines = set()
         self.lines = []
         self.findings = []
+
+    def runtime_evidence(self, diff):
+        rule = "DRIFT-01" if diff["material"] else "HEALTH-01"
+        if diff["check"] not in POLICY["diagnostics"][rule]:
+            raise ValueError("Unregistered runtime diagnostic")
+        for key in ("expected", "observed"):
+            diff[key] = conceal(diff[key]) or diff[key]
+        return rule
 
     def location(self, node):
         if isinstance(node, Node):
@@ -923,7 +935,8 @@ def terminal(review, data):
     title = paint("Docker Kit · Compose Linter", 1)
     if verbose:
         title += " · REDACTED" if review.args.redact else " · UNREDACTED"
-    layers = ["Source"] + [stage.title() for stage in ("native", "runtime") if data["coverage"][stage] == "complete"]
+    names = {"native": "Resolved", "runtime": "Runtime"}
+    layers = ["Source"] + [names[stage] for stage in ("native", "runtime") if data["coverage"][stage] == "complete"]
     header = ([paint(review.project, 1)] if review.project else []) + [review.file, " + ".join(layers)]
     lines = [title, "", "  " + " · ".join(header), ""]
     if not data["findings"]:
@@ -934,7 +947,7 @@ def terminal(review, data):
         loc = row["location"]
         line, col = (str(loc["line"]), str(loc["column"])) if loc else ("-", "")
         label, tint = {"warning": ("WARN", 33), "error": ("ERROR", 31), None: ("UNKNOWN", 36), "info": ("INFO", 36)}[row["severity"]]
-        code = row["rule"] or row["domain"]
+        code = row["rule"] or names.get(row["domain"], row["domain"]).lower()
         if not row["rule"] or verbose:
             code += "/" + row["check"]
         rows.append((line, col, label, code, tint, row))
@@ -947,6 +960,9 @@ def terminal(review, data):
         blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
         subject = row["target"].get("service") if not loc else None
         description = (subject + " · " if subject else "") + row["message"]
+        evidence = []
+        if row["rule"] in ("DRIFT-01", "HEALTH-01") and row["expected"] is not None:
+            evidence = ["      Expected   " + excerpt(row["expected"]), "      Observed   " + excerpt(row["observed"])]
         if not verbose:
             coord = line.rjust(lw) + (":" if col else " ") + col.ljust(cw)
             if loc and len(data["scope"]["files"]) > 1:
@@ -955,8 +971,12 @@ def terminal(review, data):
             if row["result"] == "failed":
                 message += " " + row["action"]
             lines.append(f"  {paint(coord, 2)}  {paint(label.ljust(sw), tint)}  {code.ljust(rw)}  {message}")
+            lines.extend(evidence)
             continue
         lines.append(f"  {paint(label, tint)}  {code}  {paint(pos, 2)}  {description}{blocked}")
+        if row["target"].get("container"):
+            lines.append("      Container  " + row["target"]["container"])
+        lines.extend(evidence)
         lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc else [])
         lines.append("")
         if row["check"].endswith("-order"):
@@ -975,7 +995,7 @@ def terminal(review, data):
         counts.append("Source inspection incomplete.")
     for layer in ("native", "runtime"):
         if data["coverage"][layer] in ("partial", "failed", "blocked", "unavailable"):
-            counts.append(layer.title() + " inspection incomplete.")
+            counts.append(names[layer] + " inspection incomplete.")
     lines.append("  " + " · ".join(counts))
     output = "\n".join(lines)
     if len(output.encode()) > MAX_REPORT:

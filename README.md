@@ -1,73 +1,52 @@
 # Docker Kit
 
-Docker Kit installs and manages rootful Docker on Debian 13 with systemd and documents conventions for native Compose deployments. It supports regular and networkless installations.
-
-Run `docker-kit lint` in a stack to see its conventions, configuration and operational prerequisites. Outside a stack it summarizes the host. Use `docker-kit lint --source .` for a checkout without Docker or credentials. Native Docker Compose remains sufficient to run your applications.
-
-[Manifesto](MANIFESTO.md) · [Portable standards and examples](standards/README.md) · [Inspection guide](docs/lint.md)
+Docker Kit brings consistent Compose conventions, deployment checks, cold backups and monitoring to Debian servers. Your applications still run with ordinary Docker Compose. You can remove the toolkit and keep running them.
 
 ## Quick Start
 
-With Bash, curl, CA certificates and sudo (or a root shell), stream the installer from GitHub's `main` branch.
+On Debian 13 with Bash, curl, CA certificates and root or sudo access, review the [installer](install.sh) and the trusted main branch before running it.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
 ```
 
-The bootstrap downloads one archive from GitHub over HTTPS without using Git. It installs the five Docker Kit commands and offers to install or adopt Docker Engine when a terminal is available. A fresh interactive host defaults to toolkit and Engine. A host with Docker defaults to toolkit only. An unattended run defaults to the toolkit only.
+A fresh host offers Docker Engine and Docker Kit together. With Docker already present, the default is toolkit only. Without an interactive terminal, Engine changes require explicit authorization. For an independent Engine choose Engine only. For a development checkout use `./bin/docker-kit lint --source .` with Debian python3 and python3-yaml.
 
-```bash
-sudo docker-kit engine install --dry-run
-sudo docker-kit engine install
+Upgrading from the older per-script installation? Run the bootstrap once with `bash -s -- --tools-only` on the right of the pipe. Existing settings stay in place.
+
+## Everyday commands
+
+| Utility | Common use |
+|---|---|
+| [docker-kit](docs/lint.md) | Run `docker-kit lint` inside a stack or outside one for the host overview. Inspect toolkit and Engine with `sudo docker-kit doctor --check`. |
+| [docker-backup](docs/backup-restore.md) | Preview `sudo docker-backup ledger --dry-run`. Ordinary backups stop and resume the original running containers. |
+| [docker-restore](docs/backup-restore.md) | Review `sudo docker-restore ARCHIVE.tar.gz --list` before restoring a trusted archive into a new directory. |
+| [docker-monitor](docs/monitor.md) | Check `sudo docker-monitor status` or review cached image updates with `sudo docker-monitor outdated`. |
+| [docker-cleanup](docs/cleanup.md) | Preview protected and reclaimable resources with `sudo docker-cleanup --dry-run`. |
+
+```text
+Docker Kit · Compose Linter
+
+  ledger · compose.yaml · Source + Resolved + Runtime
+
+  ✓ No findings.
+  1 container · healthy · 0 drift differences in 0 categories
+
+  Operational readiness · inspected prerequisites only
+    Backup                 ✓ Ready
+    Restore prerequisites  ✓ Ready
+    Monitoring             ✓ Ready
 ```
 
-For an unattended setup with Docker Engine, pass `--with-engine` to the bootstrap.
+Run `docker-kit lint --source --strict --json compose.yaml` for deterministic offline feedback. Use `docker-kit lint ledger --for backup` to investigate a particular operation. Each utility verifies fresh evidence when it runs. A green report cannot predict a future mount failure or guarantee destination capacity.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash -s -- --with-engine
-```
+## Author and operate
 
-Use `docker-kit update --check` to compare installed components with `main` and `sudo docker-kit update` to refresh them without restarting or reconfiguring Docker. APT handles Engine updates. Rerun the bootstrap to migrate the previous managed /usr/local/sbin installation. Review cron paths afterwards.
+- Read the [portable Compose guide](standards/compose.md) and try [Beacon](standards/examples/beacon/README.md) or [Ledger](standards/examples/ledger/README.md). Keep deployment values private and local.
+- See [installation and host settings](docs/host.md) for revision reporting, updates, exact repair and removal. [Engine management](docs/engine.md) covers ownership, profiles and networking. A compatible unmanaged Engine is supported.
+- Installed stacks normally live at `/opt/<stack>/compose.yaml`. Configure the root in `/etc/docker-kit.yaml`. Review [operational prerequisites](docs/checks.md) and protect external data separately.
+- The tested target is rootful Docker on Debian 13 amd64 with systemd. Resolved inspection needs a compatible Compose plugin and local network namespace support. Runtime inspection requires authorized access to the local Docker socket. No automatic privilege escalation during lint. Only resolve trusted projects. Verbose lint can display credentials even in redirected output.
 
-To inspect the scripts or test them from a local checkout, clone `main` and run the installer there.
+## Project
 
-```bash
-git clone --branch main https://github.com/bobapplemac/docker-kit.git
-cd docker-kit
-sudo ./install.sh --tools-only
-sudo docker-kit engine install --dry-run
-sudo docker-kit engine install
-```
-
-To refresh from a checkout, run `git pull --ff-only` and `sudo ./install.sh --tools-only`.
-
-`sudo docker-kit doctor --check` checks the toolkit and Engine. Use `sudo docker-kit doctor --repair` for a guided repair. `sudo docker-kit uninstall` removes the toolkit and leaves Docker running. [Repair and removal](docs/host.md#doctor-repair-and-uninstall)
-
-## Inspect a Compose stack
-
-```bash
-docker-kit lint
-docker-kit lint nextcloud --for backup
-docker-kit lint --host --verbose --redact
-docker-kit lint --source --strict --json ./compose.yaml
-```
-
-Use Debian python3 and python3-yaml to run `./bin/docker-kit lint --source standards/examples/beacon` from this repository. The installed command uses the same checks. Use `--resolved` only on trusted inputs. **Verbose text displays unredacted source even when redirected.** JSON defaults to best-effort credential masking. Review reports before sharing.
-
-Host settings live in `/etc/docker-kit.yaml`. The default stack root is `/opt`. Changing it does not move data. [Shared prerequisites](docs/checks.md) explain why a standards warning may block one operation and leave another usable.
-
-The [host guide](docs/host.md) covers prerequisites, profile selection, Docker adoption, doctor, repair, uninstall, and VM test results. Use [docker-cleanup](docs/cleanup.md) to review and remove unused images and build cache after an upgrade.
-
-Use [docker-backup and docker-restore](docs/backup-restore.md) to archive a Compose stack, optionally send it over SSH, and restore it from a local copy.
-
-Use [docker-monitor](docs/monitor.md) to check Compose health, push to Uptime Kuma, and report image updates with optional release suggestions and SMTP notifications.
-
-The [deployment specification](docs/specification.md) defines the host and Compose conventions. Native Docker and Compose remain sufficient to operate every stack. The [roadmap](docs/roadmap.md) tracks remote backups, monitoring, and upgrades.
-
-The [Milestone 0 review](docs/milestone-0.md) records the original installer revision, host-standard gaps, and Milestone 1 test gates.
-
-The [Milestone 6 review](docs/release-readiness.md) records the tested configurations and the decisions to revisit if work on `docker-upgrade` resumes.
-
-Docker Kit is available under the [0BSD license](LICENSE).
-
-Get the latest scripts from `main`. Each script has its own `r#` revision in its header. The [changelog](CHANGELOG.md) and Git history track revision changes.
+[Manifesto](MANIFESTO.md) · [Standards](standards/README.md) · [Architecture](docs/development/architecture.md) · [Engineering tests](docs/development/testing.md) · [Roadmap](docs/development/roadmap.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)

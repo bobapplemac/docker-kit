@@ -1,6 +1,10 @@
+# File:        lib/install.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Docker Kit snapshot inspection and publication.
+# SPDX-License-Identifier: 0BSD
 """Docker Kit snapshot inspection and publication. Run with Debian python3 -I -B."""
 
-# SPDX-License-Identifier: 0BSD
 import argparse
 import difflib
 import fcntl
@@ -9,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -27,13 +32,16 @@ LEDGER = TOOLS / 'integrity.json'
 MARKER = STATE / 'in-progress.json'
 CONFIG = Path('/etc/docker-kit.yaml')
 COMMANDS = ('docker-kit', 'docker-backup', 'docker-cleanup', 'docker-monitor', 'docker-restore')
-MODULES = ('checks', 'config', 'inspection', 'install', 'lint', 'native')
+MODULES = ('checks', 'config', 'inspection', 'install', 'lint', 'native', 'runtime')
 FILES = {
     **{f'bin/{name}': Path('/usr/local/bin') / name for name in COMMANDS},
     **{f'lib/{name}.py': Path('/usr/local/lib/docker-kit') / f'{name}.py' for name in MODULES},
+    'REVISION': Path('/usr/local/share/docker-kit/REVISION'),
     'standards/rules.json': Path('/usr/local/share/docker-kit/rules.json'),
 }
-PACKAGES = 'jq iproute2 util-linux curl ca-certificates python3 python3-yaml acl'.split()
+PREVIOUS = FILES.keys() - {'REVISION', 'lib/runtime.py'}
+ENGINE_PACKAGES = 'jq iproute2 util-linux curl ca-certificates'.split()
+PACKAGES = ENGINE_PACKAGES + ['python3', 'python3-yaml', 'acl']
 MAIN = 'https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main'
 MAX_SIZE = 4 * 1024 * 1024
 
@@ -51,54 +59,60 @@ def mode(name):
     return 0o755 if name.startswith('bin/') else 0o644
 
 
-def revision(content):
-    match = re.search(rb'^# Revision:[ \t]+(r[1-9][0-9]*)[ \t]*$', content[:1024], re.M)
-    return match.group(1).decode() if match else None
+def revision(record):
+    value = record.get('revision') if isinstance(record, dict) else None
+    return value if isinstance(value, str) and re.fullmatch('r[1-9][0-9]{0,15}', value) else None
+
+
+def manifest_digest(hashes):
+    manifest = ''.join(f'{name}\t{hashes[name]}\n' for name in sorted(hashes))
+    return digest(manifest.encode())
 
 
 def provenance(files, commit):
     hashes = {name: digest(files[name]) for name in sorted(files)}
-    manifest = ''.join(f'{name}\t{value}\n' for name, value in hashes.items())
-    revisions = {}
+    version = files['REVISION'].decode('ascii').removesuffix('\n')
+    require(files['REVISION'].endswith(b'\n') and revision({'revision': version}), 'Invalid REVISION file.')
     for name, content in files.items():
         require(0 < len(content) <= MAX_SIZE, f'Invalid component size for {name}.')
         if name.endswith('.py'):
             compile(content, name, 'exec')
         elif name.startswith('bin/'):
-            revisions[name] = revision(content)
-            require(revisions[name] and content.startswith(b'#!/usr/bin/env bash\n')
+            require(content.startswith(b'#!/usr/bin/env bash\n')
                     and subprocess.run(['/bin/bash', '-n'], input=content, stderr=subprocess.DEVNULL,
                                        timeout=10).returncode == 0, f'Invalid script {name}.')
     catalog = json.loads(files['standards/rules.json'])
     require(isinstance(catalog, dict) and isinstance(catalog.get('ruleset'), str)
             and re.fullmatch(r'[\w.-]+', catalog['ruleset']) and catalog.get('rules'),
             'Invalid rule catalog.')
-    return dict(commit=commit, components=hashes, digest=digest(manifest.encode()),
-                revisions=revisions, ruleset=catalog['ruleset'])
+    return dict(commit=commit, components=hashes, digest=manifest_digest(hashes),
+                revision=version, ruleset=catalog['ruleset'])
 
 
-def archive(path):
+def archive(path, ref=None):
+    prefix = 'docker-kit-' + (ref or 'main') + '/'
     files = {}
     with gzip.open(path) as stream:
         data = stream.read(64 * 1024 * 1024 + 1)
-    require(len(data) <= 64 * 1024 * 1024, 'Oversized main archive.')
+    require(len(data) <= 64 * 1024 * 1024, 'Oversized installation archive.')
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as source:
         for member in source:
-            if not member.name.startswith('docker-kit-main/'):
+            if not member.name.startswith(prefix):
                 continue
-            name = member.name.removeprefix('docker-kit-main/')
+            name = member.name.removeprefix(prefix)
             if name not in FILES:
                 continue
             require(name not in files and member.isfile() and not member.issparse()
                     and 0 < member.size <= MAX_SIZE, f'Invalid or duplicate archive member {name}.')
             files[name] = source.extractfile(member).read()
         commit = source.pax_headers.get('comment', '')
-    require(files.keys() == FILES.keys(), 'Incomplete main archive. Check the snapshot or rerun install.sh.')
+    require(files.keys() == FILES.keys(), 'Incomplete installation archive. Check the source or rerun install.sh.')
+    require(not ref or ref == commit, 'Unexpected commit in repair archive.')
     return files, commit if re.fullmatch('[a-f0-9]{40}', commit) else None
 
 
-def snapshot(args):
-    if args.checkout:
+def snapshot(args, ref=None):
+    if args.checkout and not ref:
         files = {}
         for name in FILES:
             path = args.checkout / name
@@ -106,17 +120,46 @@ def snapshot(args):
                     f'Check source {name}.')
             files[name] = path.read_bytes()
         return files, provenance(files, None)
-    if args.archive:
+    if args.archive and not ref:
         files, commit = archive(args.archive)
     else:
         with tempfile.TemporaryDirectory(dir='/tmp') as work:
+            url = MAIN.removesuffix('refs/heads/main') + ref if ref else MAIN
             path = Path(work) / 'main.tar.gz'
             subprocess.run(['curl', '--disable', '-fsSL', '--proto', '=https', '--proto-redir',
                             '=https', '--connect-timeout', '10', '--max-time', '60',
-                            '--max-filesize', '16777216', '-o', path, MAIN],
+                            '--max-filesize', '16777216', '-o', path, url],
                            check=True)
-            files, commit = archive(path)
+            files, commit = archive(path, ref)
     return files, provenance(files, commit)
+
+
+def repair_source(args, current, ledger, pending):
+    # Prefer a verified local copy. A bootstrap may also supply the exact bytes.
+    # An interrupted update rolls back to the last successful installation.
+    wanted = ledger.get('components') or {key: values[-1] for key, values in pending.items()}
+    commit = ledger.get('commit')
+    if wanted.keys() == FILES.keys():
+        if {key: digest(data) for key, data in current.items()} == wanted:
+            return current, provenance(current, commit)
+        sources = []
+        if args.checkout or args.archive or not commit:
+            sources.append(lambda: snapshot(args))
+        if isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit):
+            sources.append(lambda: snapshot(args, commit))
+        for source in sources:
+            try:
+                files, candidate = source()
+            except (ValueError, SyntaxError, OSError, EOFError, tarfile.TarError, subprocess.SubprocessError):
+                continue
+            if candidate['components'] == wanted:
+                candidate['commit'] = commit
+                return files, candidate
+    print('Exact repair unavailable. Could not verify the original installation files.')
+    require(not args.yes and ask('Review an upgrade to the latest Docker Kit instead? [y/N] ')
+            in ('y', 'yes'), 'Repair cancelled. Retry with the original source or explicitly update.')
+    args.archive = args.checkout = None
+    return snapshot(args)
 
 
 def info(path):
@@ -169,11 +212,12 @@ def records():
     require(isinstance(ledger, dict) and isinstance(pending, dict), 'Invalid installation records.')
     hashes = ledger.get('components', {})
     if info(LEDGER):
-        require(isinstance(hashes, dict) and hashes.keys() == FILES.keys()
-                and all(re.fullmatch('[a-f0-9]{64}', value) for value in hashes.values()),
+        require(isinstance(hashes, dict) and hashes.keys() in (FILES.keys(), PREVIOUS)
+                and all(re.fullmatch('[a-f0-9]{64}', value) for value in hashes.values())
+                and manifest_digest(hashes) == ledger.get('digest'),
                 'Review the damaged integrity record before retrying.')
     if info(MARKER):
-        require(pending.keys() == FILES.keys() and all(
+        require(pending.keys() in (FILES.keys(), PREVIOUS) and all(
             isinstance(values, list) and 1 <= len(values) <= 2
             and all(re.fullmatch('[a-f0-9]{64}', value) for value in values)
             for values in pending.values()), 'Review the damaged interruption marker.')
@@ -205,9 +249,9 @@ def legacy():
     return old, tracking
 
 
-def missing_packages():
+def missing_packages(packages=PACKAGES):
     missing = []
-    for package in PACKAGES:
+    for package in packages:
         status = subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status}', package],
                                 capture_output=True, timeout=10)
         if status.stdout != b'installed':
@@ -218,20 +262,24 @@ def missing_packages():
 def prerequisites(missing):
     if not missing:
         return
-    import platform
     os_release = platform.freedesktop_os_release()
     require(os_release.get('ID') == 'debian' and os_release.get('VERSION_ID') == '13',
             'Automatic prerequisite installation requires Debian 13 Trixie.')
     apt = ['apt-get', '-o', 'DPkg::Lock::Timeout=30', '-o', 'Acquire::http::Timeout=20',
            '-o', 'Acquire::https::Timeout=20', '-o', 'Acquire::Retries=2']
-    print('Installing missing Docker Kit prerequisites:', *missing, flush=True)
+    print('Installing missing prerequisites:', *missing, flush=True)
     subprocess.run(apt + ['-o', 'APT::Update::Error-Mode=any', 'update'],
                    stdin=subprocess.DEVNULL, check=True)
-    subprocess.run(apt + ['-y', '--no-remove', '--no-install-recommends', '-o',
-                          'Dpkg::Options::=--force-confold', 'install', *missing],
+    plan = ['--no-remove', '--no-install-recommends', '-o',
+            'Dpkg::Options::=--force-confold', 'install', *missing]
+    simulation = subprocess.run(apt + ['-s', *plan], capture_output=True, check=True, timeout=60)
+    require(not re.search(rb'^Inst [^ ]+ \[', simulation.stdout, re.M),
+            'APT would upgrade installed packages. Review dependencies separately.')
+    subprocess.run(apt + ['-y', *plan],
                    env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'),
                    stdin=subprocess.DEVNULL, check=True)
-    require(not set(missing_packages()).intersection(missing), 'Incomplete APT installation.')
+    require(not missing_packages(missing), 'Incomplete APT installation.')
+    print('Installed dependencies.')
 
 
 def ask(prompt, default=''):
@@ -260,24 +308,23 @@ def preserve(modified, files):
     print('Preserved local changes in', saved)
 
 
-def compare(installed, candidate, current):
+def compare(installed, candidate, current, missing):
     changed = [name for name, value in candidate['components'].items()
                if current.get(name) != value]
     return dict(installed=installed, available=candidate, update_available=bool(changed),
-                changed_components=changed)
+                changed_components=changed, missing_packages=missing)
 
 
 def preview(report, current):
-    candidate = report['available']
-    print('Selected snapshot', candidate['commit'] or candidate['digest'])
-    for name in report['changed_components']:
-        previous = current.get(name)
-        before = revision(previous) or digest(previous)[:12] if previous is not None else 'missing'
-        after = candidate['revisions'].get(name, candidate['components'][name][:12])
-        detail = ' (contents changed)' if before == after else ''
-        print(f'  {name}  {before} → {after}{detail}')
-    if not report['changed_components']:
-        print('Docker Kit components are current.')
+    installed = report['installed']
+    if installed:
+        print('  Installed    ', revision(installed) or 'Earlier installation')
+    print('  Available    ', report['available']['revision'])
+    if installed:
+        for name in report['changed_components']:
+            print('  Replace' if name in current else '  Add    ', name)
+    if report['missing_packages']:
+        print('  Install packages   ', *report['missing_packages'])
 
 
 def publish(files, candidate, current, old, tracking):
@@ -289,6 +336,8 @@ def publish(files, candidate, current, old, tracking):
         require(read(path) == current.get(name), f'Concurrent change at {path}.')
         if current.get(name) != files[name] or stat.S_IMODE(path.stat().st_mode) != mode(name):
             atomic(path, files[name], mode(name))
+            if name.startswith('bin/'):
+                print('  Installed', path.name)
     for name, path in FILES.items():
         require(read(path, mode(name)) == files[name], f'Verification failed at {path}.')
     for path, (data, _) in old.items():
@@ -304,7 +353,7 @@ def publish(files, candidate, current, old, tracking):
     atomic(RECEIPT, encoded, 0o644)
     require(read(LEDGER, 0o600) == read(RECEIPT, 0o644) == encoded, 'Receipt verification failed.')
     MARKER.unlink()
-    print('Docker Kit installation verified.')
+    print('Docker Kit', candidate['revision'], 'installation verified.')
 
 
 def uninstall(args, current, modified, ledger, pending, old, public):
@@ -363,71 +412,111 @@ def engine_present():
 
 
 def doctor(args, issues, current, modified, missing, pending):
-    host = 'unmanaged' if engine_present() else 'absent'
+    managed = bool(info(HOST / 'identity'))
+    host = 'managed' if managed else 'unmanaged' if engine_present() else 'absent'
     detail = ''
-    if not pending and not missing and FILES['lib/config.py'] not in modified and 'lib/config.py' in current:
+    config = 'passed'
+    if pending or FILES['lib/config.py'] in modified or 'lib/config.py' not in current:
+        config = 'unchecked'
+        issues.append('Host configuration unchecked. Repair installer files first.')
+    else:
         try:
             configure(current['lib/config.py'], False)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, ImportError) as exc:
+            config = 'review'
             issues.append(f'Check {CONFIG}: {exc}')
-    if info(HOST / 'identity'):
+    status = 'absent'
+    if host != 'absent':
+        status = 'unchecked'
         if pending or FILES['bin/docker-kit'] in modified or 'bin/docker-kit' not in current:
-            host = 'unchecked'
+            detail = 'Engine checks unavailable. Repair Docker Kit first.'
         else:
-            check = subprocess.run(['/bin/bash', FILES['bin/docker-kit'], 'engine', 'doctor'],
-                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
-            host = 'healthy' if not check.returncode else 'review'
-            detail = check.stdout
-    healthy = not issues and host in ('healthy', 'unmanaged', 'absent')
+            try:
+                check = subprocess.run(['/bin/bash', FILES['bin/docker-kit'], 'engine', 'doctor'],
+                                       text=True, errors='replace', stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, timeout=180)
+                status = 'healthy' if not check.returncode else 'review'
+                detail = ''.join(c if c.isprintable() or c == '\n' else '?' for c in check.stdout).rstrip()
+            except subprocess.TimeoutExpired:
+                detail = 'Engine check timed out.'
+    healthy = not issues and status in ('healthy', 'absent')
     if args.json:
-        print(json.dumps(dict(healthy=healthy, toolkit_issues=issues, engine=host)))
+        print(json.dumps(dict(healthy=healthy, toolkit_issues=issues, missing_packages=missing,
+                              configuration=config, engine=host, engine_status=status, engine_detail=detail)))
     else:
         print('\n'.join(issues) or 'Toolkit commands and prerequisites passed.')
         print(f'Docker Engine: {host}')
         if detail:
-            print(detail.rstrip())
-        if host == 'review':
+            print(detail)
+        if managed and status == 'review':
             print('Review infrastructure changes separately with docker-kit engine repair --dry-run.')
-    if host == 'review' and not issues:
-        if not (args.check or args.json or args.yes) and ask('Preview Engine repair? [y/N] ') in ('y', 'yes'):
-            subprocess.run([FILES['bin/docker-kit'], 'engine', 'repair', '--dry-run'], check=True)
-        return 1
     if args.check or args.json or healthy:
         return int(not healthy)
-    if not args.repair and ask('Repair Docker Kit from main? [y/N] ') not in ('y', 'yes'):
+    if not issues:
+        if managed and not args.yes and ask('Preview Engine repair? [y/N] ') in ('y', 'yes'):
+            subprocess.run([FILES['bin/docker-kit'], 'engine', 'repair', '--dry-run'], check=True)
+        return 1
+    if not args.repair and ask('Repair Docker Kit? [y/N] ') not in ('y', 'yes'):
         return 1
     return None
 
 
-def menu(existing, issues):
+def menu(existing, issues, ledger):
     if not sys.stdin.isatty():
         print('To configure Docker Engine, run sudo docker-kit engine install.')
         return 'tools'
-    if existing:
-        print('\n'.join(issues) or 'Installed toolkit verified.')
-        print('  [1] Repair from snapshot' if issues else '  [1] Update from snapshot')
-        print('  [2] Verify only\n  [3] Review Docker Engine\n  [4] Cancel')
-        choice = ask('Selection [1]: ', '1')
-        if choice == '2':
-            return 'verify'
-        if choice == '3':
-            return 'review'
-        require(choice == '1', 'Cancelled.')
-        return 'tools'
     present = engine_present()
-    print('Docker detected. Review adoption before changing daemon settings or packages.' if present
-          else 'New Debian host. Toolkit and Engine recommended.')
-    print('  [1] Toolkit and Engine review' if present else '  [1] Toolkit and Docker Engine')
-    print('  [2] Toolkit only\n  [3] Cancel')
-    default = '2' if present else '1'
+    compose = False
+    if os.access('/usr/bin/docker', os.X_OK):
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                compose = subprocess.run(['/usr/bin/docker', 'compose', 'version'], capture_output=True,
+                                         env=dict(PATH='/usr/bin:/bin', HOME=home, DOCKER_CONFIG=home),
+                                         timeout=10).returncode == 0
+        except subprocess.TimeoutExpired:
+            pass
+    print('  Host              ', ''.join(c for c in platform.node() if c.isprintable()))
+    print('  Operating system  ', platform.freedesktop_os_release().get('PRETTY_NAME'))
+    print('  Docker Engine     ', 'Detected' if present else 'Not detected')
+    print('  Docker Compose    ', 'Detected' if compose else 'Not detected')
+    print('  Docker Kit        ', revision(ledger) or ('Earlier or incomplete' if existing else 'Not installed'))
+    if existing:
+        for issue in issues:
+            print(issue)
+        print('\n  [1] Update Docker Kit\n  [2] Verify installation\n  [3] Repair installation'
+              '\n  [4] Review Docker Engine configuration\n  [5] Uninstall Docker Kit\n  [6] Cancel')
+        default = '3' if issues and revision(ledger) else '1' if issues else '2'
+        choices = {'1': 'tools', '2': 'verify', '3': 'repair', '4': 'review', '5': 'uninstall'}
+    else:
+        print('\n  [1] Docker Engine and Docker Kit\n  [2] Docker Engine only'
+              '\n  [3] Docker Kit only\n  [4] Cancel')
+        default = '3' if present else '1'
+        choices = {'1': 'review' if present else 'engine', '2': 'engine-only', '3': 'tools'}
     choice = ask(f'Selection [{default}]: ', default)
-    require(choice in ('1', '2'), 'Cancelled.')
-    return ('review' if present else 'engine') if choice == '1' else 'tools'
+    require(choice in choices, 'Cancelled.')
+    return choices[choice]
+
+
+def engine_only(args, lock):
+    prerequisites(missing_packages(ENGINE_PACKAGES))
+    # Both streamed and checkout installers already run from the selected source.
+    entry = FILES['bin/docker-kit'] if Path(__file__) == FILES['lib/install.py'] else (
+        Path(__file__).resolve().parents[1] / 'bin/docker-kit')
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return subprocess.call(['/bin/bash', entry, 'engine', 'install', '--engine-only', *args.engine_options])
 
 
 def run(args, lock):
     checking = args.action == 'update' and args.check
     require(checking or not os.geteuid(), 'Run as root or use update --check.')
+    if args.action == 'install':
+        print('Docker Kit · Installation', flush=True)
+        if args.archive:
+            print('  Source        github.com/bobapplemac/docker-kit (main)', flush=True)
+        elif args.checkout:
+            print('  Source        Local checkout', flush=True)
+        if args.engine_only:
+            return engine_only(args, lock)
     for path in {STATE, Path('/usr/local/sbin'), *(p.parent for p in FILES.values())}:
         directory(path)
     current = {}
@@ -444,11 +533,13 @@ def run(args, lock):
     public = read(RECEIPT)
     if checking:
         _, candidate = snapshot(args)
-        report = compare(json.loads(public) if public else None, candidate, hashes)
+        report = compare(json.loads(public) if public else None, candidate, hashes, missing_packages())
         if args.json:
             print(json.dumps(report, sort_keys=True))
         else:
             preview(report, current)
+            if not report['update_available']:
+                print('Docker Kit is up to date.')
         return 0
 
     for path in (TOOLS, HOST):
@@ -459,7 +550,7 @@ def run(args, lock):
     modified = {}
     for name, value in hashes.items():
         expected = ledger.get('components', {}).get(name)
-        require(expected or pending, f'Unrecognized file at {FILES[name]}. Move it aside before installing.')
+        require(expected or name in pending, f'Unrecognized file at {FILES[name]}. Move it aside before installing.')
         if value != expected and value not in pending.get(name, []):
             modified[FILES[name]] = (name, current[name])
     for path, (data, allowed) in old.items():
@@ -472,6 +563,8 @@ def run(args, lock):
 
     if info(STATE) and stat.S_IMODE(STATE.stat().st_mode) != 0o755:
         issues.append('Public receipt directory needs mode 0755.')
+    if ledger and ledger['components'].keys() == PREVIOUS:
+        issues.append('Earlier Docker Kit installation. Update with the current bootstrap.')
     if ledger and info(HOST / 'identity'):
         expected_entry = (ledger['components']['bin/docker-kit'] + '\n').encode()
         if read(HOST / 'entry.sha256', 0o600) != expected_entry:
@@ -499,7 +592,15 @@ def run(args, lock):
         if args.with_engine:
             operation = 'engine'
         elif not args.tools_only:
-            operation = menu(bool(ledger or pending or old or tracking), issues)
+            operation = menu(bool(ledger or pending or old or tracking), issues, ledger)
+            if operation == 'engine-only':
+                return engine_only(args, lock)
+            if operation == 'uninstall':
+                uninstall(args, current, modified, ledger, pending, old, public)
+                return 0
+            if operation == 'repair':
+                args.action = 'doctor'
+                args.repair = True
             if operation == 'review' and (ledger or pending or old or tracking):
                 require(not issues, 'Complete toolkit repair before Engine review.')
                 return engine_action(args, lock, operation)
@@ -516,8 +617,11 @@ def run(args, lock):
                 'Review the missing curl or CA package.')
         prerequisites(transport)
         missing = missing_packages()
-    files, candidate = snapshot(args)
-    report = compare(ledger, candidate, hashes)
+    if args.action == 'doctor':
+        files, candidate = repair_source(args, current, ledger, pending)
+    else:
+        files, candidate = snapshot(args)
+    report = compare(ledger, candidate, hashes, missing)
     preview(report, current)
     for issue in issues:
         if not issue.startswith(('Missing toolkit component', 'No installation record')):
@@ -530,7 +634,10 @@ def run(args, lock):
         TOOLS.mkdir(parents=True, exist_ok=True, mode=0o700)
         preserve(modified, files)
     prerequisites(missing)
+    creating = not ledger and not info(CONFIG)
     configure(files['lib/config.py'], not ledger)
+    if creating and info(CONFIG):
+        print('Created', CONFIG)
     if issues or report['update_available']:
         for path in {STATE, *(p.parent for p in FILES.values())}:
             if not info(path):
@@ -540,6 +647,8 @@ def run(args, lock):
             STATE.chmod(0o755)
         TOOLS.mkdir(mode=0o700, exist_ok=True)
         publish(files, candidate, current, old, tracking)
+    else:
+        print('Docker Kit is up to date.')
     if args.action == 'doctor':
         args.check = True
         fcntl.flock(lock, fcntl.LOCK_SH)
@@ -553,6 +662,9 @@ def engine_action(args, lock, operation):
     if operation == 'review':
         if info(HOST / 'identity'):
             return subprocess.call([entry, 'engine', 'doctor'])
+        if engine_present():
+            subprocess.call([entry, 'engine', 'doctor'])
+            print('Review the following plan before adopting Docker Engine.', flush=True)
         result = subprocess.call([entry, 'engine', 'install', '--dry-run'])
         if result or ask('Proceed with Engine configuration? [y/N] ') not in ('y', 'yes'):
             return result
@@ -572,6 +684,8 @@ def main():
     install.add_argument('--archive', type=Path)
     install.add_argument('--tools-only', action='store_true')
     install.add_argument('--with-engine', action='store_true')
+    for flag in ('--engine-only', '--uninstall', '--purge', '--yes', '--dry-run'):
+        install.add_argument(flag, action='store_true')
     install.add_argument('options', nargs='*')
     for name in ('update', 'doctor'):
         cmd = commands.add_parser(name, allow_abbrev=False)
@@ -587,6 +701,8 @@ def main():
     args = parser.parse_args()
     if args.action == 'install':
         args.engine_options = args.options
+        if args.uninstall:
+            args.action = 'uninstall'
     if ((args.json and args.action == 'update' and not args.check)
             or (args.check or args.json) and (args.yes or args.repair)
             or args.action == 'doctor' and args.yes and not args.repair):

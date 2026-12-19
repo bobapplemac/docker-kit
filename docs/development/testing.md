@@ -1,0 +1,36 @@
+# Testing and publication
+
+Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml and ShellCheck. Run the following as an ordinary user from the repository root.
+
+```bash
+for script in install.sh bin/docker-* tests/*.sh; do bash -n "$script" || exit 1; done
+shellcheck install.sh bin/docker-* tests/*.sh
+python3 -B -m unittest discover -s tests
+bash tests/backup-recovery.sh
+git diff --check
+```
+
+Expect successful exits. Investigate skipped tests separately. Recovery fixtures substitute inventory and simulate changes between starts. Keep intentional deviations in [fixtures](../../tests/fixtures) and working examples in [standards](../../standards/examples). Run `bin/docker-kit lint --source --strict --json FILE` on each example and review the findings. Require zero exit status. Review redaction before sharing any report.
+
+## Integration
+
+Use disposable Debian 13 systemd guests with snapshots. The VM scripts can install packages, change host networking, stop services and remove resources. Run only in the intended isolated guest. Do not use a live host or share its Docker socket. Start each independent scenario from the specified baseline. Check script preconditions, image tags and registry access before the run.
+
+| Baseline | Test inside the guest | What to verify |
+|---|---|---|
+| Fresh Debian | `sudo tests/bootstrap-vm.sh --disposable-vm` | Checkout and streamed bootstrap, interruption recovery, local edits, exact repair and removal |
+| Fresh clone for each profile or adoption scenario | `sudo tests/host-vm.sh --disposable-vm regular` | Repeatability and service state. Repeat separately with the other scenarios in [host-vm.sh](../../tests/host-vm.sh). |
+| Compose plugin and working namespace isolation | `KIT_NATIVE_TESTS=1 python3 -B -m unittest discover -s tests` | Real interpolation and controlled input selection |
+| Regular Engine and local test images | `sudo tests/validate-vm.sh --disposable-vm` | Inventory, coverage and phase decisions |
+| Regular Engine, docker-internal and local busybox:1.37 | `sudo tests/consistency-vm.sh --disposable-vm` | Overrides across consumers, drift refusal and consent, external storage exclusion, original IDs and restored settings |
+
+Also follow the acceptance sections for [backup and restore](../backup-restore.md), [cleanup](../cleanup.md) and [monitoring](../monitor.md). Remote backup needs separate disposable sender and receiver guests. For each canonical example, prepare documented inputs, run `docker compose config --quiet` in its directory and check representative applications through native Compose. Record image retrieval failures separately from configuration and runtime results.
+
+For networkless installations compare bridges, routes, forwarding and firewall rules before and after daemon activation and reboot. For adoption compare storage roots, images, mounts, container identities and running states. Test native workload operation after toolkit removal. On failure save reviewed evidence outside the repository, diagnose the first failed check and revert the guest before a fresh attempt.
+
+## Publish a coherent installation
+
+1. Check the [development instructions](../../AGENTS.md). Increment [REVISION](../../REVISION) once per separately published functional change. Group related unpublished changes together. Documentation alone may retain the revision. Record meaningful changes in the [changelog](../../CHANGELOG.md).
+2. Check all five utilities with `--help` and `--version` in both checkout and installed form without root, network or Engine access. Confirm identical revisions. Test edits under unchanged revisions and upstream documentation-only changes independently.
+3. Check relative Markdown links, catalog identifiers and removed command references. After committing, fetch the current base and run `python3 -B tests/revision.py origin/main` and `git diff --check origin/main...HEAD` before pushing. Resolve failures before publication.
+4. For authorized publication use a fast-forward and verify local and remote commits, clean status and installed behavior from the published bootstrap. Record guest versions, commands, actual outcomes, limitations and remaining risks. Keep transcripts, VM materials and review packages outside Git.

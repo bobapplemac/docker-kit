@@ -115,7 +115,7 @@
         "expected-name",
         "name-style"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#project-identity-and-layout"
     },
     "ID-03": {
       "coverage": "outside"
@@ -138,7 +138,7 @@
         "explicit-protocol",
         "consistent-quoting"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-05": {
       "coverage": "outside"
@@ -196,7 +196,7 @@
         "label-mapping",
         "label-quoted-value"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#configuration-and-secrets"
     },
     "CFG-02": {
       "coverage": "outside"
@@ -224,7 +224,7 @@
         "alias",
         "merge-key"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#file-organization-and-comments"
     },
     "FMT-02": {
       "coverage": "outside"
@@ -253,7 +253,7 @@
         "separator-space",
         "property-gap"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#service-properties"
     },
     "LIFE-01": {
       "coverage": "outside"
@@ -278,7 +278,7 @@
       "checks": [
         "explicit-tag"
       ],
-      "section": "compose.md#7-compose-source-conventions"
+      "section": "compose.md#images-and-builds"
     },
     "IMG-02": {
       "coverage": "outside"
@@ -347,12 +347,6 @@
       "required_by": [
         "monitor"
       ]
-    },
-    "healthcheck": {
-      "rule": "LIFE-01",
-      "stage": "resolved",
-      "severity": "warning",
-      "required_by": []
     },
     "volumes-from": {
       "rule": "STOR-01",
@@ -493,6 +487,53 @@
       "required_by": [
         "backup"
       ]
+    },
+    "external-bind": {
+      "rule": "STOR-03",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
+    "nested-mount": {
+      "rule": "STOR-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-state": {
+      "rule": "LIFE-01",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
     }
+  },
+  "diagnostics": {
+    "DRIFT-01": [
+      "restart",
+      "hostname",
+      "container_name",
+      "image",
+      "environment",
+      "command",
+      "entrypoint",
+      "network",
+      "ports",
+      "limits",
+      "replicas",
+      "runtime-service",
+      "runtime-bind",
+      "runtime-extra",
+      "runtime-path"
+    ],
+    "HEALTH-01": [
+      "healthcheck",
+      "dependency-health",
+      "state",
+      "coverage"
+    ]
   }
 }

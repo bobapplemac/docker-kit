@@ -1,5 +1,9 @@
-"""Checkout-only acceptance tests. No Docker, root or network required."""
+# File:        tests/test_lint.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Checkout-only acceptance tests.
 # SPDX-License-Identifier: 0BSD
+"""Checkout-only acceptance tests. No Docker, root or network required."""
 import json
 import os
 from pathlib import Path
@@ -256,7 +260,7 @@ class C3(Lint):
 
     def test_fixtures(self):
         for case, status, count in [("beacon",0,0), ("seed",0,0), ("gateway",0,10), ("partial",3,1), ("invalid",1,1)]:
-            source = ((EXAMPLES if case in ("beacon","seed") else FIXTURES)/case/"compose.yaml").read_bytes()
+            source = (FIXTURES/case/"compose.yaml").read_bytes()
             data = self.report(source, status=status)
             self.assertEqual(len(data["findings"]), count, case)
             self.assertEqual(self.run_cli(source, "--json", status=status),
@@ -474,8 +478,13 @@ class C4(Lint):
         self.assertEqual(self.checks(src.replace("54/tcp","54")), ["consistent-quoting","explicit-protocol"])
 
     def test_examples(self):
+        recipes = sorted(EXAMPLES.glob("*/compose.yaml"))
+        self.assertTrue(recipes)
+        for path in recipes:
+            self.assertTrue(path.read_text().startswith(f"name: {path.parent.name}\n"))
+            self.assertEqual(self.checks(path.read_text(), "-s"), [])
         for fixture in ("gallery","relay","seed","beacon"):
-            self.assertEqual(self.checks((EXAMPLES/fixture/"compose.yaml").read_text(), "-s"), [])
+            self.assertEqual(self.checks((FIXTURES/fixture/"compose.yaml").read_text(), "-s"), [])
         self.assertEqual(self.checks((FIXTURES/"relay-legacy/compose.yaml").read_text()),
                          ["consistent-quoting","property-gap","explicit-protocol"])
         codes = self.checks((FIXTURES/"reuse/compose.yaml").read_text(), "-s", status=3)
@@ -495,7 +504,7 @@ class C4(Lint):
 
     def test_policy_matches_spec(self):
         catalog = json.loads((ROOT/"standards/rules.json").read_text())
-        spec = (ROOT/"standards/compose.md").read_text().split("## 7. Compose source conventions")[1]
+        spec = (ROOT/"standards/compose.md").read_text()
         rows = [line.split("|")[2].strip().split(", ") for line in spec.splitlines() if " · " in line and line.startswith("|")]
         self.assertEqual(rows, catalog["groups"])
         self.assertIn(", ".join(catalog["sections"]), spec)

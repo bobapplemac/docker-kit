@@ -3,8 +3,6 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r7
-# Modified:    2026-12-19
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -12,6 +10,29 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Help and version are available without host configuration or dependencies.
+case ${1:-} in
+    --version|--help|-h)
+        command_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+        revision_file=$command_dir/../REVISION
+        if [[ $command_dir == /usr/local/bin ]]; then
+            revision_file=/usr/local/share/docker-kit/REVISION
+            if [[ $(stat -c '%u:%g:%a' -- "$revision_file" 2>/dev/null) != 0:0:644 ]]; then
+                printf '%s\n' 'Cannot verify installed revision. Check installation permissions.' >&2
+                exit 2
+            fi
+        fi
+        if [[ -L $revision_file || ! -f $revision_file ]] || ! read -r revision < "$revision_file" ||
+            [[ ! $revision =~ ^r[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Cannot verify Docker Kit revision. Check the checkout or rerun the installer.' >&2
+            exit 2
+        fi
+        printf '%s · Docker Kit %s\n' 'docker-backup' "$revision"
+        if [[ $1 == --version ]]; then exit 0; fi
+        printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
+        ;;
+esac
+
 unset DOCKER_CONTEXT DOCKER_HOST TAR_OPTIONS GZIP
 
 die() { printf 'docker-backup: %s\n' "$*" >&2; exit 1; }
@@ -20,10 +41,12 @@ docker_local() { timeout -k 5 "$1" docker --host unix:///var/run/docker.sock "${
 usage() {
     cat <<'HELP'
 Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|include]
-                          [--include-root PATH]... [--max-size SIZE]
+                          [--include-root PATH]... [--max-size SIZE] [--allow-drift]
                           [--require-mount PATH]... [--remote SSH_ALIAS:/DIRECTORY] [--dry-run]
        docker-backup --upload ARCHIVE.tar.gz --remote SSH_ALIAS:/DIRECTORY [--dry-run]
 
+--allow-drift acknowledges confirmed configuration differences for this run only.
+Storage safety, size limits and capacity checks always apply.
 Back up STACK under the configured root (default /opt) to a local tar.gz and SHA-256 sidecar.
 The default directory is /var/backups/docker/STACK.
 Preserve links by default. Include needs --include-root for each external target.
@@ -166,6 +189,7 @@ declare -a include_roots=()
 remote=''
 upload=''
 backup_options=0
+allow_drift=0
 dry=0
 declare -a mounts=()
 while (( $# )); do
@@ -183,6 +207,7 @@ while (( $# )); do
                 --upload) upload=$2 ;;
             esac
             shift ;;
+        --allow-drift) allow_drift=1; backup_options=1 ;;
         --dry-run) dry=1 ;;
         -*) die "Unknown option: $1" ;;
         *) [[ -z $stack ]] || die 'Supply exactly one stack.'; stack=$1 ;;
@@ -319,7 +344,11 @@ check_project() {
     [[ -n $ids ]] || return 0
     docker_local 30 container inspect "${containers[@]}" > "$work/current.json" || return 1
     jq -e --arg phase "$phase" --slurpfile original "$work/containers.json" '
+        # The operator may have spent time reviewing drift or size. A live
+        # update under the same container ID needs a fresh decision.
+        def deployment: map({Id, HostConfig, networks:.NetworkSettings.Networks}) | sort_by(.Id);
         ($original[0] | map({key:.Id, value:.State.Status}) | from_entries) as $before |
+        ($phase != "preflight" or deployment == ($original[0] | deployment)) and
         (map(.Id) | sort) == ($before | keys) and
         all(.[]; .State.Status as $now | $before[.Id] as $was |
             if $was != "running" then $now == $was
@@ -389,9 +418,11 @@ check_mounts || exit 1
 security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
 jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
 # Render without network access. Keep interpolated values and Compose errors private.
-timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-    --file "$source/compose.yaml" --profile '*' config --no-env-resolution --format json > "$work/compose.json" 2>/dev/null ||
-    die 'Cannot render compose.yaml in an isolated network namespace. Check the configuration locally.'
+compose_inputs() {
+    timeout -k 2 70 /usr/bin/python3 -I -B "$lib/native.py" "$1" "$source" "$work" ||
+        die 'Cannot verify Compose files. Check the deployment inputs before backup.'
+}
+compose_inputs backup
 # Check both the declared paths and the mounts of existing containers.
 jq -j '.services[].volumes[]? | select(.type == "bind") | .source, "\u0000"' "$work/compose.json" > "$work/binds"
 ids=$(project_ids) ||
@@ -401,21 +432,24 @@ if [[ -n $ids ]]; then
     docker_local 30 container inspect "${containers[@]}" > "$work/containers.json" || die 'Cannot inspect project containers.'
     inspected=$(jq -er 'map(.Id) | sort | .[]' "$work/containers.json") || die 'Invalid container inventory.'
     [[ $inspected == "$ids" ]] || die 'Container inventory changed during inspection.'
-    jq -e 'all(.[]; .State.Status == "running" or .State.Status == "exited" or .State.Status == "created")' \
-        "$work/containers.json" >/dev/null || die 'A project container has an unsupported runtime state.'
     jq -j '.[].Mounts[] | select(.Type == "bind") | .Source, "\u0000"' "$work/containers.json" >> "$work/binds"
     jq -r '.[] | select(.State.Status == "running") | .Id' "$work/containers.json" > "$work/running"
     mapfile -t running < "$work/running"
 else
     printf '[]\n' > "$work/containers.json"
 fi
-timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" backup "$stack" "$source" \
-    "$work/compose.json" "$work/containers.json" ||
-    die 'Cannot establish Compose and storage prerequisites. See docker-kit lint --for backup.'
-if jq -e 'any(.services[]; ((.env_file // []) | length) > 0)' "$work/compose.json" >/dev/null; then
-    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-        --file "$source/compose.yaml" --profile '*' config --quiet >/dev/null 2>&1 ||
-        die 'Cannot resolve Compose environment files. Check the configuration locally.'
+if timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" backup "$stack" "$source" \
+        "$work/compose.json" "$work/containers.json" "$work/active.json"; then
+    :
+else
+    [[ $? == 5 ]] || die 'Cannot establish Compose and storage prerequisites. See docker-kit lint --for backup.'
+    printf '%s\n' 'The archive would contain a different definition from the deployed configuration.' >&2
+    if (( ! allow_drift )) && [[ -t 0 ]]; then
+        read -r -p 'Proceed despite configuration drift? [y/N] ' answer || answer=
+        if [[ ${answer,,} == y || ${answer,,} == yes ]]; then allow_drift=1; fi
+    fi
+    (( allow_drift )) || die 'Review docker-kit lint --for backup. Use --allow-drift only for these differences.'
+    printf '%s\n' 'Configuration drift explicitly authorized for this backup.' >&2
 fi
 
 printf '%s\0' "$source" "${include_roots[@]}" > "$work/roots"
@@ -610,7 +644,8 @@ fi
 mkdir -p -- "$destination"
 stage=$(mktemp -d -- "$destination/.docker-kit-backup.XXXXXXXX")
 stage_identity=$(stat -Lc '%d:%i' -- "$stage")
-check_project running || die 'Project membership or state changed before backup.'
+compose_inputs verify
+check_project preflight || die 'Project membership, configuration or state changed. Review and retry.'
 check_storage || die 'Storage changed before backup.'
 if (( ${#running[@]} )); then
     recovery=pending
@@ -625,6 +660,7 @@ guard_cold_storage() {
     fi
 }
 guard_cold_storage
+compose_inputs verify
 archive_size cold
 (( included <= limit )) || die 'Cold backup exceeds the authorized size.'
 check_capacity

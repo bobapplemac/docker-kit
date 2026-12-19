@@ -3,8 +3,6 @@
 # File:        tests/backup-recovery.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-16
 # Description: Exercise recovery with real path evidence and a fake Docker inventory.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -76,6 +74,13 @@ run_case() (
     cat > "$work/containers.json" <<'JSON'
 [{"Id":"a","State":{"Status":"running"}},{"Id":"b","State":{"Status":"running"}},{"Id":"c","State":{"Status":"exited"}}]
 JSON
+    if [[ $scenario == normal ]]; then
+        cp "$work/containers.json" "$work/state"
+        check_project preflight
+        jq '.[0].HostConfig.RestartPolicy.Name = "always"' "$work/containers.json" > "$work/state"
+        if check_project preflight; then exit 1; fi
+        echo 'PASS same-ID configuration change'
+    fi
     jq '.[].State.Status = "exited"' "$work/containers.json" > "$work/state"
     recovery=pending
     case $scenario in

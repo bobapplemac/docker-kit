@@ -1,5 +1,9 @@
-"""Compose selection and orchestration. Operation decisions live in checks.py."""
+# File:        lib/inspection.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Compose selection and orchestration.
 # SPDX-License-Identifier: 0BSD
+"""Compose selection and orchestration. Operation decisions live in checks.py."""
 import argparse
 from itertools import islice
 import shutil
@@ -7,7 +11,7 @@ from pathlib import Path
 import re
 import sys
 
-BASES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+from native import BASES, OVERRIDES, conventional
 OPERATIONS = ("backup", "restore", "monitor")
 
 
@@ -24,7 +28,7 @@ def interactive(args):
 
 
 def choose(directory, args, names=BASES):
-    found = [directory/name for name in names if present(directory/name)]
+    found = conventional(directory, names)
     if len(found) > 1:
         if interactive(args) and not args.host:
             for n, path in enumerate(found, 1):
@@ -123,6 +127,9 @@ def readiness_text(data):
         count = sum(op in r.get("blocks", []) for r in data["findings"] if r["result"] == "deviation")
         reason = f" ({count} blocker{'s' if count != 1 else ''})" if count else ""
         lines.append(f"    {label:22} {states[data['readiness'][op]]}{reason}")
+    if (data["readiness"]["backup"] == "blocked" and
+            any(d["material"] for d in data.get("runtime", {}).get("differences", []))):
+        lines.append("    Review drift before backup. --allow-drift covers DRIFT-01 only, never safety checks.")
     return "\n".join(lines)
 
 
@@ -133,56 +140,40 @@ def labels(container):
 PREFIX = "com.docker.compose."
 
 
-def deployed(data, active, inventory, identifier):
-    """Compare only explicit, directly comparable fields. Never expose values."""
-    comparisons = {"runtime-service", "runtime-bind", "runtime-extra"}
-    if data["scope"]["files"] == ["compose.yaml"]:
-        comparisons.add("runtime-path")
-    changes = {r["check"] for r in data["findings"] if r["check"] in comparisons and r["result"] == "deviation"}
-    import checks
-    health = set()
-    services = active.get("services", {})
-    seen = {}
-    for container in inventory:
-        tags = labels(container)
-        name = tags.get(PREFIX + "service")
-        if name not in services or tags.get(PREFIX + "oneoff", "").lower() == "true":
-            continue
-        seen[name] = seen.get(name, 0) + 1
-        spec = services[name]
-        actual = container["Config"]
-        state = container["State"]
-        status = state.get("Status", "unknown")
-        if status == "running":
-            status = (state.get("Health") or {}).get("Status", status)
-        if status == "exited" and state.get("ExitCode") == 0 and spec.get("restart") == "no":
-            status = "completed"
-        health.add(status)
-        policy = container["HostConfig"]["RestartPolicy"]
-        restart = policy["Name"] or "no"
-        if policy.get("MaximumRetryCount"):
-            restart += ":" + str(policy["MaximumRetryCount"])
-        for field, runtime in (("hostname", actual.get("Hostname")), ("container_name", container["Name"].lstrip("/")),
-                               ("restart", restart)):
-            if spec.get(field) and spec[field] != runtime:
-                changes.add(field)
-                note(data, field, f"Deployed {field} differs from Compose.", service=identifier(name), stage="runtime")
-        actual_env = dict(v.split("=", 1) for v in actual.get("Env") or [] if "=" in v)
-        if any(value is not None and "$" not in str(value) and actual_env.get(k) != str(value)
-               for k, value in (spec.get("environment") or {}).items()):
-            changes.add("environment")
-            note(data, "environment", "Explicit service environment differs from Compose.",
-                 service=identifier(name), stage="runtime")
-    for name, spec in services.items():
-        replicas = checks.replicas(spec)
-        if replicas and not seen.get(name):
-            health.add("missing")
-            if inventory:
-                changes.add("missing")
-                note(data, "missing", "No container found for an active service.",
-                     stage="runtime", service=identifier(name))
-    data["runtime"] = dict(containers=len(inventory), changes=sorted(changes),
-                           health=sorted(health) if health else ["unknown"])
+def deployed(review, data, full, active, inventory):
+    import runtime
+    result = runtime.evaluate(full, active, inventory)
+    material = [d for d in result["differences"] if d["material"]]
+    installed = data["scope"].get("stage") == "installed" and data["scope"]["files"][0] == "compose.yaml"
+    for diff in result["differences"]:
+        stage = "runtime" if inventory is not None else "native"
+        blocks = ["backup"] if installed and diff["material"] else []
+        note(data, diff["check"], diff["message"], service=diff["service"], stage=stage,
+             rule=review.runtime_evidence(diff), required=blocks,
+             result={"warning": "deviation", "info": "info", "error": "invalid"}[diff["severity"]])
+        row = data["findings"][-1]
+        row.update(expected=diff["expected"], observed=diff["observed"])
+        if diff["container"]:
+            row["target"]["container"] = diff["container"]
+    if inventory is None:
+        return
+    safety = [row for row in data["findings"] if row["result"] == "deviation" and
+              row["check"] in ("runtime-path", "runtime-service", "runtime-bind", "runtime-extra")]
+    result["changes"] = sorted(set(result["changes"]).union(row["check"] for row in safety))
+    result["differenceCount"] = len(material) + len(safety)
+    data["runtime"] = result
+    if installed and material:
+        data["readiness"]["backup"] = "blocked"
+
+
+def drift_text(data):
+    result = data.get("runtime", {})
+    if not result.get("containers"):
+        return "?"
+    count = result["differenceCount"]
+    if data["coverage"]["runtime"] == "partial":
+        return f"{count}+" if count else "?"
+    return str(count)
 
 
 def automatic_trust(args, installed):
@@ -259,35 +250,40 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
         except ValueError:
             networkless = None
             note(data, "profile", "Host network profile is unavailable.", result="unknown")
-    facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless)
+    facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless,
+                           files=[r.args.file for r in reviews])
     data["readiness"] = checks.readiness(facts)
     if active is None:
         coverage["native"] = "partial"
+    if active is None or any(code == "unset" for code, _ in notices):
+        for op in OPERATIONS:
+            if data["readiness"][op] == "ready":
+                data["readiness"][op] = "unknown"
     data["prerequisites"] = facts
     for row in facts:
         if row["status"] == "pass" or row["stage"] == "runtime" and selected is None:
             continue
         result = "unknown" if row["status"] == "unknown" else "deviation"
-        if row["check"] == "healthcheck":
-            result = "info"
         note(data, row["check"], row["message"], stage=row["stage"], rule=row["rule"],
              service=identifier(row["service"]) if row["service"] else None,
              result=result, required=row["required_by"],
              action="Recheck the affected prerequisite with fresh local evidence." if row["required_by"]
              else "Review the effective service definition before changing it.")
-    if selected is not None and active is not None:
-        deployed(data, active, selected, identifier)
+    deployed(reviews[0], data, full, active, selected)
+    if selected is not None:
         incomplete = any(r["stage"] == "runtime" and r["status"] == "unknown" for r in facts)
-        coverage["runtime"] = "partial" if incomplete else "complete"
+        coverage["runtime"] = ("partial" if incomplete or active is None or data["runtime"]["partial"]
+                               else "complete")
     if not installed or path.name != "compose.yaml":
         data["readiness"] = dict.fromkeys(OPERATIONS, "not_applicable")
         for finding in data["findings"]:
             finding.pop("blocks", None)
-    elif len(reviews) > 1 or args.env_file or args.profile:
+    elif (args.override or args.env_file or args.profile or conventional(path.parent, BASES) != [path]
+          or len(conventional(path.parent, OVERRIDES)) > 1):
         for op in OPERATIONS:
             if data["readiness"][op] == "ready":
                 data["readiness"][op] = "unknown"
-        note(data, "selection", "Operations use the canonical file and deployment defaults. Recheck their exact inputs.",
+        note(data, "selection", "Recheck one compose.yaml and at most one conventional override with deployment defaults.",
              result="info")
     if args.operation and data["readiness"][args.operation] in ("unknown", "not_applicable"):
         note(data, "scope", "The selected inputs cannot establish readiness for this operation.", result="unknown")
@@ -306,8 +302,7 @@ def stack_report(review, data, root, path, source_report, terminal, identifier,
     try:
         extra = [Path(p).absolute() for p in args.override]
         if not extra and args.stage != "source" and path.name in BASES:
-            auto = choose(path.parent, args, ("compose.override.yaml", "compose.override.yml",
-                                               "docker-compose.override.yaml", "docker-compose.override.yml"))
+            auto = choose(path.parent, args, OVERRIDES)
             if auto:
                 extra.append(auto)
         for candidate in extra:
@@ -337,9 +332,20 @@ def stack_report(review, data, root, path, source_report, terminal, identifier,
         runtime = data["runtime"]
         count = runtime["containers"]
         changes = len(runtime["changes"])
-        qualification = " (partial)" if data["coverage"]["runtime"] != "complete" else ""
-        text += (f"\n  {count} container{'s' if count != 1 else ''} · {', '.join(runtime['health'])}"
-                 f" · {changes} detected drift categor{'ies' if changes != 1 else 'y'}{qualification}")
+        text += f"\n  {count} container{'s' if count != 1 else ''} · {', '.join(runtime['health'])}"
+        drift = drift_text(data)
+        if drift == "?":
+            text += " · Drift unknown"
+        else:
+            text += (f" · {drift} drift difference{'s' if drift != '1' else ''}"
+                     f" in {changes} categor{'ies' if changes != 1 else 'y'}")
+        if data["coverage"]["runtime"] == "partial":
+            text += " (partial)"
+        if args.verbose:
+            for service in runtime["services"]:
+                text += (f"\n    {service['service']}" + ("" if service["active"] else " (inactive profile)")
+                         + " · " + ", ".join(f"{service[key] if service[key] is not None else '?'} {key}"
+                                             for key in ("expected", "running", "stopped", "missing", "completed")))
     if "readiness" in data:
         text += "\n" + readiness_text(data)
     return data, text
@@ -382,9 +388,12 @@ def host_report(root, args, source_report, terminal, identifier):
         errors.append("stack root")
     reports = []
     details = []
-    narrow = shutil.get_terminal_size().columns < 70
+    width = shutil.get_terminal_size().columns
+    narrow = width < 70
+    expanded = width >= 100
     heading = "  Stack / Health · Standards · Drift · B R M" if narrow else (
-        "  Stack                  Health       Standards     Drift   B R M")
+        "  Stack                  Health       Standards     Drift   " +
+        ("Backup  Restore  Monitoring" if expanded else "B R M"))
     lines = ["Docker Kit · Host Inspection", "",
              f"  {identifier(socket.gethostname())} · {len(projects)} stack{'s' if len(projects) != 1 else ''} · " +
              (f"{len(inventory)} container{'s' if len(inventory) != 1 else ''}" if inventory is not None else "inventory unavailable" if requested
@@ -398,18 +407,25 @@ def host_report(root, args, source_report, terminal, identifier):
         reports.append(data)
         rt = data.get("runtime", {})
         health = ",".join(rt.get("health", ["?"]))
-        drift = str(len(rt["changes"])) if rt.get("containers") and data["coverage"]["runtime"] == "complete" else "?"
+        if data["coverage"]["runtime"] == "partial":
+            health += "?"
+        drift = drift_text(data)
+        warnings = sum(row["severity"] == "warning" and row["rule"] != "DRIFT-01" for row in data["findings"])
         status = ("error" if data["summary"]["errors"] else
-                  str(data["summary"]["warnings"])+" warn" if data["summary"]["warnings"]
+                  f"{warnings} warning{'s' if warnings != 1 else ''}" if warnings
                   else "?" if data["summary"]["unknown"] else "✓")
         ready = " ".join(mapping[data.get("readiness", {}).get(op, "unknown")] for op in OPERATIONS)
+        if expanded:
+            ready = "       ".join(ready.split())
         if narrow or len(project) > 22 or len(health) > 12:
             lines.extend([f"  {project}", f"    {health} · {status} · {drift} · {ready}"])
         else:
             lines.append(f"  {project:22} {health:12} {status:13} {drift:7} {ready}")
         if args.verbose:
             details.append(text)
-    lines += ["", "  B Backup · R Restore prerequisites · M Monitoring"]
+    if not expanded:
+        lines += ["", "  B Backup · R Restore prerequisites · M Monitoring"]
+    lines.append("  Drift counts differences · + partial · ? unknown")
     accounted = {r["stack"] for r in reports if "runtime" in r}
     for item in inventory or []:
         project = labels(item).get(PREFIX+"project")

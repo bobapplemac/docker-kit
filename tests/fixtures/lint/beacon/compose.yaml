@@ -1,0 +1,19 @@
+name: beacon
+
+networks: { docker-internal: { external: true } }
+
+services:
+  beacon:
+    image: nginx:1.28-alpine
+    container_name: beacon
+    hostname: beacon
+    restart: unless-stopped
+
+    networks: { docker-internal: { aliases: ["beacon.docker.internal"] } }
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "80/tcp"
+
+    volumes:
+      - ./site:/usr/share/nginx/html:ro

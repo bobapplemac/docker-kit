@@ -1,5 +1,9 @@
-"""Selection, native Compose evidence and host rendering with synthetic inputs."""
+# File:        tests/test_inspection.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Selection, native Compose evidence and host rendering with synthetic inputs.
 # SPDX-License-Identifier: 0BSD
+"""Selection, native Compose evidence and host rendering with synthetic inputs."""
 import argparse
 import json
 import os
@@ -142,8 +146,35 @@ class Selection(unittest.TestCase):
             {"check": "runtime-type", "result": "deviation"},
             {"check": "runtime-bind", "result": "unknown"},
             {"check": "runtime-extra", "result": "deviation"}]}
-        inspection.deployed(data, {}, [], lint.identifier)
+        inspection.deployed(lint.Review(argparse.Namespace(file="compose.yaml")), data, {"services": {}}, {"services": {}}, [])
         self.assertEqual(data["runtime"]["changes"], ["runtime-extra"])
+
+    def test_drift_evidence(self):
+        args = argparse.Namespace(file=str(self.path), plain=True, verbose=False, strict=False,
+                                  operation=None, redact=True, project=None)
+        review, data = lint.source_report(args)
+        data["scope"]["stage"] = "installed"
+        data["readiness"] = {"backup": "ready"}
+        full = {"services": {"demo": {"restart": "always", "network_mode": "none", "image": "demo:1"}}}
+        item = {"Name": "/demo", "Config": {"Labels": {"com.docker.compose.service": "demo"},
+                "Image": "demo:ghp_0123456789abcdef"}, "State": {"Status": "running"},
+                "HostConfig": {"RestartPolicy": {"Name": "no"}, "NetworkMode": "none"}}
+        inspection.deployed(review, data, full, full, [item])
+        inspection.summarize(data, args)
+        text = lint.terminal(review, data)
+        self.assertIn("Expected   always", text)
+        self.assertIn("Observed   no", text)
+        self.assertNotIn("ghp_", text + json.dumps(data))
+        self.assertEqual(data["readiness"]["backup"], "blocked")
+        self.assertEqual(data["runtime"]["differenceCount"], 2)
+
+    def test_control_variables(self):
+        for key in ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "COMPOSE_FILE",
+                    "COMPOSE_ENV_FILES", "LD_PRELOAD", "PYTHONPATH", "PATH"):
+            self.write(f"export {key}=untrusted\n", self.stack/".env")
+            data = self.report("--resolved", status=3)
+            self.assertIn("inputs", [row["check"] for row in data["findings"]])
+            self.assertNotIn("untrusted", json.dumps(data))
 
     def test_unsafe_references(self):
         for key in ("extends: https://example.invalid/bad", "provider: {type: custom}", "env_file: /etc/passwd"):
@@ -154,7 +185,24 @@ class Selection(unittest.TestCase):
         self.report("--resolved", status=3)
 
     @unittest.skipUnless(os.getenv("KIT_NATIVE_TESTS") == "1", "opt in to isolated native CLI")
+    def test_portable_examples(self):
+        for recipe in sorted((ROOT/"standards/examples").glob("*/compose.yaml")):
+            with self.subTest(recipe=recipe.parent.name):
+                self.write(recipe.read_text())
+                self.write("POSTGRES_PASSWORD=synthetic-only-example\n", self.stack/".env")
+                data = self.report("--resolved")
+                self.assertEqual(data["coverage"]["native"], "complete")
+                self.assertNotIn("synthetic-only-example", json.dumps(data))
+
+    @unittest.skipUnless(os.getenv("KIT_NATIVE_TESTS") == "1", "opt in to isolated native CLI")
     def test_native(self):
+        self.write(BASE + "    hostname: ${DOCKER_HOSTNAME}-demo\n\n    environment:\n"
+                   '      EXAMPLE: "${DOCKER_APP}"\n      TZ: "${TZ}"\n')
+        self.write("DOCKER_HOSTNAME=example\nDOCKER_APP=private-sample\nTZ=UTC\n", self.stack/".env")
+        data = self.report("--resolved", env=dict(ENV, DOCKER_HOSTNAME="ambient"))
+        self.assertIn("ambient", [f["check"] for f in data["findings"]])
+        self.assertNotIn("private-sample", json.dumps(data))
+        (self.stack/".env").unlink()
         self.write(BASE.replace("nginx:1", "nginx:${TAG:?private-marker}"))
         data = self.report("--resolved", status=3)
         self.assertNotIn("private-marker", json.dumps(data))

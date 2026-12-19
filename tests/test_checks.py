@@ -1,5 +1,9 @@
-"""Private checks with real local files, no Docker or host settings."""
+# File:        tests/test_checks.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Private checks with real local files, no Docker or host settings.
 # SPDX-License-Identifier: 0BSD
+"""Private checks with real local files, no Docker or host settings."""
 import json
 from pathlib import Path
 import subprocess
@@ -28,7 +32,7 @@ class Inspection(unittest.TestCase):
             "service": "workshop-db", "project": "workshop", "project.working_dir": str(self.root),
             "project.config_files": str(self.root / "compose.yaml")}.items()}
         self.mount = {"Type": "bind", "Source": str(self.data), "Destination": "/app", "RW": True}
-        self.inventory = [{"Config": {"Labels": self.labels}, "Mounts": [self.mount]}]
+        self.inventory = [{"State": {"Status": "running"}, "Config": {"Labels": self.labels}, "Mounts": [self.mount]}]
 
     def inspect(self, **options):
         return checks.inspect(self.model, "workshop", self.root, self.inventory,
@@ -75,7 +79,7 @@ class Inspection(unittest.TestCase):
     def test_paths(self):
         self.spec["env_file"] = [{"path": "missing", "required": False}]
         self.spec["restart"] = "always"
-        self.failure("healthcheck", ())
+        self.assertEqual(checks.readiness(self.inspect())["monitor"], "ready")
         self.spec["env_file"].append({"path": "missing"})
         self.failure("input-available")
         del self.spec["env_file"]
@@ -88,7 +92,10 @@ class Inspection(unittest.TestCase):
         self.data.symlink_to(self.base)
         self.failure("external-link", ())
         self.spec["volumes"][0]["source"] = str(self.base)
-        self.failure("bind-location")
+        self.mount["Source"] = str(self.base)
+        self.failure("external-bind", ())
+        self.spec["volumes"][0]["source"] = str(self.base/"absent")
+        self.failure("bind-available")
 
     def test_active(self):
         self.spec["scale"] = -1
@@ -97,6 +104,18 @@ class Inspection(unittest.TestCase):
         self.failure("networkless", ("restore",), networkless=True)
         self.spec["network_mode"] = "none"
         self.assertEqual(checks.readiness(self.inspect(networkless=True))["restore"], "ready")
+
+    def test_state_and_config_mounts(self):
+        self.inventory[0]["State"]["Status"] = "paused"
+        self.failure("runtime-state", ("backup",))
+        self.inventory[0]["State"]["Status"] = "running"
+        self.model["configs"] = {"sample": {"file": str(self.data)}}
+        self.spec["configs"] = [{"source": "sample", "target": "/config"}]
+        mount = dict(Type="bind", Source="/etc", Destination="/config", RW=True)
+        self.inventory[0]["Mounts"].append(mount)
+        self.failure("runtime-bind", ("backup",))
+        mount.update(Source=str(self.data), RW=False)
+        self.assertEqual(checks.readiness(self.inspect())["backup"], "ready")
 
     def test_runtime(self):
         self.labels[checks.PREFIX + "project.config_files"] = "/elsewhere"
@@ -108,7 +127,7 @@ class Inspection(unittest.TestCase):
         self.mount["Destination"] = "/other"
         self.failure("runtime-extra", ("backup",))
         self.mount["Source"] = str(self.base)
-        self.failure("runtime-location", ("backup",))
+        self.failure("runtime-bind", ("backup",))
         self.mount["Source"] = str(self.root / "missing")
         self.failure("runtime-available", ("backup",))
         self.mount["Type"] = "volume"
@@ -162,7 +181,8 @@ class Inspection(unittest.TestCase):
         self.assertNotEqual(gate("restore-start", final, "regular").returncode, 0)
         self.assertEqual(gate("monitor", self.base / "counts").returncode, 0)
         self.spec["volumes"][0]["source"] = "/srv/outside"
-        self.assertNotEqual(gate("restore-stage", final).returncode, 0)
+        self.assertEqual(gate("restore-stage", final).returncode, 0)
+        self.assertNotEqual(gate("restore-start", final, "regular").returncode, 0)
         self.spec["volumes"][0]["source"] = "/supersecret"
         result = gate("restore-start", final, "regular")
         self.assertNotEqual(result.returncode, 0)
