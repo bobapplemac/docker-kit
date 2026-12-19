@@ -3,8 +3,8 @@
 # File:        tests/cleanup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
-# Modified:    2026-12-14
+# Revision:    r2
+# Modified:    2026-12-19
 # Description: Verify Docker cleanup and resource protection on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -18,8 +18,9 @@ if [[ $# != 1 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt
 fi
 
 work=$(mktemp -d)
-stack=/opt/cleanup-proof
-broken=/opt/cleanup-proof-invalid
+stack_root=$(/usr/bin/python3 -I -B lib/config.py root)
+stack=$stack_root/cleanup-proof
+broken=$stack-invalid
 [[ ! -e $stack && ! -e $broken ]]
 trap 'rm -r -- "$work"' EXIT
 cleanup() { ./bin/docker-cleanup "$@"; }
@@ -141,7 +142,7 @@ docker network inspect docker-internal --format '{{.Id}}' | diff -u "$work/bridg
 docker network inspect cleanup-test-unused --format '{{.Id}}' | diff -u "$work/other-bridge" -
 volume_path=$(docker volume inspect --format '{{.Mountpoint}}' cleanup-test-volume)
 grep -Fx 'volume payload' "$volume_path/value"
-grep -E ' (\/opt\/cleanup-proof\/)' "$work/original" | sha256sum -c -
+grep -F " $stack/" "$work/original" | sha256sum -c -
 docker buildx du --builder default --format '{{.ID}}' | sort > "$work/cache-after"
 [[ -z $(comm -12 "$work/reclaimable" "$work/cache-after") ]]
 

@@ -1,0 +1,186 @@
+"""Selection, native Compose evidence and host rendering with synthetic inputs."""
+# SPDX-License-Identifier: 0BSD
+import argparse
+import json
+import os
+from pathlib import Path
+import pty
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/"lib"))
+import config
+import inspection
+import lint
+import native
+
+CMD = [ROOT/"bin/docker-kit", "lint"]
+BASE = "name: demo\n\nservices:\n  demo:\n    image: nginx:1\n"
+ENV = {"PATH": "/usr/bin:/bin", "TERM": "dumb"}
+
+
+class Selection(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.stack = Path(tmp.name)
+        self.path = self.stack/"compose.yaml"
+        self.write(BASE)
+
+    def write(self, data, path=None):
+        path = path or self.path
+        path.write_text(data)
+        path.chmod(0o600)
+
+    def report(self, *args, status=0, env=None):
+        run = subprocess.run([*CMD, "-j", *args], cwd=self.stack, timeout=45, capture_output=True, env=env or ENV)
+        self.assertEqual(run.stderr, b"")
+        data = json.loads(run.stdout)
+        self.assertEqual(run.returncode, status, run.stdout[:1500])
+        self.assertEqual(data["exitCode"], status)
+        return data
+
+    def test_conventional_names(self):
+        for name in inspection.BASES:
+            self.path.rename(self.stack/name)
+            data = self.report("--source", ".")
+            self.assertEqual(data["summary"]["warnings"], int(name != "compose.yaml"))
+            (self.stack/name).rename(self.path)
+        self.write(BASE, self.stack/"compose.yml")
+        self.assertEqual(self.report(status=2)["findings"][0]["check"], "selection")
+        self.report("--source", "compose.yml")
+        self.report("--source", "./missing", status=2)
+
+    def test_tty_selection(self):
+        self.write(BASE, self.stack/"docker-compose.yaml")
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b"2\n")
+            with subprocess.Popen([*CMD, "--source", "."], cwd=self.stack, env=ENV,
+                                  stdin=slave, stdout=slave, stderr=slave) as proc:
+                self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertIn(b"FMT-01", os.read(master, 4096))
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_no_fallback(self):
+        self.write("name: [")
+        self.assertEqual(self.report(status=1)["coverage"]["source"], "blocked")
+        self.path.unlink()
+        self.path.symlink_to("missing")
+        self.assertEqual(self.report(status=2)["findings"][0]["check"], "read")
+        for args in [("--source", "--runtime"), ("--host", "."), ("--source", "--for", "monitor")]:
+            run = subprocess.run([*CMD, *args], cwd=self.stack, capture_output=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (2, b""))
+
+    def test_checkouts(self):
+        self.write("raise SystemExit(42)", self.stack/"native.py")
+        self.write("raise SystemExit(43)", self.stack/"yaml.py")
+        self.write("TOKEN=hidden", self.stack/".env")
+        before = sorted(self.stack.iterdir())
+        data = self.report("--source", env=dict(ENV, PYTHONPATH=str(self.stack)))
+        self.assertEqual(data["coverage"]["native"], "not_requested")
+        self.assertNotIn("hidden", json.dumps(data))
+        self.assertEqual(before, sorted(self.stack.iterdir()))
+
+    def test_configuration(self):
+        for bad in (".", "/", "//srv", "/a/../b", "/etc", "/run/dir", "/tmp", "/dev", "/var/lib/docker"):
+            with self.assertRaises(ValueError):
+                config.validate_root(bad)
+        with patch.object(config, "HOST", self.path), patch.object(config, "LEGACY", self.stack/"old"):
+            for value in ("# empty", "", "monitor: {}"):
+                self.write(value)
+                with patch.object(config, "read", return_value=({}, False)):
+                    self.assertEqual(config.load()["stack_root"], "/opt")
+            for value in ({"typo": 1}, {"monitor": "secret"}, {"monitor": {"bad": 1}}):
+                with patch.object(config, "read", return_value=(value, False)):
+                    with self.assertRaises(ValueError):
+                        config.load()
+
+    def test_inventory(self):
+        root = self.stack/"configured"
+        path = root/"demo"
+        path.mkdir(parents=True, mode=0o700)
+        self.write(BASE, path/"compose.yaml")
+        args = argparse.Namespace(file="demo", host=False, stage="source", format="json")
+        with patch.object(inspection, "host_root", return_value=root):
+            self.assertEqual(inspection.select(args)[1], path/"compose.yaml")
+            args.file = "./demo"
+            self.assertEqual(inspection.select(args)[1], Path.cwd()/"demo")
+        item = {"Name": "/helper", "Config": {"Labels": {}}, "HostConfig": {"RestartPolicy": {"Name": "no"}}}
+        args = argparse.Namespace(file=None, host=True, stage="runtime", format="json", operation=None,
+                                  override=[], profile=[], env_file=None, project=None,
+                                  redact=True, strict=False, verbose=False, plain=True)
+        with patch.object(native, "inventory", return_value=[item]), patch.object(
+                native, "resolve", side_effect=native.Failure("trust", "Unsafe input.", "unknown")):
+            data, text = inspection.host_report(root, args, lint.source_report, lint.terminal, lint.identifier)
+        self.assertEqual(data["unmanaged"][0]["name"], "helper")
+        self.assertIn("Host Inspection", text)
+        self.assertIn("1 stack · 1 container", text)
+        self.assertEqual(data["exitCode"], 3)
+
+    def test_source_directory_identity(self):
+        args = argparse.Namespace(file=None, host=True, stage="source", format="json", operation=None,
+                                  override=[], profile=[], env_file=None, project=None,
+                                  redact=True, strict=False, verbose=False, plain=True)
+        root = self.stack/"managed"
+        (root/"other").mkdir(parents=True)
+        self.write(BASE, root/"other"/"compose.yaml")
+        with patch.dict(os.environ, COLUMNS="45"):
+            data, text = inspection.host_report(root, args, lint.source_report, lint.terminal,
+                                                lint.identifier)
+        self.assertIn("Stack / Health", text)
+        self.assertIn("directory-name", [f["check"] for f in data["stacks"][0]["findings"]])
+
+    def test_drift_is_not_a_count_of_blockers(self):
+        data = {"scope": {"files": ["compose.yaml"]}, "findings": [
+            {"check": "runtime-type", "result": "deviation"},
+            {"check": "runtime-bind", "result": "unknown"},
+            {"check": "runtime-extra", "result": "deviation"}]}
+        inspection.deployed(data, {}, [], lint.identifier)
+        self.assertEqual(data["runtime"]["changes"], ["runtime-extra"])
+
+    def test_unsafe_references(self):
+        for key in ("extends: https://example.invalid/bad", "provider: {type: custom}", "env_file: /etc/passwd"):
+            self.write(BASE+"    "+key+"\n")
+            data = self.report("--resolved", status=3)
+            self.assertEqual(data["coverage"]["native"], "partial")
+        self.write(BASE+"\ninclude: [https://example.invalid/x]\n")
+        self.report("--resolved", status=3)
+
+    @unittest.skipUnless(os.getenv("KIT_NATIVE_TESTS") == "1", "opt in to isolated native CLI")
+    def test_native(self):
+        self.write(BASE.replace("nginx:1", "nginx:${TAG:?private-marker}"))
+        data = self.report("--resolved", status=3)
+        self.assertNotIn("private-marker", json.dumps(data))
+        self.write("TAG=local\n", self.stack/".env")
+        data = self.report("--resolved", env=dict(ENV, TAG="changed", DATABASE_PASSWORD="canary"))
+        self.assertIn("ambient", [f["check"] for f in data["findings"]])
+        self.assertNotIn("canary", json.dumps(data))
+        self.assertEqual(data["scope"]["environment"], "local")
+        self.write("TAG=other\n", self.stack/"other.env")
+        self.assertEqual(self.report("--resolved", "--env-file", "other.env")["scope"]["environment"], "explicit")
+        self.write(BASE+"\n    env_file: missing.env\n")
+        result = self.report("--resolved", status=3)
+        self.assertIn("input-available", [f["check"] for f in result["findings"]])
+        self.assertIn("active-services", [f["check"] for f in result["findings"]])
+        self.write(BASE.replace("    image:", "    profiles: [demo]\n    image:"))
+        self.report("--resolved", "--profile", "demo", "--profile", "extra")
+        self.write("name: changed\n", self.stack/"compose.override.yaml")
+        data = self.report("--resolved", "--profile", "*")
+        self.assertEqual(data["scope"]["effectiveProject"], "changed")
+        self.assertEqual(data["scope"]["files"], ["compose.yaml","compose.override.yaml"])
+        self.write("name: explicit\n", self.stack/"dev.yaml")
+        result = self.report("--resolved", "--override", "dev.yaml", "--profile", "demo")
+        self.assertEqual(result["scope"]["effectiveProject"], "explicit")
+        self.write("name: [\n", self.stack/"dev.yaml")
+        self.report("--resolved", "--override", "dev.yaml", status=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

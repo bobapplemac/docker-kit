@@ -1,0 +1,443 @@
+"""Compose selection and orchestration. Operation decisions live in checks.py."""
+# SPDX-License-Identifier: 0BSD
+import argparse
+from itertools import islice
+import shutil
+from pathlib import Path
+import re
+import sys
+
+BASES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+OPERATIONS = ("backup", "restore", "monitor")
+
+
+def present(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def interactive(args):
+    return args.format != "json" and sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def choose(directory, args, names=BASES):
+    found = [directory/name for name in names if present(directory/name)]
+    if len(found) > 1:
+        if interactive(args) and not args.host:
+            for n, path in enumerate(found, 1):
+                print(f"  [{n}] {path.name}", file=sys.stderr)
+            print("Select a definition [cancel]: ", end="", file=sys.stderr, flush=True)
+            answer = sys.stdin.readline().strip()
+            if answer in map(str, range(1, len(found)+1)):
+                return found[int(answer)-1]
+        raise ValueError("Multiple Compose definitions. Select a file explicitly.")
+    return found[0] if found else None
+
+
+def host_root():
+    try:
+        import config
+        return Path(config.load()["stack_root"])
+    except (ImportError, ValueError, OSError):
+        raise ValueError("Cannot read or validate host configuration.") from None
+
+
+def select(args):
+    value = args.file
+    if not value:
+        path = None if args.host else choose(Path.cwd(), args)
+        if path is None:
+            if args.host or (args.stage != "source" and not
+                             (args.project or args.override or args.env_file or args.operation)):
+                args.host = True
+                return host_root(), None
+            return None, Path.cwd()/"compose.yaml"
+    elif value != "." and "/" not in value and not value.endswith((".yaml", ".yml")):
+        if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", value):
+            raise ValueError("Use a stack name or explicit path.")
+        root = host_root()
+        directory = root/value
+        if directory.is_symlink():
+            raise ValueError("Stack directory is a symbolic link.")
+        return root, choose(directory, args) or directory/"compose.yaml"
+    else:
+        path = Path(value).absolute()
+        if not path.is_symlink() and path.is_dir():
+            path = choose(path, args) or path/"compose.yaml"
+    if args.stage == "source":
+        return None, path
+    return host_root(), path
+
+
+def inspect_request(args, source_report, terminal, identifier):
+    try:
+        root, path = select(args)
+    except (ValueError, OSError) as error:
+        args.file = args.file or "compose.yaml"
+        message = str(error) if isinstance(error, ValueError) else "Cannot inspect the selected location."
+        review, data = source_report(args, failure=message)
+        return data, terminal(review, data)
+    if path is not None:
+        args.file = str(path)
+        review, data = source_report(args)
+        if args.stage == "source" and not args.override and root is None:
+            return data, terminal(review, data)
+        return stack_report(review, data, root, path, source_report, terminal, identifier)
+    return host_report(root, args, source_report, terminal, identifier)
+
+
+def note(data, check, message, *, result="deviation", stage="native", rule=None, service=None,
+         required=(), action="Review the selected project and local deployment inputs."):
+    severity = {"deviation": "warning", "unknown": None, "invalid": "error", "failed": "error", "info": "info"}
+    data["findings"].append(dict(domain="standard" if rule else stage, rule=rule, check=check,
+                                 result=result, severity=severity[result], evidence=stage,
+                                 target={"service": service} if service else {}, location=None,
+                                 message=message, action=action, observed=None, expected=None,
+                                 why=None, snippet=None, blocks=list(required)))
+
+
+def summarize(data, args):
+    rows = data["findings"]
+    if len(rows) > 500:
+        del rows[499:]
+        note(data, "limit", "Too many diagnostics. Inspect a smaller scope.", result="failed")
+    for key, severity in (("warnings", "warning"), ("errors", "error"), ("info", "info")):
+        data["summary"][key] = sum(r["severity"] == severity for r in rows)
+    data["summary"]["unknown"] = sum(r["result"] == "unknown" for r in rows)
+    results = {r["result"] for r in rows}
+    focused = data.get("readiness", {}).get(args.operation)
+    data["exitCode"] = (2 if "failed" in results else 1 if "invalid" in results else
+                        3 if "unknown" in results or focused in ("unknown", "not_applicable") else
+                        5 if focused == "blocked" else 4 if args.strict and data["summary"]["warnings"] else 0)
+
+
+def readiness_text(data):
+    labels = ("Backup", "Restore prerequisites", "Monitoring")
+    states = {"unknown": "? Unknown", "blocked": "✗ Blocked", "ready": "✓ Ready",
+              "not_applicable": "– Not applicable"}
+    lines = ["", "  Operational readiness · inspected prerequisites only"]
+    for op, label in zip(OPERATIONS, labels):
+        count = sum(op in r.get("blocks", []) for r in data["findings"] if r["result"] == "deviation")
+        reason = f" ({count} blocker{'s' if count != 1 else ''})" if count else ""
+        lines.append(f"    {label:22} {states[data['readiness'][op]]}{reason}")
+    return "\n".join(lines)
+
+
+def labels(container):
+    return container["Config"].get("Labels") or {}
+
+
+PREFIX = "com.docker.compose."
+
+
+def deployed(data, active, inventory, identifier):
+    """Compare only explicit, directly comparable fields. Never expose values."""
+    comparisons = {"runtime-service", "runtime-bind", "runtime-extra"}
+    if data["scope"]["files"] == ["compose.yaml"]:
+        comparisons.add("runtime-path")
+    changes = {r["check"] for r in data["findings"] if r["check"] in comparisons and r["result"] == "deviation"}
+    import checks
+    health = set()
+    services = active.get("services", {})
+    seen = {}
+    for container in inventory:
+        tags = labels(container)
+        name = tags.get(PREFIX + "service")
+        if name not in services or tags.get(PREFIX + "oneoff", "").lower() == "true":
+            continue
+        seen[name] = seen.get(name, 0) + 1
+        spec = services[name]
+        actual = container["Config"]
+        state = container["State"]
+        status = state.get("Status", "unknown")
+        if status == "running":
+            status = (state.get("Health") or {}).get("Status", status)
+        if status == "exited" and state.get("ExitCode") == 0 and spec.get("restart") == "no":
+            status = "completed"
+        health.add(status)
+        policy = container["HostConfig"]["RestartPolicy"]
+        restart = policy["Name"] or "no"
+        if policy.get("MaximumRetryCount"):
+            restart += ":" + str(policy["MaximumRetryCount"])
+        for field, runtime in (("hostname", actual.get("Hostname")), ("container_name", container["Name"].lstrip("/")),
+                               ("restart", restart)):
+            if spec.get(field) and spec[field] != runtime:
+                changes.add(field)
+                note(data, field, f"Deployed {field} differs from Compose.", service=identifier(name), stage="runtime")
+        actual_env = dict(v.split("=", 1) for v in actual.get("Env") or [] if "=" in v)
+        if any(value is not None and "$" not in str(value) and actual_env.get(k) != str(value)
+               for k, value in (spec.get("environment") or {}).items()):
+            changes.add("environment")
+            note(data, "environment", "Explicit service environment differs from Compose.",
+                 service=identifier(name), stage="runtime")
+    for name, spec in services.items():
+        replicas = checks.replicas(spec)
+        if replicas and not seen.get(name):
+            health.add("missing")
+            if inventory:
+                changes.add("missing")
+                note(data, "missing", "No container found for an active service.",
+                     stage="runtime", service=identifier(name))
+    data["runtime"] = dict(containers=len(inventory), changes=sorted(changes),
+                           health=sorted(health) if health else ["unknown"])
+
+
+def automatic_trust(args, installed):
+    if installed:
+        return True  # native.resolve still verifies owner, path and permissions.
+    if args.stage in ("resolved", "runtime") or args.operation:
+        return True
+    if interactive(args):
+        print("Resolve this trusted project with local Compose and environment files? [y/N] ",
+              end="", file=sys.stderr, flush=True)
+        return sys.stdin.readline().strip().lower() in ("y", "yes")
+    return False
+
+
+def inspect_models(reviews, data, path, root, identifier, inventory, inventory_error):
+    import checks
+    import native
+    args = reviews[0].args
+    installed = root is not None and path.parent.parent == root
+    scope = data["scope"]
+    scope.update(stage="installed" if installed else "template", operation=args.operation,
+                 profiles=args.profile or ["native-default"])
+    coverage = data["coverage"]
+    data["readiness"] = dict.fromkeys(OPERATIONS, "unknown")
+    if not automatic_trust(args, installed):
+        coverage.update(native="skipped", runtime="skipped")
+        note(data, "trust", "Source only. Use --resolved for a trusted checkout.", result="info")
+        return
+    need_inventory = (args.stage == "runtime" or args.operation == "backup" or
+                      (args.stage is None and installed and (args.host or not args.operation)))
+    if need_inventory:
+        if not args.host:
+            try:
+                inventory = native.inventory()
+            except (native.Failure, OSError, ValueError, KeyError, TypeError):
+                inventory_error = True
+        if inventory_error:
+            coverage["runtime"] = "unavailable"
+            explicit = args.stage == "runtime" or args.operation == "backup"
+            note(data, "inventory", "Cannot read local containers. Check Docker socket access.",
+                 stage="runtime", result="failed" if explicit else "unknown")
+        else:
+            coverage["runtime"] = "blocked"
+    try:
+        full, active, notices, has_env = native.resolve(reviews, args)
+    except native.Failure as error:
+        coverage["native"] = {"unknown": "partial", "failed": "failed", "invalid": "blocked"}[error.result]
+        deployed_here = installed and any(labels(c).get(PREFIX+"project") == path.parent.name for c in inventory or [])
+        if error.check == "inputs" and (deployed_here or present(path.parent/".env")):
+            note(data, "deployment", "Review missing or unsafe inputs for this deployment." if deployed_here
+                 else "Check the existing configuration before deployment.")
+        note(data, error.check, str(error), result=error.result,
+             action="Verify deployment-local inputs. A reusable recipe can be checked with --source.")
+        return
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        coverage["native"] = "failed"
+        note(data, "execution", "Cannot inspect the selected inputs. Check Docker CLI and file access.", result="failed")
+        return
+    coverage["native"] = "complete"
+    scope.update(effectiveProject=identifier(full["name"]), activeServices=sorted(map(identifier, (active or {}).get("services", {}))),
+                 environment="explicit" if args.env_file else "local" if has_env else "none")
+    for code, message in notices:
+        note(data, code, message, result="info" if code in ("ambient-unknown", "template-unused") else "deviation")
+    expected = path.parent.name if installed else args.project or full["name"]
+    if installed and args.project and args.project != expected:
+        note(data, "expectation", "Expected identity differs from installation directory.", rule="ID-02")
+    selected = None
+    if need_inventory and inventory is not None:
+        selected = [c for c in inventory if labels(c).get(PREFIX + "project") == expected]
+    networkless = False
+    if installed:
+        try:
+            networkless = checks.host_profile() == "networkless"
+        except ValueError:
+            networkless = None
+            note(data, "profile", "Host network profile is unavailable.", result="unknown")
+    facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless)
+    data["readiness"] = checks.readiness(facts)
+    if active is None:
+        coverage["native"] = "partial"
+    data["prerequisites"] = facts
+    for row in facts:
+        if row["status"] == "pass" or row["stage"] == "runtime" and selected is None:
+            continue
+        result = "unknown" if row["status"] == "unknown" else "deviation"
+        if row["check"] == "healthcheck":
+            result = "info"
+        note(data, row["check"], row["message"], stage=row["stage"], rule=row["rule"],
+             service=identifier(row["service"]) if row["service"] else None,
+             result=result, required=row["required_by"],
+             action="Recheck the affected prerequisite with fresh local evidence." if row["required_by"]
+             else "Review the effective service definition before changing it.")
+    if selected is not None and active is not None:
+        deployed(data, active, selected, identifier)
+        incomplete = any(r["stage"] == "runtime" and r["status"] == "unknown" for r in facts)
+        coverage["runtime"] = "partial" if incomplete else "complete"
+    if not installed or path.name != "compose.yaml":
+        data["readiness"] = dict.fromkeys(OPERATIONS, "not_applicable")
+        for finding in data["findings"]:
+            finding.pop("blocks", None)
+    elif len(reviews) > 1 or args.env_file or args.profile:
+        for op in OPERATIONS:
+            if data["readiness"][op] == "ready":
+                data["readiness"][op] = "unknown"
+        note(data, "selection", "Operations use the canonical file and deployment defaults. Recheck their exact inputs.",
+             result="info")
+    if args.operation and data["readiness"][args.operation] in ("unknown", "not_applicable"):
+        note(data, "scope", "The selected inputs cannot establish readiness for this operation.", result="unknown")
+
+
+def stack_report(review, data, root, path, source_report, terminal, identifier,
+                 inventory=None, inventory_error=False):
+    args = review.args
+    reviews = [review]
+    if root and path.parent.parent == root:
+        data["scope"]["stage"] = "installed"
+        if (review.project and review.project != "<withheld>" and review.project != path.parent.name
+                and args.project != path.parent.name):
+            note(data, "directory-name", "Declared project differs from the installation directory.",
+                 stage="source", rule="ID-02", action="Review deployment identity before renaming a stack.")
+    try:
+        extra = [Path(p).absolute() for p in args.override]
+        if not extra and args.stage != "source" and path.name in BASES:
+            auto = choose(path.parent, args, ("compose.override.yaml", "compose.override.yml",
+                                               "docker-compose.override.yaml", "docker-compose.override.yml"))
+            if auto:
+                extra.append(auto)
+        for candidate in extra:
+            name = identifier(candidate.name)
+            if name in data["scope"]["files"]:
+                raise ValueError("Use distinct filenames for ordered inputs.")
+            child, fragment = source_report(argparse.Namespace(**dict(vars(args), file=str(candidate))), fragment=True)
+            reviews.append(child)
+            data["scope"]["files"].append(name)
+            data["findings"].extend(fragment["findings"])
+            if fragment["coverage"]["source"] != "complete":
+                data["coverage"]["source"] = fragment["coverage"]["source"]
+    except (OSError, ValueError):
+        note(data, "override", "Cannot select unique overrides. Specify an explicit ordered list.", result="failed")
+    review.contexts = {r.file: r for r in reviews}
+    if args.stage != "source":
+        if any(r["result"] in ("invalid", "failed") for r in data["findings"]):
+            data["coverage"]["native"] = "blocked"
+            data["readiness"] = dict.fromkeys(OPERATIONS, "unknown")
+        else:
+            inspect_models(reviews, data, path, root, identifier, inventory, inventory_error)
+    if "readiness" in data and (not root or path.parent.parent != root or path.name != "compose.yaml"):
+        data["readiness"] = dict.fromkeys(OPERATIONS, "not_applicable")
+    summarize(data, args)
+    text = terminal(review, data)
+    if "runtime" in data:
+        runtime = data["runtime"]
+        count = runtime["containers"]
+        changes = len(runtime["changes"])
+        qualification = " (partial)" if data["coverage"]["runtime"] != "complete" else ""
+        text += (f"\n  {count} container{'s' if count != 1 else ''} · {', '.join(runtime['health'])}"
+                 f" · {changes} detected drift categor{'ies' if changes != 1 else 'y'}{qualification}")
+    if "readiness" in data:
+        text += "\n" + readiness_text(data)
+    return data, text
+
+
+def host_report(root, args, source_report, terminal, identifier):
+    import native
+    import socket
+    projects = {}
+    other = []
+    inventory = None
+    failure = False
+    requested = args.stage not in ("source", "resolved") or args.operation == "backup"
+    if requested:
+        try:
+            inventory = native.inventory()
+        except (native.Failure, OSError, ValueError, KeyError, TypeError):
+            failure = True
+    errors = []
+    try:
+        entries = list(islice(root.iterdir(), 4097))
+        if len(entries) > 4096:
+            raise OSError
+        for folder in sorted(entries):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                if not any(present(folder/n) for n in BASES):
+                    continue
+                path = choose(folder, args)
+                if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", folder.name):
+                    raise ValueError
+                if len(projects) >= 128:
+                    errors.append("stack count above 128")
+                    break
+                projects[folder.name] = path
+            except (OSError, ValueError):
+                errors.append(identifier(folder.name))
+    except OSError:
+        errors.append("stack root")
+    reports = []
+    details = []
+    narrow = shutil.get_terminal_size().columns < 70
+    heading = "  Stack / Health · Standards · Drift · B R M" if narrow else (
+        "  Stack                  Health       Standards     Drift   B R M")
+    lines = ["Docker Kit · Host Inspection", "",
+             f"  {identifier(socket.gethostname())} · {len(projects)} stack{'s' if len(projects) != 1 else ''} · " +
+             (f"{len(inventory)} container{'s' if len(inventory) != 1 else ''}" if inventory is not None else "inventory unavailable" if requested
+              else "inventory not requested"), "", heading]
+    mapping = {"unknown": "?", "ready": "✓", "blocked": "✗", "not_applicable": "-"}
+    for project, path in projects.items():
+        options = argparse.Namespace(**dict(vars(args), file=str(path)))
+        review, data = source_report(options)
+        data, text = stack_report(review, data, root, path, source_report, terminal, identifier, inventory, failure)
+        data["stack"] = project
+        reports.append(data)
+        rt = data.get("runtime", {})
+        health = ",".join(rt.get("health", ["?"]))
+        drift = str(len(rt["changes"])) if rt.get("containers") and data["coverage"]["runtime"] == "complete" else "?"
+        status = ("error" if data["summary"]["errors"] else
+                  str(data["summary"]["warnings"])+" warn" if data["summary"]["warnings"]
+                  else "?" if data["summary"]["unknown"] else "✓")
+        ready = " ".join(mapping[data.get("readiness", {}).get(op, "unknown")] for op in OPERATIONS)
+        if narrow or len(project) > 22 or len(health) > 12:
+            lines.extend([f"  {project}", f"    {health} · {status} · {drift} · {ready}"])
+        else:
+            lines.append(f"  {project:22} {health:12} {status:13} {drift:7} {ready}")
+        if args.verbose:
+            details.append(text)
+    lines += ["", "  B Backup · R Restore prerequisites · M Monitoring"]
+    accounted = {r["stack"] for r in reports if "runtime" in r}
+    for item in inventory or []:
+        project = labels(item).get(PREFIX+"project")
+        if project in accounted:
+            continue
+        reason = ("Project comparison unavailable" if project in projects else
+                  "Project outside discovery or missing definition" if project else "Standalone container")
+        persistent = item["HostConfig"]["RestartPolicy"]["Name"] in ("always", "unless-stopped")
+        other.append(dict(name=identifier(item["Name"].lstrip("/")), project=identifier(project) if project else None,
+                          severity="warning" if project or persistent else "info", message=reason))
+    if other:
+        lines += ["", "  Unmanaged workloads"]
+        for row in other:
+            lines.append(f"  {row['severity'].upper()}  {row['name']} · {row['message']}")
+    if failure:
+        lines.append("  Cannot inspect the local Docker socket. Check Engine and permissions.")
+    for name in errors:
+        lines.append(f"  Incomplete selection for {name}. Check access and specify one Compose file.")
+    codes = {r["exitCode"] for r in reports}
+    if failure or errors:
+        codes.add(2)
+    if args.strict and any(r["severity"] == "warning" for r in other):
+        codes.add(4)
+    code = next((n for n in (2, 1, 3, 5, 4) if n in codes), 0)
+    if code in (1, 2, 3):
+        lines.append("  Host inspection incomplete.")
+    return dict(schema="docker-kit.host/1", strict=bool(args.strict), redacted=args.redact,
+                scope=dict(root=str(root), containers=len(inventory) if inventory is not None else None),
+                stacks=reports, unmanaged=other, selectionErrors=errors,
+                inventory="failed" if failure else "complete" if requested else "not_requested",
+                exitCode=code), "\n".join(lines) + ("\n\n" + "\n\n".join(details) if details else "")

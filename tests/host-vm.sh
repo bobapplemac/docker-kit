@@ -3,8 +3,8 @@
 # File:        tests/host-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r4
-# Modified:    2026-12-14
+# Revision:    r5
+# Modified:    2026-12-19
 # Description: Verify Docker host profiles, takeover, and recovery on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -21,7 +21,7 @@ root=$(mktemp -d)
 trap 'rm -r -- "$root"' EXIT
 profile_args=()
 if [[ $kind == networkless ]]; then profile_args=(--profile networkless); fi
-entry=/usr/local/sbin/docker-kit
+entry=/usr/local/bin/docker-kit
 state=/var/lib/docker-kit/host
 image=busybox:1.37
 
@@ -157,13 +157,13 @@ case $kind in
         exit
         ;;
     regular)
-        output=$(printf '\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Install Docker Engine now? [y/N]' <<< "$output"
+        output=$(printf '3\n' | script -qc './install.sh' /dev/null)
+        grep -F 'Toolkit and Docker Engine' <<< "$output"
         [[ ! -e $state && ! -x /usr/bin/docker ]]
         install_host --dry-run
         [[ ! -e $state ]]
-        output=$(printf 'y\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Install Docker Engine now? [y/N]' <<< "$output"
+        output=$(printf '1\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Toolkit and Docker Engine' <<< "$output"
         "$entry" doctor
         validation_stack=/opt/kit-lifecycle-validation
         [[ ! -e $validation_stack ]]
@@ -178,13 +178,12 @@ volumes:
   persistent: {}
 COMPOSE
         validation_hash=$(sha256sum < "$validation_stack/compose.yaml")
-        reject "$entry" doctor > "$root/global-doctor"
+        "$entry" doctor --check > "$root/global-doctor"
         grep -F 'Toolkit commands and prerequisites passed.' "$root/global-doctor"
         grep -F 'Host checks passed.' "$root/global-doctor"
-        grep -F 'FAIL STORE-001' "$root/global-doctor"
-        reject "$entry" repair --dry-run > "$root/global-repair"
+        # Stack findings are separate from host repair.
+        "$entry" engine repair --dry-run > "$root/global-repair"
         grep -F 'Plan: repair regular (fresh).' "$root/global-repair"
-        grep -F 'FAIL STORE-001' "$root/global-repair"
         [[ $(sha256sum < "$validation_stack/compose.yaml") == "$validation_hash" ]]
         rm -r -- "$validation_stack"
         invocation=$(systemctl show docker.service -p InvocationID --value)
@@ -262,17 +261,17 @@ COMPOSE
         # Seed official packages first, then reproduce the previous unmanaged layout.
         install_host
         mv "$state" "$root/fixture-state"
-        mv "$entry" "$root/fixture-command"
+        "$entry" uninstall --yes
         rm /etc/apt/sources.list.d/docker.sources
         printf 'deb [arch= %s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable\n' \
             "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list
         rm /etc/docker/daemon.json
         systemctl stop docker.service docker.socket
-        output=$(printf 'n\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
+        output=$(printf '\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Docker detected.' <<< "$output"
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
-        if output=$(printf 'y\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
+        if output=$(printf '3\ny\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
         grep -F 'Start Docker Engine to complete adoption? [y/N]' <<< "$output"
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
@@ -288,28 +287,28 @@ COMPOSE
         [[ -f /etc/apt/sources.list.d/docker.list && ! -e $state && ! -e /etc/docker/daemon.json ]]
         reject ./install.sh --with-engine --profile networkless --dry-run
         output=$(printf '\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
+        grep -F 'Review Docker Engine' <<< "$output"
         [[ ! -e $state && -f /etc/apt/sources.list.d/docker.list ]]
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
-        output=$(printf 'y\n\n' | script -qec './install.sh' /dev/null)
-        grep -F 'Standardize this Docker Engine with Docker Kit? [y/N]' <<< "$output"
+        output=$(printf '3\ny\n\n' | script -qec './install.sh' /dev/null)
+        grep -F 'Review Docker Engine' <<< "$output"
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Daemon defaults are staged.' <<< "$output"
         [[ $(dpkg-query -W -f='${db:Status-Status}' docker-buildx-plugin) == installed ]]
         reject "$entry" engine doctor
         output=$("$entry" engine install </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
-        output=$(script -qec '/usr/local/sbin/docker-kit engine install --defer-restart' /dev/null </dev/null)
+        output=$(script -qec '/usr/local/bin/docker-kit engine install --defer-restart' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(dpkg-query -W -f='${Version}' docker-ce) == "$version" ]]
         check_workloads
-        output=$(printf 'yes\n' | script -qec '/usr/local/sbin/docker-kit engine install' /dev/null)
+        output=$(printf 'yes\n' | script -qec '/usr/local/bin/docker-kit engine install' /dev/null)
         grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
         grep -F 'Restarting Docker to apply daemon settings.' <<< "$output"
         [[ $(systemctl show docker.service -p InvocationID --value) != "$invocation" ]]
         "$entry" engine doctor
-        output=$(script -qec '/usr/local/sbin/docker-kit engine install' /dev/null </dev/null)
+        output=$(script -qec '/usr/local/bin/docker-kit engine install' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         check_workloads
         ;;
@@ -338,7 +337,7 @@ CONTROL
             grep -x installed
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         dpkg -r docker-kit-test-dependent
-        printf 'y\ny\n' | script -qec './install.sh' /dev/null
+        printf '3\ny\ny\n' | script -qec './install.sh' /dev/null
         dpkg-query -W -f='${db:Status-Status}\n' docker-ce | grep -x installed
         "$entry" engine doctor
         check_workloads
@@ -354,24 +353,24 @@ commands=(docker-kit docker-backup docker-restore docker-cleanup docker-monitor)
 ./install.sh --tools-only
 "$entry" uninstall --dry-run
 [[ -x $entry ]]
-printf '\n# Local edit\n' >> /usr/local/sbin/docker-cleanup
+printf '\n# Local edit\n' >> /usr/local/bin/docker-cleanup
 reject "$entry" uninstall --yes
 [[ -x $entry ]]
-install -m 0755 bin/docker-cleanup /usr/local/sbin/docker-cleanup
+install -m 0755 bin/docker-cleanup /usr/local/bin/docker-cleanup
 "$entry" uninstall --yes
-for command in "${commands[@]}"; do [[ ! -e /usr/local/sbin/$command ]]; done
+for command in "${commands[@]}"; do [[ ! -e /usr/local/bin/$command ]]; done
 [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
 [[ $(sha256sum < /etc/docker/daemon.json) == "$daemon_hash" ]]
 [[ $(sha256sum < "$state/identity") == "$identity_hash" ]]
 [[ $(docker ps -q --no-trunc | sort) == "$before_containers" ]]
 
-output=$(script -qec './install.sh' /dev/null </dev/null)
-grep -F 'Docker Engine is already managed by Docker Kit.' <<< "$output"
+output=$(printf '\n' | script -qec './install.sh' /dev/null)
+grep -F 'Docker detected.' <<< "$output"
 "$entry" engine doctor
 [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
 "$entry" engine uninstall --dry-run
 "$entry" engine uninstall --yes
-for command in "${commands[@]}"; do [[ -x /usr/local/sbin/$command ]]; done
+for command in "${commands[@]}"; do [[ -x /usr/local/bin/$command ]]; done
 [[ -d /var/lib/docker && -f /etc/docker/daemon.json ]]
 if dpkg-query -W -f='${db:Status-Status}\n' docker-ce 2>/dev/null | grep -qx installed; then exit 1; fi
 if [[ $kind == adopt || $kind == replace ]]; then

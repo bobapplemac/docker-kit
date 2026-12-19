@@ -1,4 +1,4 @@
-"""Read-only Docker Kit source diagnostics. No Compose evaluation."""
+"""Read-only Docker Kit diagnostics and source inspection."""
 # SPDX-License-Identifier: 0BSD
 import argparse
 from bisect import bisect_right
@@ -18,6 +18,11 @@ try:
 except ImportError:
     yaml = None
 
+LIB = Path(__file__).resolve().parent
+sys.path.insert(0, str(LIB))
+CATALOG = (Path("/usr/local/share/docker-kit/rules.json") if LIB == Path("/usr/local/lib/docker-kit")
+           else LIB.parent / "standards/rules.json")
+
 MAX_BYTES = 2 * 1024 * 1024
 MAX_REPORT = 1024 * 1024
 MAX_FINDINGS = 500
@@ -31,8 +36,19 @@ class Usage(argparse.ArgumentParser):
 
 def arguments():
     parser = Usage(prog="docker-kit lint", allow_abbrev=False,
-                   description="Inspect one Compose source file without Docker or .env resolution.")
-    parser.add_argument("file", nargs="?", default="compose.yaml")
+                   description="Inspect this stack, or the host outside a stack. Use --source for offline authoring.")
+    parser.add_argument("file", nargs="?", metavar="STACK|PATH")
+    parser.add_argument("--host", action="store_true", help="Inspect all local definitions and containers")
+    mode = parser.add_mutually_exclusive_group()
+    for stage, explanation in (("source", "Only authored source. No Docker or .env"),
+                               ("resolved", "Require native Compose resolution of a trusted stack"),
+                               ("runtime", "Require native evidence and local Docker inventory")):
+        mode.add_argument("--" + stage, dest="stage", action="store_const", const=stage, help=explanation)
+    parser.add_argument("--for", dest="operation", choices=("backup", "restore", "monitor"),
+                        help="Require read-only operation prerequisites")
+    parser.add_argument("--profile", action="append", default=[], help="Select a Compose profile (repeatable)")
+    parser.add_argument("--env-file", help="Use this interpolation file instead of stack .env")
+    parser.add_argument("--override", action="append", default=[], help="Explicit ordered override (repeatable)")
     parser.add_argument("--project", action="append", metavar="NAME", help="Expected explicit project name")
     parser.add_argument("--format", action="append", choices=["text", "json"])
     parser.add_argument("-j", "--json", action="append_const", dest="format", const="json", help="Alias for --format json")
@@ -52,6 +68,13 @@ def arguments():
             or args.file == "-" or (args.project is not None and
                                     not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", args.project))):
         parser.error("invalid combination")
+    if ((args.host and (args.file or args.project or args.override or args.env_file)) or
+            (args.stage == "source" and (args.operation or args.profile or args.env_file)) or
+            len(args.override) > 8 or len(args.profile) > 32 or
+            any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*|\*", p) for p in args.profile)):
+        parser.error("conflicting inspection options")
+    if args.stage is None and (args.env_file or args.profile or args.override):
+        args.stage = "resolved"
     if args.redact is None:
         args.redact = not args.verbose
     return args
@@ -118,12 +141,12 @@ def span(file, start, end):
 
 
 try:
-    POLICY = json.loads((Path(__file__).resolve().parents[1] / "docs/rules.json").read_text())
+    POLICY = json.loads(CATALOG.read_text())
     SECTIONS = {name: (i, 0) for i, name in enumerate(POLICY["sections"])}
     RANK = {name: (group, i) for group, keys in enumerate(POLICY["groups"], 1)
             for i, name in enumerate(keys)}
 except (OSError, ValueError, KeyError, TypeError):
-    sys.stderr.write("Cannot read lint policy. Check docs/rules.json in the checkout.\n")
+    sys.stderr.write("Cannot read lint policy. Check the installed catalog or standards/rules.json.\n")
     sys.exit(2)
 
 PORT = r"[0-9]{1,5}(?:-[0-9]{1,5})?"
@@ -900,7 +923,8 @@ def terminal(review, data):
     title = paint("Docker Kit · Compose Linter", 1)
     if verbose:
         title += " · REDACTED" if review.args.redact else " · UNREDACTED"
-    header = ([paint(review.project, 1)] if review.project else []) + [review.file, "Source"]
+    layers = ["Source"] + [stage.title() for stage in ("native", "runtime") if data["coverage"][stage] == "complete"]
+    header = ([paint(review.project, 1)] if review.project else []) + [review.file, " + ".join(layers)]
     lines = [title, "", "  " + " · ".join(header), ""]
     if not data["findings"]:
         return "\n".join(lines + ["  " + paint("✓ No findings.", 32)])
@@ -909,23 +933,31 @@ def terminal(review, data):
     for row in data["findings"]:
         loc = row["location"]
         line, col = (str(loc["line"]), str(loc["column"])) if loc else ("-", "")
-        label, tint = {"warning": ("WARN", 33), "error": ("ERROR", 31), None: ("UNKNOWN", 36)}[row["severity"]]
+        label, tint = {"warning": ("WARN", 33), "error": ("ERROR", 31), None: ("UNKNOWN", 36), "info": ("INFO", 36)}[row["severity"]]
         code = row["rule"] or row["domain"]
         if not row["rule"] or verbose:
             code += "/" + row["check"]
         rows.append((line, col, label, code, tint, row))
     lw, cw, sw, rw = [max(len(r[i]) for r in rows) for i in range(4)]
     for line, col, label, code, tint, row in rows:
+        loc = row["location"]
         pos = line + (":" + col if col else "")
+        if loc and len(data["scope"]["files"]) > 1:
+            pos = loc["file"] + ":" + pos
+        blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
+        subject = row["target"].get("service") if not loc else None
+        description = (subject + " · " if subject else "") + row["message"]
         if not verbose:
             coord = line.rjust(lw) + (":" if col else " ") + col.ljust(cw)
-            message = row["message"]
+            if loc and len(data["scope"]["files"]) > 1:
+                coord = pos
+            message = description + blocked
             if row["result"] == "failed":
                 message += " " + row["action"]
             lines.append(f"  {paint(coord, 2)}  {paint(label.ljust(sw), tint)}  {code.ljust(rw)}  {message}")
             continue
-        lines.append(f"  {paint(label, tint)}  {code}  {paint(pos, 2)}  {row['message']}")
-        lines.extend(annotation(review, row))
+        lines.append(f"  {paint(label, tint)}  {code}  {paint(pos, 2)}  {description}{blocked}")
+        lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc else [])
         lines.append("")
         if row["check"].endswith("-order"):
             lines.append("      Expected order: " + row["expected"])
@@ -935,12 +967,15 @@ def terminal(review, data):
     if lines[-1]:
         lines.append("")
     counts = []
-    for key in ("warnings", "errors", "unknown"):
+    for key in ("warnings", "errors", "unknown", "info"):
         n = data["summary"][key]
         if n or key == "errors":
             counts.append(f"{n} {key.removesuffix('s') if n == 1 else key}")
     if data["coverage"]["source"] != "complete":
         counts.append("Source inspection incomplete.")
+    for layer in ("native", "runtime"):
+        if data["coverage"][layer] in ("partial", "failed", "blocked", "unavailable"):
+            counts.append(layer.title() + " inspection incomplete.")
     lines.append("  " + " · ".join(counts))
     output = "\n".join(lines)
     if len(output.encode()) > MAX_REPORT:
@@ -964,13 +999,22 @@ def timeout(signum, frame):
     raise Limit
 
 
-def main():
-    args = arguments()
+def source_report(args, *, fragment=False, failure=None):
     review = Review(args)
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(10)
     try:
-        review.inspect(read_source(args.file))
+        if failure:
+            review.fail("selection", failure, "Choose an explicit readable file or check /etc/docker-kit.yaml.")
+        else:
+            review.raw = read_source(args.file)
+            review.inspect(review.raw)
+            if fragment:
+                review.findings = [f for f in review.findings if f["check"] not in
+                                   ("filename", "explicit-name", "expected-name") and
+                                   not (f["check"] == "unsupported-shape" and
+                                        f["target"].get("field") == "services" and
+                                        review.root and "services" not in review.root.fields())]
     except OSError:
         review.fail("read", "Cannot read input.", "Select one readable regular Compose file, without a symlink.")
     except (Limit, RecursionError):
@@ -991,10 +1035,15 @@ def main():
             loc = row["location"]
             if loc and loc["line"] <= len(review.display):
                 row["snippet"] = excerpt(review.display[loc["line"]-1])
+    return review, data
+
+
+def main():
+    from inspection import inspect_request
+    args = arguments()
+    data, output = inspect_request(args, source_report, terminal, identifier)
     if args.format == "json":
         output = json.dumps(data, ensure_ascii=False, indent=2)
-    else:
-        output = terminal(review, data)
     print(output, flush=True)
     return data["exitCode"]
 

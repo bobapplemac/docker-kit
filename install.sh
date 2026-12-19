@@ -3,8 +3,8 @@
 # File:        install.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r9
-# Modified:    2026-12-14
+# Revision:    r10
+# Modified:    2026-12-19
 # Description: Launch the Docker Kit installer from a checkout or GitHub archive.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -28,7 +28,7 @@ run_installer() (
 )
 
 main() (
-    local script=$1 root='' work
+    local script=$1 root='' work member listing
     shift
     if [[ -n $script && -f $script ]]; then
         root=$(cd -- "$(dirname -- "$script")" && pwd -P)
@@ -52,11 +52,21 @@ main() (
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+    curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 --max-filesize 16777216 \
         -o "$work/main.tar.gz" https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main
-    tar -xOzf "$work/main.tar.gz" -- docker-kit-main/bin/docker-kit > "$work/docker-kit"
-    [[ -s $work/docker-kit ]] || { printf '%s\n' 'install.sh: The main archive is missing docker-kit.' >&2; exit 1; }
-    run_installer "$work/docker-kit" --archive "$work/main.tar.gz" "$@"
+    mkdir "$work/bin" "$work/lib"
+    for member in bin/docker-kit lib/install.py; do
+        # Check both entry points before executing either one. GNU tar writes
+        # only the named regular file to stdout, never archive paths to disk.
+        listing=$(LC_ALL=C timeout 30 tar --numeric-owner -tvzf "$work/main.tar.gz" -- "docker-kit-main/$member")
+        if [[ $listing != -* || $listing == *$'\n'* || $listing != *" docker-kit-main/$member" ]]; then
+            printf 'install.sh: Invalid or duplicate archive member %s.\n' "$member" >&2
+            exit 1
+        fi
+        (ulimit -f 4096; timeout 30 tar -xOzf "$work/main.tar.gz" -- "docker-kit-main/$member") > "$work/$member"
+        [[ -s $work/$member ]] || { printf 'install.sh: Empty archive member %s.\n' "$member" >&2; exit 1; }
+    done
+    run_installer "$work/bin/docker-kit" --archive "$work/main.tar.gz" "$@"
 )
 
 main "${BASH_SOURCE[0]:-}" "$@"

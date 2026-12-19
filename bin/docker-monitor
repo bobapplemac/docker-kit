@@ -3,8 +3,8 @@
 # File:        bin/docker-monitor
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r5
-# Modified:    2026-12-14
+# Revision:    r6
+# Modified:    2026-12-19
 # Description: Report Compose health and image updates, with optional alerts.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -22,18 +22,18 @@ Usage: docker-monitor health [--config FILE]
        docker-monitor updates [--config FILE]
        docker-monitor outdated
 
-Health checks local Compose projects under /opt and sends configured Kuma pushes.
+Health checks local Compose projects under the configured root (default /opt) and sends configured Kuma pushes.
 Status shows the same checks without pushing or updating saved expectations.
 Updates checks registry metadata and can discover release tags and send mail.
 Outdated reads the last update check without using Docker or the network.
-The default config is /etc/docker-kit/monitor.json.
+Use monitor in /etc/docker-kit.yaml or a private monitor-only file.
 Health and status exit nonzero for health, discovery, or delivery failures.
 Updates and outdated report available updates without treating them as errors.
 HELP
 }
 
 mode=''
-config=/etc/docker-kit/monitor.json
+config=
 explicit_config=0
 while (( $# )); do
     case $1 in
@@ -53,6 +53,16 @@ done
 (( EUID == 0 )) || die 'Run as root.'
 command -v jq >/dev/null || die 'Install the prerequisite: jq.'
 
+bindir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+lib=$bindir/../lib
+if [[ $bindir == /usr/local/bin ]]; then
+    lib=/usr/local/lib/docker-kit
+    exec {kit_lock}</var/lib
+    flock -sn "$kit_lock" || die 'Docker Kit maintenance is in progress.'
+    [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] ||
+        die 'Incomplete toolkit installation. Repair with the installer.'
+fi
+stack_root=$(/usr/bin/python3 -I -B "$lib/config.py" root) || exit 1
 work=$(mktemp -d)
 state_pending=''
 trap 'if [[ -n $state_pending ]]; then rm -f -- "$state_pending"; fi; rm -rf -- "$work"' EXIT
@@ -125,83 +135,7 @@ if [[ $mode == outdated ]]; then
     exit
 fi
 
-if [[ -e $config || -L $config ]] || (( explicit_config )); then
-    [[ -f $config && ! -L $config && -O $config && $(stat -c %a -- "$config") =~ ^[46]00$ ]] ||
-        die 'Use a regular root-owned config file with mode 0600 or 0400.'
-    cp -- "$config" "$work/input.json"
-else
-    printf '{}\n' > "$work/input.json"
-fi
-if [[ $mode == updates ]]; then
-    jq -se '
-        def optional($key; $default): if has($key) then .[$key] else $default end;
-        def keys_only($keys): type == "object" and ((keys - $keys) == []);
-        def token($pattern): type == "string" and test("\\A(" + $pattern + ")\\z");
-        def tokens($pattern): type == "array" and all(.[]; token($pattern));
-        def address: token("[A-Za-z0-9][A-Za-z0-9._+%-]*@[A-Za-z0-9][A-Za-z0-9.-]*");
-        def path: token("/[A-Za-z0-9_/.-]+");
-        def versions:
-            keys_only(["policy","variants","repositories"]) and
-            (.policy == "same-minor" or .policy == "same-major" or .policy == "latest-stable") and
-            (optional("variants"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._-]*")) and
-            (optional("repositories"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._:/-]*/[A-Za-z0-9._-]+"));
-        def email:
-            keys_only(["enabled","mode","host","port","tls","ca_file","from","recipients","username","password","password_file","exclude"]) and
-            (optional("enabled"; false) | type == "boolean") and
-            (optional("mode"; "on-change") | . == "on-change" or . == "daily" or . == "weekly" or . == "always") and
-            (optional("tls"; "starttls") | . == "starttls" or . == "implicit") and
-            (optional("port"; 587) | type == "number" and floor == . and . > 0 and . <= 65535) and
-            (optional("exclude"; {}) | keys_only(["images","stacks","services"]) and
-                (optional("images"; []) | tokens("[A-Za-z0-9][A-Za-z0-9._:/-]*")) and
-                (optional("stacks"; []) | tokens("[a-z0-9][a-z0-9_-]*")) and
-                (optional("services"; []) | tokens("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+"))) and
-            (if .enabled == true then
-                (.host | token("[A-Za-z0-9][A-Za-z0-9.-]*")) and (.from | address) and
-                (.recipients | type == "array" and length > 0 and length == (unique|length) and all(.[]; address)) and
-                (if has("ca_file") then .ca_file | path else true end) and
-                (if has("username") then
-                    (.username | token("[A-Za-z0-9][A-Za-z0-9._+@%-]*")) and
-                    ((has("password") and (.password | type == "string" and length > 0 and
-                        (test("[[:cntrl:]]") | not)) and (has("password_file") | not)) or
-                     (has("password_file") and (.password_file | path) and (has("password") | not)))
-                 else (has("password") or has("password_file")) | not end)
-            else true end);
-        select(length == 1) | .[0] | select(type == "object" and ((keys - ["health","updates"]) == [])) |
-        optional("updates"; {}) | select(keys_only(["include_stopped","max_age_seconds","versions","email"]) and
-            (optional("include_stopped"; false) | type == "boolean") and
-            (optional("max_age_seconds"; 43200) | type == "number" and floor == . and . >= 60 and . <= 604800) and
-            (if has("versions") then .versions | versions else true end) and
-            (optional("email"; {}) | email))
-    ' "$work/input.json" > "$work/config.json" 2>/dev/null || die 'Invalid updates config. See the monitor guide.'
-else
-jq -se '
-    def keys_only($allowed): type == "object" and ((keys_unsorted - $allowed) | length == 0);
-    def token($pattern): type == "string" and test("\\A(" + $pattern + ")\\z");
-    def names($pattern): type == "array" and all(.[]; token($pattern));
-    def optional($key; $default): if has($key) then .[$key] else $default end;
-    def selectors:
-        keys_only(["stacks","services","containers"]) and
-        (optional("stacks"; []) | names("[a-z0-9][a-z0-9_-]*")) and
-        (optional("services"; []) | names("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+")) and
-        (optional("containers"; []) | names("[A-Za-z0-9][A-Za-z0-9_.-]*"));
-    def endpoint:
-        token("(https://[A-Za-z0-9.\\[\\]:-]+|http://127\\.0\\.0\\.1(:[0-9]+)?)(/[A-Za-z0-9_.~-]+)*/api/push/[A-Za-z0-9_-]+");
-    if length == 1 and (.[0] | keys_only(["health","updates"]) and (optional("health"; {}) |
-        keys_only(["startup_grace_seconds","expected_stacks","jobs","exclude","pushers"]) and
-        (optional("startup_grace_seconds"; 120) | type == "number" and floor == . and . >= 0 and . <= 900) and
-        (optional("expected_stacks"; []) | names("[a-z0-9][a-z0-9_-]*")) and
-        (optional("jobs"; []) | names("[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_.-]+")) and
-        (optional("exclude"; {}) | selectors) and
-        (optional("pushers"; []) | type == "array" and
-            all(.[]; keys_only(["name","url","include","exclude","include_updates"]) and
-                (.name | token("[A-Za-z0-9][A-Za-z0-9_.-]*")) and
-                (optional("include_updates"; false) | type == "boolean") and
-                (.url | endpoint) and (optional("include"; {}) | selectors) and (optional("exclude"; {}) | selectors)) and
-            ([.[].name] | length == (unique | length)))))
-    then .[0] | optional("health"; {}) else error("invalid config") end
-' "$work/input.json" > "$work/config.json" 2>/dev/null ||
-    die 'Invalid monitor config. Check the health schema and push URL format.'
-fi
+/usr/bin/python3 -I -B "$lib/config.py" "$mode" ${config:+"$config"} > "$work/config.json" || exit 1
 
 classify_registry_error() {
     local status=$1
@@ -718,11 +652,9 @@ issue() {
 }
 # Combine current Compose files, remembered projects and explicit expectations.
 shopt -s nullglob
-validator=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/docker-kit
-[[ -x $validator ]] || die 'Install docker-kit alongside docker-monitor.'
 : > "$work/validation"
 {
-    for compose_file in /opt/*/compose.yaml; do
+    for compose_file in "$stack_root"/*/compose.yaml; do
         directory=${compose_file%/*}
         printf '%s\n' "${directory##*/}"
     done
@@ -735,7 +667,7 @@ while IFS= read -r stack; do
         issue '' 'invalid stack directory name'
         continue
     fi
-    dir=/opt/$stack
+    dir=$stack_root/$stack
     if [[ ! -d $dir || -L $dir || ! -f $dir/compose.yaml || -L $dir/compose.yaml ]]; then
         issue "$stack" 'missing regular compose.yaml'
         continue
@@ -747,17 +679,10 @@ while IFS= read -r stack; do
         issue "$stack" 'cannot render compose.yaml'
         continue
     fi
-    if ! "$validator" validate-model monitor "$stack" "$work/compose.json" >> "$work/validation"; then
-        issue "$stack" 'invalid Compose project name or service definitions'
-        continue
-    fi
-    if ! jq -ce --arg stack "$stack" '
-        .services | to_entries |
-        map({key:.key, value:(.value.scale // .value.deploy.replicas // 1)}) |
-        select(all(.[]; (.key | test("^[A-Za-z0-9_.-]+$")) and
-                         (.value | type == "number" and floor == . and . >= 0))) |
-        {stack:$stack,services:from_entries}
-    ' "$work/compose.json" >> "$work/models" 2>/dev/null; then
+    if timeout -k 1 8 /usr/bin/python3 -I -B "$lib/checks.py" monitor "$stack" "$dir" \
+        "$work/compose.json" "$work/counts.json" >> "$work/validation"; then
+        cat "$work/counts.json" >> "$work/models"
+    else
         issue "$stack" 'invalid Compose project name or service definitions'
     fi
 done < "$work/unique"
@@ -861,7 +786,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
         $models[] as $model | $model.services | to_entries[] | .key as $service | .value as $count |
         select($count > 0) |
         ($inventory[0] | map(select(.stack == $model.stack and .service == $service and
-            .dir == ("/opt/" + $model.stack) and .files == ("/opt/" + $model.stack + "/compose.yaml")))) as $members |
+            .dir == $model.dir and .files == $model.files))) as $members |
         (in_list($config.jobs; ($model.stack + "/" + $service))) as $job |
         ($members[] | examine($job)),
         (if any($issues[]; .stack == "") or ($members | length) == $count then empty
@@ -882,7 +807,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
 ' > "$work/report.json"
 
 jq -r '"Host: \(.host.status | ascii_upcase) | \(.host.message)"' "$work/report.json"
-jq -r 'select(.status == "WARN") | "WARN \(.rule) \(.stack)/\(.service) | \(.message)"' "$work/validation"
+cat "$work/validation"
 failed=0
 jq -e '.host.status == "up"' "$work/report.json" >/dev/null || failed=1
 if [[ $mode == status ]]; then

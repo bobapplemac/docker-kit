@@ -3,8 +3,8 @@
 # File:        bin/docker-backup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r6
-# Modified:    2026-12-16
+# Revision:    r7
+# Modified:    2026-12-19
 # Description: Make a cold Compose stack archive and optionally send it over SSH.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -24,7 +24,7 @@ Usage: docker-backup STACK [--destination DIRECTORY] [--symlinks preserve|includ
                           [--require-mount PATH]... [--remote SSH_ALIAS:/DIRECTORY] [--dry-run]
        docker-backup --upload ARCHIVE.tar.gz --remote SSH_ALIAS:/DIRECTORY [--dry-run]
 
-Back up /opt/STACK to a local tar.gz and SHA-256 sidecar.
+Back up STACK under the configured root (default /opt) to a local tar.gz and SHA-256 sidecar.
 The default directory is /var/backups/docker/STACK.
 Preserve links by default. Include needs --include-root for each external target.
 Use --max-size for an estimated logical data ceiling (bytes or K/M/G/T in powers of 1024).
@@ -196,7 +196,7 @@ if [[ -n $upload ]]; then
     upload_archive "$upload"
     exit 0
 fi
-[[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under /opt. See --help.'
+[[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under the configured root. See --help.'
 [[ $symlinks == preserve || $symlinks == include ]] || die 'Choose preserve or include for --symlinks.'
 (( EUID == 0 )) || die 'Run as root.'
 for command in docker jq python3; do
@@ -208,12 +208,20 @@ done
 limit=$(numfmt --from=iec -- "$max_size") || die 'Invalid maximum size.'
 [[ $limit =~ ^[1-9][0-9]{0,17}$ ]] || die 'Maximum size is out of range.'
 
-source=/opt/$stack
+bindir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+lib=$bindir/../lib
+if [[ $bindir == /usr/local/bin ]]; then
+    lib=/usr/local/lib/docker-kit
+    exec {kit_lock}</var/lib
+    flock -sn "$kit_lock" || die 'Docker Kit maintenance is in progress.'
+    [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] ||
+        die 'Incomplete toolkit installation. Repair with the installer.'
+fi
+stack_root=$(/usr/bin/python3 -I -B "$lib/config.py" root) || exit 1
+source=$stack_root/$stack
 [[ $(realpath -e -- "$source") == "$source" && -d $source && -f $source/compose.yaml && ! -L $source/compose.yaml ]] ||
     die "Expected a real stack directory with a regular compose.yaml at $source."
-validator=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/docker-kit
-[[ -x $validator ]] || die 'Install docker-kit alongside docker-backup.'
-exec {lock_fd}</opt
+exec {lock_fd}<"$stack_root"
 flock -xn "$lock_fd" || die 'Another Docker Kit backup or restore is running.'
 
 host=$(hostname -s)
@@ -384,14 +392,6 @@ jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die '
 timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
     --file "$source/compose.yaml" --profile '*' config --no-env-resolution --format json > "$work/compose.json" 2>/dev/null ||
     die 'Cannot render compose.yaml in an isolated network namespace. Check the configuration locally.'
-"$validator" validate-model storage "$stack" "$work/compose.json" "$source" > "$work/findings" ||
-    die 'Compose project name must match the stack, storage must use bind mounts or tmpfs, and inputs must be under the stack. See docker-kit validate for details.'
-if jq -e 'any(.services[]; ((.env_file // []) | length) > 0)' "$work/compose.json" >/dev/null; then
-    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
-        --file "$source/compose.yaml" --profile '*' config --quiet >/dev/null 2>&1 ||
-        die 'Cannot resolve Compose environment files. Check the configuration locally.'
-fi
-
 # Check both the declared paths and the mounts of existing containers.
 jq -j '.services[].volumes[]? | select(.type == "bind") | .source, "\u0000"' "$work/compose.json" > "$work/binds"
 ids=$(project_ids) ||
@@ -399,8 +399,6 @@ ids=$(project_ids) ||
 if [[ -n $ids ]]; then
     mapfile -t containers <<< "$ids"
     docker_local 30 container inspect "${containers[@]}" > "$work/containers.json" || die 'Cannot inspect project containers.'
-    "$validator" validate-model runtime "$stack" "$work/compose.json" "$source" "$work/containers.json" > "$work/findings" ||
-        die 'Deployed containers differ from Compose or have unsupported storage. See docker-kit validate --host for details.'
     inspected=$(jq -er 'map(.Id) | sort | .[]' "$work/containers.json") || die 'Invalid container inventory.'
     [[ $inspected == "$ids" ]] || die 'Container inventory changed during inspection.'
     jq -e 'all(.[]; .State.Status == "running" or .State.Status == "exited" or .State.Status == "created")' \
@@ -408,14 +406,18 @@ if [[ -n $ids ]]; then
     jq -j '.[].Mounts[] | select(.Type == "bind") | .Source, "\u0000"' "$work/containers.json" >> "$work/binds"
     jq -r '.[] | select(.State.Status == "running") | .Id' "$work/containers.json" > "$work/running"
     mapfile -t running < "$work/running"
+else
+    printf '[]\n' > "$work/containers.json"
 fi
-while IFS= read -r -d '' bind; do
-    case $bind in
-        "$source"|"$source/"*|/etc/localtime|/var/run/docker.sock|/run/docker.sock|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*) ;;
-        *) die "Bind storage outside the stack must use a symlink under $source." ;;
-    esac
-    [[ -e $bind ]] || die "A bind source is unavailable: $bind"
-done < "$work/binds"
+timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" backup "$stack" "$source" \
+    "$work/compose.json" "$work/containers.json" ||
+    die 'Cannot establish Compose and storage prerequisites. See docker-kit lint --for backup.'
+if jq -e 'any(.services[]; ((.env_file // []) | length) > 0)' "$work/compose.json" >/dev/null; then
+    timeout 60 unshare --net -- docker --host unix:///dev/null compose --project-directory "$source" \
+        --file "$source/compose.yaml" --profile '*' config --quiet >/dev/null 2>&1 ||
+        die 'Cannot resolve Compose environment files. Check the configuration locally.'
+fi
+
 printf '%s\0' "$source" "${include_roots[@]}" > "$work/roots"
 storage_identity > "$work/storage" || die 'Storage preflight failed.'
 
@@ -460,7 +462,7 @@ def walk(path, real, root, group):
         raise ValueError("control characters in archive paths are unsupported")
     info = os.lstat(real)
     if phase == "cold":
-        members.write(os.fsencode(path[len("/opt/"):]) + b"\0")
+        members.write(os.fsencode(os.path.relpath(path, os.path.dirname(source))) + b"\0")
         record(path, info, False)
     if stat.S_ISLNK(info.st_mode):
         target = os.readlink(real)
@@ -631,7 +633,7 @@ same_stage || die 'Backup destination changed before archiving.'
 
 tar_options=(--format=pax --acls --xattrs '--xattrs-include=user.*' --numeric-owner)
 if [[ $symlinks == include ]]; then tar_options+=(--dereference); fi
-tar "${tar_options[@]}" -C /opt -czf "$stage/archive" --no-recursion --null -T "$work/members" ||
+tar "${tar_options[@]}" -C "$stack_root" -czf "$stage/archive" --no-recursion --null -T "$work/members" ||
     die 'Tar failed. No archive was published.'
 guard_cold_storage
 # Recheck only the listed paths, before application writes resume. A nonrecursive

@@ -3,8 +3,8 @@
 # File:        bin/docker-cleanup
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
-# Modified:    2026-12-14
+# Revision:    r2
+# Modified:    2026-12-19
 # Description: Review and remove unused Docker images and build cache.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -54,7 +54,7 @@ done
 if (( dry_run && yes )); then die 'Choose either --dry-run or --yes.'; fi
 if (( ! images && ! cache )); then images=1; cache=1; fi
 if (( ! images && ${#keep[@]} )); then die '--keep is only used when reviewing images.'; fi
-(( EUID == 0 )) || die 'Run as root to inspect every stack under /opt.'
+(( EUID == 0 )) || die 'Run as root to inspect every stack under the configured root.'
 [[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] ||
     die 'Unset DOCKER_HOST and DOCKER_CONTEXT to clean up the local Docker Engine.'
 for tool in docker jq flock timeout unshare numfmt; do
@@ -64,6 +64,14 @@ done
 # Share the host-maintenance lock with docker-host and with other cleanup runs.
 exec {lock_fd}</var/lib
 flock -xn "$lock_fd" || die 'Another Docker Kit host operation is running.'
+bindir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+lib=$bindir/../lib
+if [[ $bindir == /usr/local/bin ]]; then
+    lib=/usr/local/lib/docker-kit
+    [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] ||
+        die 'Incomplete toolkit installation. Repair with the installer.'
+fi
+stack_root=$(/usr/bin/python3 -I -B "$lib/config.py" root) || exit 1
 scratch=$(mktemp -d)
 trap 'rm -r -- "$scratch"' EXIT
 trap 'exit 130' INT
@@ -96,11 +104,11 @@ protect_reference() {
 
 protect_stacks() {
     local stack compose_file rendered reference
-    [[ -d /opt && -r /opt && -x /opt ]] || die 'Could not read the stack directory /opt.'
-    for stack in /opt/* /opt/.[!.]* /opt/..?*; do
+    [[ -d $stack_root && -r $stack_root && -x $stack_root ]] || die 'Could not read the configured stack root.'
+    for stack in "$stack_root"/* "$stack_root"/.[!.]* "$stack_root"/..?*; do
         compose_file=$stack/compose.yaml
         [[ -e $compose_file || -L $compose_file ]] || continue
-        [[ -f $compose_file && -r $compose_file ]] || die "Could not read $compose_file."
+        [[ ! -L $stack && ! -L $compose_file && -f $compose_file && -r $compose_file ]] || die "Could not read $compose_file."
         # Compose config needs neither a Docker daemon nor network access.
         # Keep warnings private and fail closed on unresolved interpolation.
         if ! rendered=$(cd -- "$stack" &&

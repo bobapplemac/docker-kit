@@ -3,8 +3,8 @@
 # File:        tests/validate-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r1
-# Modified:    2026-12-14
+# Revision:    r2
+# Modified:    2026-12-19
 # Description: Verify Compose validation and deployed inventory on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -60,58 +60,58 @@ services:
     image: busybox:1.37
     network_mode: none
 COMPOSE
-fail_validation() {
-    local rc=0
-    "$kit" validate "$@" --format json > "$work/report" || rc=$?
-    [[ $rc == 1 ]]
-    jq -e '.status == "FAIL"' "$work/report" > /dev/null
+inspect() {
+    "$kit" lint "$@" --json > "$work/report"
+    jq -e '.exitCode == 0' "$work/report" >/dev/null
 }
 
 cp -- "$stack/compose.yaml" "$stack/config.txt" "$stack/secret.txt" "$work/"
 mkdir "$work/data"
-"$kit" validate "$work/compose.yaml" --project "${stack##*/}" --format json |
-    jq -e '.status == "PASS" and .version == 1' >/dev/null
+"$kit" lint --resolved "$work/compose.yaml" --project "${stack##*/}" --format json |
+    jq -e '.coverage.native == "complete" and .schema == "docker-kit.lint/1"' >/dev/null
 rmdir "$work/data"
 ln -s /etc "$work/data"
-"$kit" validate "$work/compose.yaml" --project "${stack##*/}" --format json |
-    jq -e '.status == "WARN" and any(.findings[]; .rule == "STORE-004")' >/dev/null
+"$kit" lint --resolved "$work/compose.yaml" --project "${stack##*/}" --format json |
+    jq -e 'any(.findings[]; .check == "external-link")' >/dev/null
 cat > "$work/external.yaml" <<COMPOSE
 name: kit-validator-test
 services:
   probe:
     image: busybox:1.37
-    env_file: /etc/hostname
+    volumes: [/external:/data]
     networks: [shared]
 networks:
   shared:
     name: docker-internal
     external: true
 COMPOSE
-fail_validation "$work/external.yaml" --project "${stack##*/}"
-jq -e 'any(.findings[]; .rule == "STORE-002" and .path == "/etc/hostname") and
-    any(.findings[]; .rule == "NET-002" and .service == "probe")' "$work/report" >/dev/null
+inspect --resolved "$work/external.yaml" --project "${stack##*/}"
+jq -e 'any(.findings[]; .check == "bind-location") and
+    any(.findings[]; .rule == "NET-02" and .target.service == "probe")' "$work/report" >/dev/null
 printf 'FIXTURE=local\n' > "$work/outside.env"
 sed -i "/image: busybox/a\    env_file: $work/outside.env" "$stack/compose.yaml"
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'inputs must be under the stack' "$work/backup"
+grep -Fq 'Cannot establish Compose' "$work/backup"
 cp -- "$work/compose.yaml" "$stack/compose.yaml"
 
 docker pull "$image" >/dev/null
 docker compose -f "$stack/compose.yaml" up -d
 container=$(docker compose -f "$stack/compose.yaml" ps --quiet)
-"$kit" validate --host "${stack##*/}" --format json | jq -e '.status == "PASS"' >/dev/null
+inspect --runtime "${stack##*/}"
+jq -e '.readiness.backup == "ready" and .runtime.containers == 1' "$work/report" >/dev/null
 [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]]
 docker compose -f "$stack/compose.yaml" stop
-"$kit" validate --host "${stack##*/}" --format json | jq -e '.status == "PASS"' >/dev/null
+inspect --runtime "${stack##*/}"
+jq -e '.readiness.backup == "ready" and .runtime.containers == 1' "$work/report" >/dev/null
 [[ $(docker inspect -f '{{.State.Status}}' "$container") == exited ]]
 
 mv -- "$stack/data" "$stack/other"
 mkdir "$stack/data"
 sed -i 's|./data:/data|./other:/data|' "$stack/compose.yaml"
-fail_validation --host "${stack##*/}"
-jq -e 'any(.findings[]; .rule == "STORE-002" and .path == "/data")' "$work/report" >/dev/null
+inspect --runtime "${stack##*/}"
+jq -e 'any(.findings[]; .check == "runtime-bind")' "$work/report" >/dev/null
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'Deployed containers differ from Compose' "$work/backup"
+grep -Fq 'Cannot establish Compose' "$work/backup"
 
 docker create --name kit-validate-legacy \
     --label com.docker.compose.project=kit-validator-test \
@@ -126,17 +126,17 @@ docker create --name kit-validate-outsider \
     --label com.docker.compose.project.working_dir=/srv/kit-validator-outsider \
     --label com.docker.compose.project.config_files=/srv/kit-validator-outsider/compose.yml \
     "$image" true >/dev/null
-fail_validation --host
-jq -e 'any(.findings[]; .rule == "STORE-001" and .path == "/persist") and
-    any(.findings[]; .rule == "STORE-002" and .path == "/extra") and
-    any(.findings[]; .rule == "STACK-001" and .path == "/srv/kit-validator-outsider/compose.yml") and
-    any(.findings[]; .status == "PASS" and .stack == "kit-validator-undeployed") and
-    any(.findings[]; .status == "WARN" and (.message | contains("kit-validate-standalone")))' "$work/report" >/dev/null
+inspect --host
+jq -e 'any(.stacks[].findings[]; .check == "runtime-type") and
+    any(.stacks[].findings[]; .check == "runtime-extra") and
+    any(.unmanaged[]; .project == "kit-validator-outsider" and .severity == "warning") and
+    any(.stacks[]; .stack == "kit-validator-undeployed") and
+    any(.unmanaged[]; .severity == "info" and .name == "kit-validate-standalone")' "$work/report" >/dev/null
 docker rm kit-validate-legacy >/dev/null
 
 rm -r -- "$stack/other"
-fail_validation --host "${stack##*/}"
-jq -e 'any(.findings[]; .status == "FAIL" and .rule == "STORE-004")' "$work/report" >/dev/null
+inspect --runtime "${stack##*/}"
+jq -e 'any(.findings[]; .check == "bind-available")' "$work/report" >/dev/null
 
 cat > "$stack/compose.yaml" <<'COMPOSE'
 name: kit-validator-test
@@ -149,8 +149,8 @@ services:
 volumes:
   persistent: {}
 COMPOSE
-fail_validation --host "${stack##*/}"
-jq -e 'any(.findings[]; .status == "FAIL" and .rule == "STORE-001" and .service == "probe")' "$work/report" >/dev/null
+inspect --runtime "${stack##*/}"
+jq -e 'any(.findings[]; .check == "mount-type" and .target.service == "probe")' "$work/report" >/dev/null
 if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Fq 'storage must use bind mounts or tmpfs' "$work/backup"
+grep -Fq 'Cannot establish Compose' "$work/backup"
 printf '%s\n' 'Compose checkout, host inventory, drift and backup validation passed.'

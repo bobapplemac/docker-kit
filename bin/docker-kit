@@ -3,8 +3,8 @@
 # File:        bin/docker-kit
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r6
-# Modified:    2026-12-16
+# Revision:    r7
+# Modified:    2026-12-19
 # Description: Manage Docker hosts, validate Compose stacks, and refresh Docker Kit.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -20,10 +20,8 @@ source_file=$source_dir/docker.sources
 key=/etc/apt/keyrings/docker.asc
 repo=https://download.docker.com/linux/debian
 daemon=/etc/docker/daemon.json
-entry=/usr/local/sbin/docker-kit
+entry=/usr/local/bin/docker-kit
 block=$state/block-start
-readonly -a toolkit_commands=(docker-kit docker-cleanup docker-backup docker-restore docker-monitor)
-readonly -a toolkit_packages=(jq iproute2 util-linux curl ca-certificates python3 acl)
 packages=(docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin)
 native_packages=(docker.io docker-cli docker-compose docker-doc docker-buildx containerd runc)
 source_script=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -51,13 +49,10 @@ usage() {
 Usage:
   ./install.sh [INSTALL OPTIONS]
   docker-kit install [--tools-only | --with-engine [ENGINE OPTIONS]]
-  docker-kit update [--check]
-  docker-kit lint [FILE] [--verbose | --json] [--strict]  (checkout only)
-  docker-kit validate [COMPOSE_FILE] [--project NAME] [--format text|json]
-  docker-kit validate --host [STACK] [--definitions-only] [--format text|json]
-  docker-kit doctor
-  docker-kit repair [--dry-run] [--allow-restart|--defer-restart]
-  docker-kit uninstall [--dry-run] [--yes]
+  docker-kit update [--check [--json] | --yes]
+  docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json]
+  docker-kit doctor [--check | --json | --repair [--yes]]
+  docker-kit uninstall [--dry-run] [--purge] [--yes]
   docker-kit engine install [ENGINE OPTIONS]
   docker-kit engine doctor
   docker-kit engine repair [--dry-run] [--allow-restart|--defer-restart]
@@ -71,15 +66,13 @@ Options:
   --profile regular|networkless  Select the profile for Engine install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --dry-run                      Preview install, repair, or uninstall without changes.
-  --check                        Compare installed Docker Kit scripts with main (update only).
-  --host                         Validate deployed Compose stacks and inspect local containers.
-  --definitions-only             Check deployed Compose files without inspecting containers.
-  --project NAME                 Set the intended project name for checkout validation.
-  --format text|json             Choose validation output (default text).
+  --check                        Inspect without applying changes.
+  --json                         Emit machine-readable inspection results.
+  --purge                        Also remove the host YAML on uninstall.
   --allow-restart                Approve replacement, restart, or recovery (install/repair).
   --defer-restart                Stage settings for a planned restart (install/repair).
                                  Cannot be combined with --allow-restart.
-  --yes                          Approve uninstall without an interactive prompt.
+  --yes                          Approve proposed changes. Local edits still need review.
   -h, --help                     Show all commands and options.
 
 With no --profile, managed hosts reuse their recorded profile. On new installs,
@@ -94,719 +87,40 @@ Engine install prompts before restarting Docker to apply daemon settings.
 HELP
 }
 
-script_revision() {
-    awk 'NR > 10 { exit } /^# Revision:[[:blank:]]+r[1-9][0-9]*[[:blank:]]*$/ { print $3; exit }' "$1"
-}
-
-model_findings() {
-    local policy=$1 project=$2 file=$3
-    jq -c --arg policy "$policy" --arg stack "$project" '
-        def finding($status; $rule; $service; $message):
-            {status:$status,rule:$rule,stack:$stack,service:$service,path:null,message:$message};
-        if .name != $stack or (.services | type != "object" or length == 0) then
-            finding("FAIL";"STACK-001";null;"The Compose project name must match the intended stack and define services.")
-        else
-            .services | to_entries[] | .key as $service | .value |
-            (if $policy != "monitor" then
-                (if ((.volumes_from // []) | length) > 0 then
-                    finding("FAIL";"STORE-001";$service;"Declare storage directly instead of using volumes_from.")
-                 else empty end),
-                (.volumes[]? | select(.type != "bind" and .type != "tmpfs") |
-                    finding("FAIL";"STORE-001";$service;"Use a bind mount or tmpfs at " + (.target // "the volume target") + "."))
-             else empty end),
-            (if $policy != "storage" and (.restart == "always" or .restart == "unless-stopped") and
-                     (.healthcheck == null or .healthcheck.disable == true) then
-                finding("WARN";"LIFE-001";$service;"Compose does not define an active health check. Verify the image supplies one.")
-             else empty end)
-        end
-    ' "$file"
-}
-
-# Backup, restore and monitoring already render their own Compose models. Apply
-# the shared rules to that exact input without invoking Compose a second time.
-validate_model() {
-    local policy=${1:-} project=${2:-} file=${3:-} root=${4:-} inventory=${5:-} findings mode
-    [[ -n $project && -n $file ]] || die 'Expected a validation policy, stack name and Compose model.'
-    case $policy in
-        storage|staged-storage)
-            [[ $# == 4 && $root == /* ]] || die 'Storage validation requires a stack directory.'
-            mode=yes
-            if [[ $policy == staged-storage ]]; then mode=stage; fi
-            findings=$(model_findings storage "$project" "$file" &&
-                input_paths "$file" | check_paths "$project" "$root" "$mode") ||
-                die 'Could not validate the Compose storage model.' ;;
-        monitor)
-            [[ $# == 3 ]] || die 'Expected a stack name and a Compose model for monitoring.'
-            findings=$(model_findings monitor "$project" "$file") || die 'Could not validate the Compose model.' ;;
-        runtime)
-            [[ $# == 5 && $root == /* ]] || die 'Runtime validation requires a stack directory and container inventory.'
-            findings=$(validate_runtime "$project" "$root" "$file" "$inventory") ||
-                die 'Could not validate the deployed Compose model.' ;;
-        *) die 'Unknown validation policy.' ;;
-    esac
-    if [[ -n $findings ]]; then printf '%s\n' "$findings"; fi
-    jq -es 'all(.[]; .status != "FAIL")' <<< "$findings" >/dev/null
-}
-
-validation_finding() {
-    jq -nc --arg status "$1" --arg rule "$2" --arg stack "$3" --arg service "$4" \
-        --arg path "$5" --arg message "$6" \
-        '{status:$status,rule:$rule,stack:$stack,service:($service | select(length > 0) // null),
-          path:($path | select(length > 0) // null),message:$message}'
-}
-
-render_validation_model() {
-    local file=$1
-    local -a isolation=(unshare --net)
-    if (( EUID != 0 )); then isolation=(unshare --user --map-root-user --net); fi
-    timeout -k 1 30 "${isolation[@]}" env -u DOCKER_CONTEXT -u DOCKER_HOST -u COMPOSE_FILE \
-        -u COMPOSE_PROJECT_NAME -u COMPOSE_ENV_FILES -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
-        docker --host unix:///dev/null compose --project-directory "${file%/*}" --file "$file" \
-        --profile '*' config --no-env-resolution --format json
-}
-
-input_paths() {
-    jq -j '
-        ((.services // {}) | to_entries[] | .key as $service | .value.env_file[]? |
-            if type == "string" then [$service,"file",.]
-            elif .required != false then [$service,"file",.path] else empty end),
-        ((.configs[]?, .secrets[]?) | select(.file != null) | ["","file",.file]) |
-        .[] | ., "\u0000"
-    ' "$1"
-}
-
-check_paths() {
-    local project=$1 root=$2 live=$3 service path kind normalized resolved
-    while IFS= read -r -d '' service && IFS= read -r -d '' kind && IFS= read -r -d '' path; do
-        if [[ $path != /* ]]; then path=$root/$path; fi
-        normalized=$(realpath -ms -- "$path") || return 1
-        if [[ $live == stage && $normalized == "/opt/$project/"* ]]; then
-            normalized=$root${normalized#"/opt/$project"}
-        fi
-        case $normalized in
-            "$root"|"$root/"*) ;;
-            /etc/localtime|/run/docker.sock|/var/run/docker.sock|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
-                if [[ $kind == bind ]]; then
-                    validation_finding WARN STORE-003 "$project" "$service" "$normalized" \
-                        'Confirm this host resource is intentional and available on a restore host.'
-                else
-                    validation_finding FAIL STORE-002 "$project" "$service" "$normalized" \
-                        'Keep Compose input files under the stack directory.'
-                fi ;;
-            *) validation_finding FAIL STORE-002 "$project" "$service" "$normalized" \
-                   'Use a path under the stack directory. Represent external storage with an in-stack symlink.' ;;
-        esac
-        if [[ $live == stage ]]; then continue; fi
-        if ! resolved=$(realpath -e -- "$normalized" 2>/dev/null); then
-            if [[ $live == yes ]]; then
-                validation_finding FAIL STORE-004 "$project" "$service" "$normalized" 'A required path is unavailable.'
-            else
-                validation_finding WARN STORE-004 "$project" "$service" "$normalized" 'Provision this path before deployment.'
-            fi
-        elif [[ $normalized == "$root/"* && $resolved != "$root" && $resolved != "$root/"* ]]; then
-            validation_finding WARN STORE-004 "$project" "$service" "$normalized" \
-                'Verify the filesystem is mounted and arrange backup coverage for this external symlink target.'
-        fi
-    done
-}
-
-validate_paths() {
-    local project=$1 root=$2 model=$3 live=$4 inventory=$5
-    {
-        jq -j --arg stack "$project" --slurpfile runtime "$inventory" '
-            [
-                ((.services // {}) | to_entries[] | .key as $service | .value.volumes[]? |
-                    select(.type == "bind") | [$service,"bind",.source]),
-                ($runtime[0][] | select(.Config.Labels["com.docker.compose.project"] == $stack) |
-                    (.Config.Labels["com.docker.compose.service"] // "") as $service |
-                    .Mounts[]? | select(.Type == "bind") | [$service,"bind",.Source])
-            ] | unique[] | .[] | ., "\u0000"
-        ' "$model" || return 1
-        input_paths "$model"
-    } | check_paths "$project" "$root" "$live"
-}
-
-validate_runtime() {
-    local project=$1 root=$2 model=$3 inventory=$4
-    jq -c --arg stack "$project" --arg root "$root" --slurpfile model "$model" '
-        def compose_label($key): .Config.Labels["com.docker.compose." + $key];
-        def mount_target($prefix):
-            (.target // .source) as $target |
-            if $target | startswith("/") then $target else $prefix + $target end;
-        def finding($rule; $service; $path; $message):
-            {status:"FAIL",rule:$rule,stack:$stack,service:$service,path:$path,message:$message};
-        .[] | select(compose_label("project") == $stack) | compose_label("service") as $service |
-        (.Name | ltrimstr("/")) as $container |
-        ($model[0].services[$service // ""] // null) as $declared |
-        (if compose_label("project.working_dir") != $root or compose_label("project.config_files") != ($root + "/compose.yaml") then
-            finding("STACK-001";$service;null;"Container " + $container + " was deployed from a different Compose path.")
-         elif $declared == null then
-            finding("STACK-001";$service;null;"Container " + $container + " has no matching service in Compose.")
-         else empty end),
-        (.Mounts[]? | select(.Type != "bind" and .Type != "tmpfs") |
-            finding("STORE-001";$service;.Destination;"Container " + $container + " uses volume storage.")),
-        (.Mounts as $mounts | $declared.volumes[]? | select(.type == "bind") as $bind |
-            select(all($mounts[]?; .Type != "bind" or .Destination != $bind.target or
-                   .Source != $bind.source or .RW != ($bind.read_only != true))) |
-            finding("STORE-002";$service;$bind.target;"Container " + $container + " bind differs from Compose.")),
-        (if $declared != null then
-            [
-                $declared.volumes[]?.target,
-                ($declared.configs[]? | mount_target("/")),
-                ($declared.secrets[]? | mount_target("/run/secrets/"))
-            ] as $targets |
-            .Mounts[]? | select(.Type == "bind" and (.Destination as $target | $targets | index($target) == null)) |
-            finding("STORE-002";$service;.Destination;"Container " + $container + " has a bind missing from Compose.")
-         else empty end)
-    ' "$inventory"
-}
-
-validate_project() {
-    local project=$1 file=$2 mode=$3 inventory=$4 model=$5 rows=$6 profile=$7
-    local root=${file%/*}
-    if [[ ! -f $file || -L $file || ( $mode == yes && $(realpath -e -- "$root") != "$root" ) ]]; then
-        validation_finding FAIL STACK-001 "$project" '' "$file" 'Expected a regular Compose file in the stack directory.' >> "$rows"
-        if [[ $mode == yes ]]; then
-            jq -c --arg stack "$project" --arg expected "$file" '
-                [.[] | .Config.Labels | select(.["com.docker.compose.project"] == $stack) |
-                    .["com.docker.compose.project.config_files"] | strings | select(. != "" and . != $expected)] |
-                unique[] | {status:"FAIL",rule:"STACK-001",stack:$stack,service:null,path:.,
-                            message:"Deployed outside the canonical Compose path."}
-            ' "$inventory" >> "$rows"
-        fi
-        return
-    fi
-    if ! render_validation_model "$file" > "$model" 2>/dev/null; then
-        validation_finding FAIL STACK-001 "$project" '' "$file" \
-            'Cannot render Compose offline. Check the file, required environment, and network namespace support.' >> "$rows"
-        return
-    fi
-    model_findings all "$project" "$model" >> "$rows"
-    validate_paths "$project" "$root" "$model" "$mode" "$inventory" >> "$rows"
-    if [[ $mode == yes ]]; then validate_runtime "$project" "$root" "$model" "$inventory" >> "$rows"; fi
-    if [[ $profile == networkless ]]; then
-        jq -c --arg stack "$project" '
-            (.services // {}) | to_entries[] | select((.value.network_mode != "host" and .value.network_mode != "none") or
-                ((.value.ports // []) | length) > 0) |
-            {status:"FAIL",rule:"NET-005",stack:$stack,service:.key,path:null,
-             message:"Networkless hosts require host or none networking with no published ports."}
-        ' "$model" >> "$rows"
+maintenance() {
+    local action=$1
+    shift
+    if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; return; fi
+    if [[ $source_script == "$entry" ]]; then
+        library=/usr/local/lib/docker-kit
     else
-        jq -c --arg stack "$project" '
-            [(.networks // {}) | to_entries[] | select(.value.external == true and .value.name == "docker-internal") | .key] as $shared |
-            (.services // {}) | to_entries[] | .key as $service | (.value.networks // {}) | to_entries[] |
-            select(.key as $network | $shared | index($network)) |
-            select(all(.value.aliases[]?;
-                . != ($stack + ".docker.internal") and . != ($stack + "-" + $service + ".docker.internal"))) |
-            {status:"FAIL",rule:"NET-002",stack:$stack,service:$service,path:null,
-             message:"Declare a Docker Kit DNS alias on the shared docker-internal network."}
-        ' "$model" >> "$rows"
+        library=${source_script%/*}/../lib
     fi
-    if [[ ! -s $rows ]]; then
-        validation_finding PASS STACK-001 "$project" '' "$file" 'All applicable checks passed.' >> "$rows"
-    fi
-}
-
-validate_stacks() (
-    local mode=no format=text argument='' project='' file path work ids profile='' requirement definitions_only=0
-    local -a containers=()
-    unset DOCKER_CONTEXT DOCKER_HOST
-    while (( $# )); do
-        case $1 in
-            -h|--help) usage; return ;;
-            --host) mode=yes ;;
-            --definitions-only) definitions_only=1 ;;
-            --format|--project)
-                [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
-                if [[ $1 == --format ]]; then format=$2; else project=$2; fi
-                shift ;;
-            -*) die 'Unknown validation option. See docker-kit validate --help.' ;;
-            *) [[ -z $argument ]] || die 'Choose one Compose file or stack.'
-                argument=$1 ;;
-        esac
-        shift
-    done
-    [[ $format == text || $format == json ]] || die 'Choose --format text or json.'
-    [[ $mode == no || -z $project ]] || die '--project applies to checkout validation.'
-    [[ $mode == yes || $definitions_only == 0 ]] || die '--definitions-only requires --host.'
-    for requirement in docker jq unshare; do
-        command -v "$requirement" >/dev/null || die "Install the prerequisite: $requirement."
-    done
-    work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    : > "$work/findings"
-    printf '[]\n' > "$work/inventory"
-    if [[ $mode == no ]]; then
-        file=$(realpath -ms -- "${argument:-compose.yaml}")
-        path=${file%/*}
-        project=${project:-${path##*/}}
-        [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a valid intended stack name with --project.'
-        : > "$work/project"
-        validate_project "$project" "$file" no "$work/inventory" "$work/model" "$work/project" ''
-        cat "$work/project" >> "$work/findings"
-    else
-        [[ -z $argument || $argument =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Supply a stack name under /opt.'
-        if (( definitions_only )); then
-            :
-        elif ! ids=$(timeout -k 1 15 docker --host unix:///var/run/docker.sock container ls --all --no-trunc \
-            --format '{{.ID}}' 2>/dev/null); then
-            validation_finding FAIL HOST-002 '' '' '' 'Cannot list local Docker containers. Check socket access.' >> "$work/findings"
-        elif [[ -n $ids ]]; then
-            mapfile -t containers <<< "$ids"
-            if ! timeout -k 1 30 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" \
-                > "$work/inspected" 2>/dev/null; then
-                validation_finding FAIL HOST-002 '' '' '' 'Cannot inspect local Docker containers.' >> "$work/findings"
-            else
-                mv -T -- "$work/inspected" "$work/inventory"
-            fi
-        fi
-        if [[ -f $state/identity && -r $state/identity ]]; then profile=$(sed -n '2p' "$state/identity"); fi
-        if [[ -n $argument ]]; then
-            printf '%s\0' "$argument" > "$work/projects"
-        else
-            shopt -s nullglob
-            {
-                for file in /opt/*/compose.yaml; do path=${file%/*}; printf '%s\0' "${path##*/}"; done
-                jq -j '.[].Config.Labels["com.docker.compose.project"] | strings | select(length > 0) | ., "\u0000"' "$work/inventory"
-            } | sort -zu > "$work/projects"
-            jq -c '.[] | select((.Config.Labels["com.docker.compose.project"] // "") == "") |
-                {status:"WARN",rule:"STACK-001",stack:"",service:null,path:null,
-                 message:("Standalone container " + (.Name | ltrimstr("/")) + " is outside Compose stack automation.")}' \
-                "$work/inventory" >> "$work/findings"
-        fi
-        while IFS= read -r -d '' project; do
-            if [[ ! $project =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-                validation_finding FAIL STACK-001 "$project" '' '' 'Invalid stack or Compose project name.' >> "$work/findings"
-                continue
-            fi
-            : > "$work/project"
-            validate_project "$project" "/opt/$project/compose.yaml" yes "$work/inventory" "$work/model" "$work/project" "$profile"
-            cat "$work/project" >> "$work/findings"
-        done < "$work/projects"
-    fi
-    jq -s '{version:1,status:(if any(.[];.status == "FAIL") then "FAIL" elif any(.[];.status == "WARN") then "WARN"
-                            else "PASS" end),findings:.}' "$work/findings" > "$work/report"
-    if [[ $format == json ]]; then
-        cat "$work/report"
-    else
-        jq -r '.findings[] |
-            "\(.status) \(.rule) \([.stack,.service] | map(select(. != null and . != "")) | join("/") | @json)" +
-            (if .path == null then "" else " " + (.path | @json) end) + " | " + .message' "$work/report"
-        jq -r 'if .findings == [] then "No Compose stacks found." else "Validation result \(.status)." end' "$work/report"
-    fi
-    jq -e '.status != "FAIL"' "$work/report" >/dev/null
-)
-
-manage_tools() (
-    local action=$1 bundle=${2:-} confirmed=${3:-0}
-    local destination=${entry%/*} kit_state=${state%/*}
-    local tool_state=$kit_state/tools host_record=$state/entry.sha256
-    local host_hash='' stage='' pending_file='' tool target package record result=0 answer
-    local -a hashes=() owned_tools=()
-    local -A installed_hashes=() incoming=()
-
-    lock_setup() {
-        # Share docker-kit's lock with toolkit and prerequisite installation.
-        exec {lock_fd}</var/lib
-        flock "$1" "$lock_fd" || die 'Another Docker Kit installation or host operation is running.'
-    }
-    check_directory() {
-        local path=$1
-        if [[ -e $path || -L $path ]]; then
-            if [[ -L $path || ! -d $path || ! -O $path ]] ||
-                (( (8#$(stat -c '%a' -- "$path") & 0022) != 0 )); then
-                die "Review the directory at $path before retrying."
-            fi
-        fi
-    }
-    read_hashes() {
-        local path=$1 hash
-        hashes=()
-        [[ -e $path || -L $path ]] || return 0
-        [[ ! -L $path && -f $path && $(stat -c '%a:%u:%g' -- "$path") == 600:0:0 ]] ||
-            die "Review the checksum record at $path before retrying."
-        mapfile -t hashes < "$path"
-        (( ${#hashes[@]} >= 1 && ${#hashes[@]} <= $2 )) ||
-            die "Invalid checksum record at $path."
-        for hash in "${hashes[@]}"; do
-            [[ $hash =~ ^[a-f0-9]{64}$ ]] || die "Invalid checksum record at $path."
-        done
-    }
-    write_hashes() {
-        local path=$1
-        shift
-        pending_file=$(mktemp -- "${path%/*}/.docker-kit.XXXXXXXX")
-        printf '%s\n' "$@" > "$pending_file"
-        mv -fT -- "$pending_file" "$path"
-        pending_file=
-    }
-    legacy_command() {
-        # Exact copies shipped before the toolkit recorded its own checksums.
-        case $1:$2 in
-            docker-host:0c8e2d4f99d99b19ab4feaba6e57978a9383b3e5aa482645590a831479bc7ea3|\
-            docker-host:509f5a03b71d214a8b54aec089b5a5f0e3deb80cad5fc0a23763eeaddb85ac4f|\
-            docker-host:7b596e1d728845a9e120d8a8224b521229c57624448b4b47142086a12faa0a7a|\
-            docker-host:350bac90e52c14471f25b6d6701489994a049dd4edd362926aedae89462e59ac|\
-            docker-host:21f355f7e6b863628f77dab58ce5eb4ef2b6628602487f9530b9b4220e9048c9|\
-            docker-cleanup:359842b841bde3a126a188530dfcdc7b1a65a8111d71c06d91eccbb4451d59ec|\
-            docker-cleanup:5330b19199b19626e0e1923d66f4aaaed96bf2edceb2763fa16eb74e4013f4ed|\
-            docker-cleanup:83c80bd0c925ee4ec5d7980fce0310dc0db999f49249ee2bf7dbce0d1ae0d739|\
-            docker-backup:6ebbb8cd441ce5450c36429cb0c045ff52b2a9aa59366b37acfd56a57adce4c3|\
-            docker-backup:8c13ce9240780a2863192e822678306238f91c3ceae193e1f6395bac54a59ff9|\
-            docker-backup:b540e197397e3a8b70aca82baec87898c58e0fc93c7640038e6ac7274a1e046c|\
-            docker-restore:f9885cf2025bbef54f345723f6a67ecd98981bdb6ed7ddcfb996c49a3b1877ea|\
-            docker-monitor:2c7aaebfc74cd2d62883bf4386fd33ba28fbee69ab6e80cf259079df4fd3a4ff|\
-            docker-monitor:5c69c2af264d2b070d42d0b56dc870c4abf4557ac87a614d681eb0db78c0c75b|\
-            docker-monitor:643cd4968309f81c35d4c29e9cef991831b14aa4adefc4d76b1b70bdd7c72ed0|\
-            docker-monitor:f5d4120cda0683c9f2298b5fdbf3977880782a0754e264b7702351cb0221003e)
-                return 0 ;;
-            *) return 1 ;;
-        esac
-    }
-    retire_host_command() {
-        local old=$destination/docker-host record=$tool_state/docker-host.sha256 digest
-        if [[ ! -e $old && ! -L $old ]]; then return 0; fi
-        if [[ ! -L $old && -f $old && $(stat -c '%a:%u:%g' -- "$old") == 755:0:0 ]]; then
-            digest=$(checksum "$old")
-            read_hashes "$record" 2
-            if record_contains "$digest" || legacy_command docker-host "$digest"; then
-                rm -- "$old"
-                rm -f -- "$record"
-                printf '%s\n' 'Replaced the old docker-host command with docker-kit.'
-                return 0
-            fi
-        fi
-        printf 'install.sh: Review the old command at %s. Use docker-kit for host management.\n' "$old" >&2
-    }
-    record_contains() {
-        local hash
-        for hash in "${hashes[@]}"; do
-            [[ $hash != "$1" ]] || return 0
-        done
-        return 1
-    }
-    check_destinations() {
-        local tool target current
-        check_directory "$kit_state"
-        check_directory "$kit_state/host"
-        check_directory "$tool_state"
-        read_hashes "$host_record" 1
-        host_hash=${hashes[0]:-}
-        for tool; do
-            target=$destination/$tool
-            read_hashes "$tool_state/$tool.sha256" 2
-            installed_hashes[$tool]=
-            if [[ -e $target || -L $target ]]; then
-                [[ ! -L $target && -f $target && $(stat -c '%a:%u:%g' -- "$target") == 755:0:0 ]] ||
-                    die "Review the existing command at $target before retrying."
-                current=$(checksum "$target")
-                if [[ $tool == docker-kit && -n $host_hash ]]; then
-                    if [[ $current != "$host_hash" ]] &&
-                        ! { record_contains "$current" && record_contains "$host_hash"; }; then
-                        die "The managed checksum differs from $target. Review the existing command before retrying."
-                    fi
-                elif [[ $current != "${incoming[$tool]}" ]] && ! record_contains "$current" &&
-                    ! { (( ${#hashes[@]} == 0 )) && legacy_command "$tool" "$current"; }; then
-                    die "Review the existing command at $target before retrying."
-                fi
-                installed_hashes[$tool]=$current
-            fi
-        done
-    }
-    publish_tools() {
-        local tool current next record previous old_revision new_revision
-        local changed=0
-        local -a pending
-        [[ -d $kit_state ]] || install -d -m 0700 -- "$kit_state"
-        [[ -d $tool_state ]] || install -d -m 0700 -- "$tool_state"
-        for tool; do
-            current=${installed_hashes[$tool]}
-            next=${incoming[$tool]}
-            record=$tool_state/$tool.sha256
-            if [[ $tool == docker-kit && -n $host_hash && -n $current && $host_hash != "$current" ]]; then
-                # Finish the previous refresh before recording a new pair.
-                write_hashes "$host_record" "$current"
-                host_hash=$current
-            fi
-            if [[ $current != "$next" ]]; then
-                old_revision=missing
-                if [[ -n $current ]]; then old_revision=$(script_revision "$destination/$tool"); old_revision=${old_revision:-unknown}; fi
-                new_revision=$(script_revision "$stage/$tool")
-                new_revision=${new_revision:-unknown}
-                previous=$current
-                if [[ $tool == docker-kit && -n $host_hash ]]; then previous=$host_hash; fi
-                # Recognize both sides of an interrupted executable replacement.
-                pending=("$next")
-                if [[ -n $previous && $previous != "$next" ]]; then pending+=("$previous"); fi
-                write_hashes "$record" "${pending[@]}"
-                if [[ -n $current ]]; then
-                    mv -fT -- "$stage/$tool" "$destination/$tool"
-                else
-                    ln -T -- "$stage/$tool" "$destination/$tool"
-                fi
-                if [[ $tool == docker-kit && -n $host_hash && $host_hash != "$next" ]]; then
-                    write_hashes "$host_record" "$next"
-                fi
-            fi
-            read_hashes "$record" 2
-            if (( ${#hashes[@]} != 1 )) || [[ ${hashes[0]} != "$next" ]]; then
-                write_hashes "$record" "$next"
-            fi
-            if [[ $current != "$next" ]]; then
-                changed=1
-                if [[ -z $current ]]; then
-                    printf 'Installed %s (missing -> %s).\n' "$tool" "$new_revision"
-                elif [[ $old_revision == "$new_revision" ]]; then
-                    printf 'Updated %s (%s -> %s, contents changed).\n' "$tool" "$old_revision" "$new_revision"
-                else
-                    printf 'Updated %s (%s -> %s).\n' "$tool" "$old_revision" "$new_revision"
-                fi
-            fi
-        done
-        if (( ! changed )); then printf '%s\n' 'All Docker Kit scripts are already current.'; fi
-    }
-    install_prerequisites() {
-        local package
-        local -a missing=()
-        if ! command -v dpkg-query >/dev/null || ! command -v apt-get >/dev/null; then
-            die 'Prerequisite installation requires APT and dpkg.'
-        fi
-        for package in "${toolkit_packages[@]}"; do
-            if [[ $(dpkg-query -W -f='${db:Status-Status}' -- "$package" 2>/dev/null) != installed ]]; then
-                missing+=("$package")
-            fi
-        done
-        (( ${#missing[@]} )) || return 0
-
+    if [[ ! -x /usr/bin/python3 && $action == install && $EUID == 0 ]]; then
+        # Minimum bootstrap for Debian images without Python. All further APT
+        # work is planned by the installer after checking the destinations.
         # shellcheck source=/dev/null
         . /etc/os-release
-        [[ $ID == debian && ${VERSION_ID:-} == 13 && ${VERSION_CODENAME:-} == trixie ]] ||
-            die 'Automatic prerequisite installation requires Debian 13 Trixie.'
-
-        printf 'Installing missing Docker Kit prerequisites: %s\n' "${missing[*]}"
-        local -a apt_options=(-o DPkg::Lock::Timeout=30 -o Acquire::http::Timeout=20
-            -o Acquire::https::Timeout=20 -o Acquire::Retries=2)
-        apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update </dev/null ||
-            die 'APT could not refresh package indexes for the Docker Kit prerequisites.'
-        DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" -y --no-remove --no-install-recommends \
-            -o Dpkg::Options::=--force-confold install "${missing[@]}" </dev/null ||
-            die 'APT could not install the Docker Kit prerequisites.'
-    }
-
-
-    trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
-          if [[ -n $pending_file ]]; then rm -f -- "$pending_file"; fi' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    if [[ $action == publish ]]; then
-        if command -v flock >/dev/null; then lock_setup -xn; fi
-        check_directory "$destination"
-        [[ -d $destination ]] || install -d -m 0755 -- "$destination"
-        stage=$(mktemp -d -- "$destination/.docker-kit.XXXXXXXX")
-        for tool in "${toolkit_commands[@]}"; do
-            [[ -f $bundle/$tool && ! -L $bundle/$tool ]] || die "Missing script in toolkit bundle: $tool."
-            install -o 0 -g 0 -m 0755 -- "$bundle/$tool" "$stage/$tool"
-            [[ -s $stage/$tool ]] || die "$tool is empty."
-            bash -n "$stage/$tool"
-            incoming[$tool]=$(checksum "$stage/$tool")
-        done
-        check_destinations "${toolkit_commands[@]}"
-        install_prerequisites
-        if [[ ! -v lock_fd ]]; then
-            lock_setup -xn
-            check_destinations "${toolkit_commands[@]}"
-        fi
-        publish_tools "${toolkit_commands[@]}"
-        retire_host_command
-        return
+        [[ $ID == debian && ${VERSION_ID:-} == 13 ]] || die 'Install python3 before continuing.'
+        apt-get -o APT::Update::Error-Mode=any update </dev/null
+        DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove --no-install-recommends install python3 </dev/null
     fi
-
-    if [[ $action == remove ]]; then lock_setup -xn; else lock_setup -sn; fi
-    check_directory "$destination"
-    check_directory "$kit_state"
-    check_directory "$state"
-    check_directory "$tool_state"
-    read_hashes "$host_record" 1
-    host_hash=${hashes[0]:-}
-    for tool in "${toolkit_commands[@]}"; do
-        target=$destination/$tool
-        record=$tool_state/$tool.sha256
-        if [[ ! -e $target && ! -L $target ]]; then
-            if [[ $action == inspect ]]; then
-                note "Missing toolkit command $target."
-                if (( result == 0 )); then result=1; fi
-            fi
-            continue
-        fi
-        read_hashes "$record" 2
-        if [[ ! -L $target && -f $target && $(stat -c '%a:%u:%g' -- "$target") == 755:0:0 ]]; then
-            local digest
-            digest=$(checksum "$target")
-            if record_contains "$digest" || [[ $tool == docker-kit && $digest == "$host_hash" ]] ||
-                { (( ${#hashes[@]} == 0 )) && legacy_command "$tool" "$digest"; }; then
-                owned_tools+=("$tool")
-                continue
-            fi
-        fi
-        printf 'docker-kit: Review the unrecognized or modified command at %s.
-' "$target" >&2
-        result=2
-    done
-    if [[ $action == inspect ]]; then
-        for package in "${toolkit_packages[@]}"; do
-            if ! pkg_installed "$package"; then
-                note "Missing toolkit prerequisite $package."
-                if (( result == 0 )); then result=1; fi
-            fi
-        done
-        if (( result == 0 )); then note 'Toolkit commands and prerequisites passed.'; fi
-        return "$result"
-    fi
-    (( result == 0 )) || return "$result"
-
-    for tool in "${owned_tools[@]}"; do note "Remove $destination/$tool."; done
-    note 'Keep Docker running. Preserve Engine settings, APT sources, toolkit configuration and data.'
-    local schedule
-    for schedule in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
-        if [[ -f $schedule && ! -L $schedule ]] &&
-            grep -Eq '^[[:space:]]*[^#[:space:]].*docker-(kit|cleanup|backup|restore|monitor)([[:space:]]|$)' "$schedule"; then
-            note "Review references to Docker Kit in $schedule."
-        fi
-    done
-    [[ $action == remove ]] || return 0
-    if (( ! confirmed )); then
-        [[ -t 0 ]] || die 'Review uninstall --dry-run and use --yes for noninteractive removal.'
-        read -r -p 'Type uninstall to remove Docker Kit: ' answer || die 'Uninstall cancelled.'
-        [[ $answer == uninstall ]] || die 'Uninstall cancelled.'
-    fi
-    for tool in "${owned_tools[@]}"; do rm -- "$destination/$tool"; done
-    if [[ -d $tool_state ]]; then
-        for tool in "${toolkit_commands[@]}"; do rm -f -- "$tool_state/$tool.sha256"; done
-        rmdir -- "$tool_state" 2>/dev/null || true
-    fi
-    note 'Docker Kit commands removed.'
-)
-
-fetch_snapshot() {
-    command -v curl >/dev/null || die 'Install the prerequisite: curl.'
-    curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-        -o "$1" https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main ||
-        die 'Could not download Docker Kit from main.'
-}
-
-stage_snapshot() {
-    local archive=$1 output=$2 listing member tool
-    local -A seen=()
-    listing=$(tar -tzf "$archive") || die 'Could not read the main archive.'
-    mkdir -- "$output/bin"
-    : > "$output/tools"
-    while IFS= read -r member; do
-        [[ $member =~ ^docker-kit-main/bin/(docker-[a-z0-9]+(-[a-z0-9]+)*)$ ]] || continue
-        tool=${BASH_REMATCH[1]}
-        [[ ! -v 'seen[$tool]' ]] || die "Duplicate $tool in the main archive."
-        tar -xOzf "$archive" -- "$member" > "$output/bin/$tool" ||
-            die "Could not read $tool from the main archive."
-        [[ -n $(script_revision "$output/bin/$tool") ]] ||
-            die "No revision found for $tool in the main archive."
-        printf '%s\n' "$tool" >> "$output/tools"
-        seen[$tool]=1
-    done <<< "$listing"
-    [[ -v 'seen[docker-kit]' ]] || die 'The main archive is missing docker-kit.'
-}
-
-update_tools() (
-    local check_only=0 work tool installed_file current latest status
-    case ${1:-} in
-        --help|-h) usage; return ;;
-        --check) check_only=1; shift ;;
-    esac
-    (( $# == 0 )) || die 'Usage: docker-kit update [--check]'
-    (( check_only || EUID == 0 )) || die 'Run sudo docker-kit update.'
-    work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    fetch_snapshot "$work/main.tar.gz"
-    stage_snapshot "$work/main.tar.gz" "$work"
-    if (( ! check_only )); then
-        bash "$work/bin/docker-kit" install --tools-only --bundle "$work/bin"
-        return
-    fi
-
-    while IFS= read -r tool; do
-        installed_file=${entry%/*}/$tool
-        current=unknown
-        latest=$(script_revision "$work/bin/$tool")
-        if [[ -L $installed_file || ( -e $installed_file && ! -f $installed_file ) ]]; then
-            status='review installed path'
-        elif [[ ! -e $installed_file ]]; then
-            current=missing
-            status='missing'
-        else
-            if [[ -r $installed_file ]]; then
-                current=$(script_revision "$installed_file")
-                current=${current:-unknown}
-            fi
-            status='differs from main'
-            if cmp -s -- "$installed_file" "$work/bin/$tool"; then status=current; fi
-        fi
-        printf '%s: %s -> %s (%s)\n' "$tool" "$current" "$latest" "$status"
-    done < "$work/tools"
-)
-
-engine_present() {
-    pkg_present docker-ce || pkg_present docker.io || command -v dockerd >/dev/null ||
-        [[ -e /etc/systemd/system/docker.service || -e /usr/lib/systemd/system/docker.service ]] ||
-        { [[ -S /run/docker.sock ]] && command -v ss >/dev/null &&
-            ss -H -xl | grep -E '[[:space:]]/(var/)?run/docker\.sock[[:space:]]' >/dev/null; }
-}
-
-offer_engine() {
-    local prompt answer
-    if [[ -f $state/complete && -f $state/identity ]]; then
-        note 'Docker Engine is already managed by Docker Kit.'
-        return
-    fi
-    if [[ -f $state/identity ]]; then
-        note 'Docker Kit has a recorded Engine profile. Run sudo docker-kit engine install to finish setup.'
-        return
-    fi
-    if [[ ! -t 0 ]]; then
-        note 'To configure Docker Engine, run sudo docker-kit engine install.'
-        return
-    fi
-    if engine_present; then
-        if pkg_present docker.io; then
-            note 'Debian Docker detected. Standardizing it replaces the Debian packages with Docker packages and requires downtime.'
-        else
-            note 'Existing Docker Engine detected. Adoption checks packages and applies the Docker Kit daemon and network settings.'
-        fi
-        prompt='Standardize this Docker Engine with Docker Kit? [y/N] '
-    else
-        prompt='Install Docker Engine now? [y/N] '
-    fi
-    read -r -p "$prompt" answer || answer=''
-    case ${answer,,} in
-        y|yes) "$entry" engine install ;;
-        *) note 'Docker Engine setup skipped.' ;;
-    esac
+    [[ -f $library/install.py && -x /usr/bin/python3 ]] || die 'Missing installer or Python. Rerun the curl bootstrap.'
+    /usr/bin/python3 -I -B "$library/install.py" "$action" "$@"
 }
 
 install_kit() (
-    local mode=offer dry_run=0 archive='' bundle='' work arg
-    local -a engine_options=() forwarded=("$@")
+    local mode=offer dry_run=0 archive='' arg
+    local -a engine_options=() options=()
     while (( $# )); do
         case $1 in
             --help|-h) usage; return ;;
             --tools-only|--with-engine)
                 [[ $mode == offer ]] || die 'Choose only one of --tools-only or --with-engine.'
                 mode=$1 ;;
-            --archive|--bundle)
+            --archive)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a path."
-                if [[ $1 == --archive ]]; then archive=$2; else bundle=$2; fi
+                archive=$2
                 shift ;;
             --dry-run) dry_run=1 ;;
             --allow-restart|--defer-restart) engine_options+=("$1") ;;
@@ -821,7 +135,6 @@ install_kit() (
         esac
         shift
     done
-    [[ -z $archive || -z $bundle ]] || die 'Choose a local bundle or a downloaded archive.'
     if [[ $mode != --with-engine ]] && (( dry_run || ${#engine_options[@]} )); then
         die 'Pass --with-engine with Engine options, or use docker-kit engine install.'
     fi
@@ -829,25 +142,6 @@ install_kit() (
     if (( dry_run )); then
         bash "$source_script" engine install --dry-run "${engine_options[@]}"
         return
-    fi
-
-    if [[ -z $archive && -z $bundle && $source_script != "$entry" &&
-        -f ${source_script%/*}/../install.sh && ${source_script##*/} == docker-kit ]]; then
-        bundle=${source_script%/*}
-    fi
-    if [[ -z $bundle ]]; then
-        work=$(mktemp -d)
-        trap 'rm -rf -- "$work"' EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        if [[ -z $archive ]]; then
-            fetch_snapshot "$work/main.tar.gz"
-            stage_snapshot "$work/main.tar.gz" "$work"
-            bash "$work/bin/docker-kit" install --bundle "$work/bin" "${forwarded[@]}"
-            return
-        fi
-        stage_snapshot "$archive" "$work"
-        bundle=$work/bin
     fi
 
     # Reject incompatible Engine options before changing installed commands.
@@ -858,98 +152,32 @@ install_kit() (
         done
         (( ! allow || ! defer )) || die 'Choose only one restart option.'
     fi
-    manage_tools publish "$bundle"
-    case $mode in
-        --with-engine) "$entry" engine install "${engine_options[@]}" ;;
-        offer) offer_engine ;;
-    esac
+    if [[ -n $archive ]]; then
+        options+=(--archive "$archive")
+    elif [[ $source_script != "$entry" ]]; then
+        options+=(--checkout "${source_script%/*}/..")
+    fi
+    if [[ $mode != offer ]]; then options+=("$mode"); fi
+    maintenance install "${options[@]}" -- "${engine_options[@]}"
 )
-
-uninstall_kit() {
-    local action=remove confirmed=0 arg
-    for arg; do
-        case $arg in
-            -h|--help) usage; return ;;
-            --dry-run) action=preview ;;
-            --yes) confirmed=1 ;;
-            *) die "Unknown uninstall option: $arg" ;;
-        esac
-    done
-    (( EUID == 0 )) || die 'Run sudo docker-kit uninstall.'
-    manage_tools "$action" '' "$confirmed"
-}
-
-check_host_stacks() {
-    local -a options=(--host)
-    if command -v docker >/dev/null &&
-        timeout 10 env -u DOCKER_CONTEXT -u DOCKER_HOST docker --host unix:///dev/null compose version >/dev/null 2>&1; then
-        if ! engine_present; then options+=(--definitions-only); fi
-        bash "$source_script" validate "${options[@]}"
-    elif compgen -G '/opt/*/compose.yaml' >/dev/null; then
-        note 'Install the Docker CLI and Compose plugin to validate the Compose files under /opt.'
-        return 1
-    else
-        note 'No Compose stacks found.'
-    fi
-}
-
-maintain_kit() {
-    local mode=$1 status=0 toolkit_status=0 preview=0 approve=0 defer=0 arg
-    local -a engine_options=()
-    shift
-    for arg; do
-        case $arg in
-            -h|--help) usage; return ;;
-            --dry-run|--allow-restart|--defer-restart)
-                [[ $mode == repair ]] || die 'Doctor is read-only and takes no options.'
-                engine_options+=("$arg")
-                case $arg in --dry-run) preview=1 ;; --allow-restart) approve=1 ;; --defer-restart) defer=1 ;; esac ;;
-            *) die "Unknown $mode option: $arg" ;;
-        esac
-    done
-    (( ! approve || ! defer )) || die 'Choose only one restart option.'
-    (( EUID == 0 )) || die "Run sudo docker-kit $mode."
-    # Inspect in its own process so a bad ledger cannot suppress Engine and stack checks.
-    manage_tools inspect || toolkit_status=$?
-    if [[ $mode == repair ]] && (( toolkit_status == 1 )); then
-        if (( preview )); then
-            note 'Would refresh the toolkit from main to restore missing commands or prerequisites.'
-        else
-            update_tools || status=1
-        fi
-    elif (( toolkit_status != 0 )); then
-        status=1
-    fi
-
-    if [[ -f $state/identity ]]; then
-        bash "$source_script" engine "$mode" "${engine_options[@]}" || status=1
-    elif engine_present; then
-        note 'Docker Engine is installed outside Docker Kit management. Run docker-kit engine install to adopt it.'
-    else
-        note 'Docker Engine is not installed.'
-    fi
-    check_host_stacks || status=1
-    return "$status"
-}
 
 operation=${1:-help}
 case $operation in
     --help|-h|help) usage; exit 0 ;;
-    update) shift; update_tools "$@"; exit ;;
+    update|doctor|uninstall) shift; maintenance "$operation" "$@"; exit ;;
     install) shift; install_kit "$@"; exit ;;
-    uninstall) shift; uninstall_kit "$@"; exit ;;
-    doctor|repair) shift; maintain_kit "$operation" "$@"; exit ;;
     lint)
         shift
-        root=${source_script%/bin/docker-kit}
-        if [[ $root == "$source_script" || ! -f $root/docs/specification.md ||
-              ! -f $root/tools/lint.py || ! -x /usr/bin/python3 ]]; then
-            printf '%s\n' 'Use bin/docker-kit lint from a trusted checkout with Debian python3 and python3-yaml.' >&2
-            exit 2
+        if [[ $source_script == "$entry" ]]; then
+            exec {read_lock}</var/lib
+            flock -sn "$read_lock" || die 'Docker Kit maintenance in progress.'
+            [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] || die 'Incomplete installation. Rerun install.sh.'
+            library=/usr/local/lib/docker-kit
+        else
+            library=${source_script%/*}/../lib
         fi
-        exec /usr/bin/python3 -I -B "$root/tools/lint.py" "$@" ;;
-    validate) shift; validate_stacks "$@"; exit ;;
-    validate-model) shift; validate_model "$@"; exit ;;
+        [[ -f $library/lint.py && -x /usr/bin/python3 ]] || die 'Missing lint prerequisites. Rerun install.sh.'
+        exec /usr/bin/python3 -I -B "$library/lint.py" "$@" ;;
     engine)
         shift
         operation=${1:-help}
@@ -1007,6 +235,8 @@ if (( dry )) || [[ $operation == doctor ]]; then
 else
     flock -xn "$lock_fd" || die 'Another docker-kit operation is running.'
 fi
+
+[[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] || die 'Incomplete installation. Rerun install.sh.'
 
 available() { [[ -e $1 || -L $1 ]]; }
 regular_file() {
@@ -1640,6 +870,10 @@ install_entry() {
     fi
 }
 
+if [[ $operation == install || $operation == repair ]] && (( ! dry )); then
+    [[ $source_script == "$entry" && -f /var/lib/docker-kit/tools/integrity.json ]] ||
+        die 'Install the toolkit first with ./install.sh --with-engine.'
+fi
 entry_digest=$(checksum "$source_script")
 regular_file "$entry"
 [[ ! -L $state && ! -L ${state%/*} ]] || die 'The Docker Kit state path must not be a symlink.'
@@ -1674,6 +908,13 @@ else
     fi
     [[ $kind == fresh || $profile == regular ]] ||
         die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
+fi
+
+if (( ! managed && ! dry )) && [[ $profile == regular ]] && proxmox_host; then
+    if [[ ! -t 0 ]] || ! read -r -p 'Regular Docker networking changes Proxmox networking. Type regular to proceed: ' answer ||
+            [[ $answer != regular ]]; then
+        die 'Regular networking on Proxmox requires interactive confirmation.'
+    fi
 fi
 
 if [[ -n $subnet ]]; then

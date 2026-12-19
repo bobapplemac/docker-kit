@@ -94,7 +94,7 @@
     },
     "CORE-02": {
       "coverage": "invariant",
-      "section": "lint.md"
+      "section": "README.md"
     },
     "HOST-01": {
       "coverage": "outside"
@@ -115,7 +115,7 @@
         "expected-name",
         "name-style"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "ID-03": {
       "coverage": "outside"
@@ -138,7 +138,7 @@
         "explicit-protocol",
         "consistent-quoting"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "NET-05": {
       "coverage": "outside"
@@ -196,7 +196,7 @@
         "label-mapping",
         "label-quoted-value"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "CFG-02": {
       "coverage": "outside"
@@ -224,14 +224,14 @@
         "alias",
         "merge-key"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "FMT-02": {
       "coverage": "outside"
     },
     "FMT-03": {
       "coverage": "invariant",
-      "section": "lint.md"
+      "section": "README.md"
     },
     "FMT-04": {
       "coverage": "outside"
@@ -253,7 +253,7 @@
         "separator-space",
         "property-gap"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "LIFE-01": {
       "coverage": "outside"
@@ -278,7 +278,7 @@
       "checks": [
         "explicit-tag"
       ],
-      "section": "specification.md#7-compose-source-conventions"
+      "section": "compose.md#7-compose-source-conventions"
     },
     "IMG-02": {
       "coverage": "outside"
@@ -315,6 +315,184 @@
     },
     "CLEAN-01": {
       "coverage": "outside"
+    }
+  },
+  "inspection": {
+    "project": {
+      "rule": "ID-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start",
+        "monitor"
+      ]
+    },
+    "services": {
+      "rule": "ID-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start",
+        "monitor"
+      ]
+    },
+    "active-services": {
+      "rule": "LIFE-01",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "monitor"
+      ]
+    },
+    "healthcheck": {
+      "rule": "LIFE-01",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
+    "volumes-from": {
+      "rule": "STOR-01",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start"
+      ]
+    },
+    "mount-type": {
+      "rule": "STOR-01",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start"
+      ]
+    },
+    "input-location": {
+      "rule": "STOR-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start"
+      ]
+    },
+    "input-available": {
+      "rule": "STOR-04",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-start"
+      ]
+    },
+    "bind-location": {
+      "rule": "STOR-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-stage",
+        "restore-start"
+      ]
+    },
+    "bind-available": {
+      "rule": "STOR-04",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-start"
+      ]
+    },
+    "host-resource": {
+      "rule": "STOR-04",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
+    "external-link": {
+      "rule": "STOR-03",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
+    "shared-alias": {
+      "rule": "NET-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
+    "networkless": {
+      "rule": "NET-06",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "restore-start"
+      ]
+    },
+    "runtime-path": {
+      "rule": "ID-01",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-service": {
+      "rule": "ID-01",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-type": {
+      "rule": "STOR-01",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-bind": {
+      "rule": "STOR-02",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-extra": {
+      "rule": "STOR-02",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-location": {
+      "rule": "STOR-02",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "runtime-available": {
+      "rule": "STOR-04",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
     }
   }
 }

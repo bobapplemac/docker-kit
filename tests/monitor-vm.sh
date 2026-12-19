@@ -3,8 +3,8 @@
 # File:        tests/monitor-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Revision:    r2
-# Modified:    2026-12-14
+# Revision:    r3
+# Modified:    2026-12-19
 # Description: Verify Compose health, scheduled checks, and real Kuma pushes.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
@@ -159,7 +159,7 @@ wait_state '{{.State.Status}}' "$job" exited
 monitor status > "$work/status"
 grep -Fq 'starting within grace' "$work/status"
 grep -Fq 'running without healthcheck' "$work/status"
-grep -Fq 'WARN LIFE-001 docker-kit-health-proof/plain' "$work/status"
+grep -Fq 'WARN LIFE-01 docker-kit-health-proof/plain' "$work/status"
 grep -Eq '^SKIP .*one-shot completed' "$work/status"
 if grep -Eq 'docker-kit-health-proof/(ignored|flap)' "$work/status"; then exit 1; fi
 [[ ! -e $state ]]

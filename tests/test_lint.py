@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CMD = [str(ROOT / "bin/docker-kit"), "lint"]
+CMD = [str(ROOT / "bin/docker-kit"), "lint", "--source"]
 BASE = 'name: beacon\n\nservices:\n  beacon:\n    image: '
 
 
@@ -203,6 +203,7 @@ services:
 
 
 
+EXAMPLES = ROOT / "standards/examples"
 FIXTURES = ROOT / "tests/fixtures/lint"
 
 
@@ -255,20 +256,20 @@ class C3(Lint):
 
     def test_fixtures(self):
         for case, status, count in [("beacon",0,0), ("seed",0,0), ("gateway",0,10), ("partial",3,1), ("invalid",1,1)]:
-            source = (FIXTURES/case/"compose.yaml").read_bytes()
+            source = ((EXAMPLES if case in ("beacon","seed") else FIXTURES)/case/"compose.yaml").read_bytes()
             data = self.report(source, status=status)
             self.assertEqual(len(data["findings"]), count, case)
             self.assertEqual(self.run_cli(source, "--json", status=status),
                              self.run_cli(source, "--format", "json", status=status))
             if case in ("beacon", "gateway"):
-                self.assertEqual(self.run_cli(source), (FIXTURES/case/"compact.txt").read_text())
+                self.assertEqual(self.run_cli(source), ((FIXTURES/"beacon.txt") if case=="beacon" else FIXTURES/case/"compact.txt").read_text())
             if case == "gateway":
                 self.assertEqual(data, json.loads((FIXTURES/case/"report.json").read_text()))
                 self.assertEqual(self.run_cli(source, "--verbose", "--unredacted"),
                                  (FIXTURES/case/"verbose.txt").read_text())
 
     def test_catalog(self):
-        data = json.loads((ROOT/"docs/rules.json").read_text())
+        data = json.loads((ROOT/"standards/rules.json").read_text())
         self.assertEqual(len(data["rules"]), 59)
         self.assertEqual(data["ruleset"], self.report(BASE+"app:1\n")["ruleset"])
         self.assertEqual({k for k,v in data["rules"].items() if v["coverage"] == "partial"},
@@ -311,8 +312,8 @@ class C3(Lint):
 
     def test_no_parser(self):
         self.path.write_text(BASE + "app:1\n")
-        run = subprocess.run(["/usr/bin/python3", "-I", "-B", "-S", str(ROOT/"tools/lint.py"),
-                              "--json", str(self.path)], capture_output=True, timeout=15)
+        run = subprocess.run(["/usr/bin/python3", "-I", "-B", "-S", str(ROOT/"lib/lint.py"),
+                              "--source", "--json", str(self.path)], capture_output=True, timeout=15)
         self.assertEqual(run.returncode, 2)
         self.assertEqual(json.loads(run.stdout)["findings"][0]["check"], "dependency")
 
@@ -474,7 +475,7 @@ class C4(Lint):
 
     def test_examples(self):
         for fixture in ("gallery","relay","seed","beacon"):
-            self.assertEqual(self.checks((FIXTURES/fixture/"compose.yaml").read_text(), "-s"), [])
+            self.assertEqual(self.checks((EXAMPLES/fixture/"compose.yaml").read_text(), "-s"), [])
         self.assertEqual(self.checks((FIXTURES/"relay-legacy/compose.yaml").read_text()),
                          ["consistent-quoting","property-gap","explicit-protocol"])
         codes = self.checks((FIXTURES/"reuse/compose.yaml").read_text(), "-s", status=3)
@@ -483,7 +484,7 @@ class C4(Lint):
 
     def test_final_order(self):
         src = "name: beacon\n\nservices:\n  beacon:\n"
-        groups = json.loads((ROOT/"docs/rules.json").read_text())["groups"]
+        groups = json.loads((ROOT/"standards/rules.json").read_text())["groups"]
         samples = dict(image="app:1", ports="[]", expose="[]", environment="{}", labels="{}")
         body = "\n\n".join("\n".join(f"    {k}: {samples.get(k, 'example')}" for k in group)
                             for group in groups)
@@ -493,8 +494,8 @@ class C4(Lint):
                          ["property-order", "consistent-quoting"])
 
     def test_policy_matches_spec(self):
-        catalog = json.loads((ROOT/"docs/rules.json").read_text())
-        spec = (ROOT/"docs/specification.md").read_text().split("## 7. Compose source conventions")[1]
+        catalog = json.loads((ROOT/"standards/rules.json").read_text())
+        spec = (ROOT/"standards/compose.md").read_text().split("## 7. Compose source conventions")[1]
         rows = [line.split("|")[2].strip().split(", ") for line in spec.splitlines() if " · " in line and line.startswith("|")]
         self.assertEqual(rows, catalog["groups"])
         self.assertIn(", ".join(catalog["sections"]), spec)

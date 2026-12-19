@@ -1,0 +1,173 @@
+"""Private checks with real local files, no Docker or host settings."""
+# SPDX-License-Identifier: 0BSD
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import checks
+
+
+class Inspection(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / "configured" / "workshop"
+        self.root.mkdir(parents=True)
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.spec = {"volumes": [{"type": "bind", "source": str(self.data), "target": "/app"}]}
+        self.model = {"name": "workshop", "services": {"workshop-db": self.spec},
+                      "x-docker-kit": {"ignore": True, "waivers": [{"rule": "STOR-01"}]}}
+        self.labels = {checks.PREFIX + k: v for k, v in {
+            "service": "workshop-db", "project": "workshop", "project.working_dir": str(self.root),
+            "project.config_files": str(self.root / "compose.yaml")}.items()}
+        self.mount = {"Type": "bind", "Source": str(self.data), "Destination": "/app", "RW": True}
+        self.inventory = [{"Config": {"Labels": self.labels}, "Mounts": [self.mount]}]
+
+    def inspect(self, **options):
+        return checks.inspect(self.model, "workshop", self.root, self.inventory,
+                              active_model=self.model, **options)
+
+    def failure(self, check, blocked=("backup", "restore"), **options):
+        rows = self.inspect(**options)
+        failures = {row["check"] for row in rows if row["status"] == "fail"}
+        self.assertIn(check, failures)
+        states = checks.readiness(rows)
+        for op in checks.OPERATIONS:
+            self.assertEqual(states[op], "blocked" if op in blocked else "ready", rows)
+
+    def test_unknown(self):
+        self.assertEqual(set(checks.readiness(self.inspect()).values()), {"ready"})
+        self.assertEqual(set(checks.readiness(checks.inspect(None, "workshop", self.root)).values()), {"unknown"})
+        self.assertEqual(checks.readiness(checks.inspect(self.model, "workshop", self.root)),
+                         {"backup": "unknown", "restore": "ready", "monitor": "unknown"})
+        self.inventory[0].pop("Mounts")
+        self.assertEqual(checks.readiness(self.inspect())["backup"], "unknown")
+        self.spec["volumes"] = [{"type": "bind"}]
+        self.assertEqual(checks.readiness(self.inspect())["restore"], "unknown")
+
+    def test_incomplete_mounts(self):
+        for data in ({"volumes": {}}, {"volumes": [{"type": "bind", "source": str(self.data)}]},
+                     {"secrets": [{}]}):
+            self.spec.clear()
+            self.spec.update(data)
+            self.inventory.clear()
+            self.assertEqual(checks.readiness(self.inspect())["backup"], "unknown")
+
+    def test_no_waiver_or_filter_bypass(self):
+        self.spec["volumes"].append({"type": "volume", "target": "/db"})
+        self.failure("mount-type")
+        self.spec["volumes"].pop()
+        self.spec["volumes_from"] = ["other"]
+        self.failure("volumes-from")
+        self.spec.pop("volumes_from")
+        self.model["name"] = "different"
+        self.failure("project", checks.OPERATIONS)
+        self.model["services"] = {}
+        self.failure("services", checks.OPERATIONS)
+
+    def test_paths(self):
+        self.spec["env_file"] = [{"path": "missing", "required": False}]
+        self.spec["restart"] = "always"
+        self.failure("healthcheck", ())
+        self.spec["env_file"].append({"path": "missing"})
+        self.failure("input-available")
+        del self.spec["env_file"]
+        for kind in ("configs", "secrets"):
+            self.model[kind] = {"one": {"file": "/etc/localtime"}}
+            self.failure("input-location")
+        del self.model["configs"], self.model["secrets"]
+        self.data.rmdir()
+        self.failure("bind-available")
+        self.data.symlink_to(self.base)
+        self.failure("external-link", ())
+        self.spec["volumes"][0]["source"] = str(self.base)
+        self.failure("bind-location")
+
+    def test_active(self):
+        self.spec["scale"] = -1
+        self.failure("active-services", ("monitor",))
+        self.spec["scale"] = 1
+        self.failure("networkless", ("restore",), networkless=True)
+        self.spec["network_mode"] = "none"
+        self.assertEqual(checks.readiness(self.inspect(networkless=True))["restore"], "ready")
+
+    def test_runtime(self):
+        self.labels[checks.PREFIX + "project.config_files"] = "/elsewhere"
+        self.failure("runtime-path", ("backup",))
+        self.labels[checks.PREFIX + "project.config_files"] = str(self.root / "compose.yaml")
+        self.mount["RW"] = False
+        self.failure("runtime-bind", ("backup",))
+        self.mount["RW"] = True
+        self.mount["Destination"] = "/other"
+        self.failure("runtime-extra", ("backup",))
+        self.mount["Source"] = str(self.base)
+        self.failure("runtime-location", ("backup",))
+        self.mount["Source"] = str(self.root / "missing")
+        self.failure("runtime-available", ("backup",))
+        self.mount["Type"] = "volume"
+        self.failure("runtime-type", ("backup",))
+        self.labels[checks.PREFIX + "service"] = "old"
+        self.failure("runtime-service", ("backup",))
+
+    def test_shared_dns(self):
+        self.model["networks"] = {"shared": {"external": True, "name": "docker-internal"}}
+        link = {"aliases": ["workshop-workshop-db.docker.internal"]}
+        self.spec["networks"] = {"shared": link, "private": None}
+        self.failure("shared-alias", ())
+        for name in ("workshop-db", "workshop"):
+            link["aliases"] = [name + ".docker.internal"]
+            self.assertFalse(any(r["status"] == "fail" for r in self.inspect()))
+        self.assertEqual(checks.qualified("workshop", "db"), "workshop-db")
+        self.assertEqual(checks.qualified("workshop", "workshop"), "workshop")
+        self.assertEqual(checks.qualified("workshop", "workshop2"), "workshop-workshop2")
+
+    def test_missing_result(self):
+        rows = [r for r in self.inspect() if r["check"] != "mount-type"]
+        self.assertEqual(checks.readiness(rows), {"backup": "unknown", "restore": "unknown", "monitor": "ready"})
+
+    def test_catalog_mismatch(self):
+        catalog = json.loads((ROOT / "standards/rules.json").read_bytes())
+        catalog["inspection"]["mount-type"]["required_by"] = []
+        with self.assertRaises(ValueError):
+            self.inspect(catalog=catalog)
+
+    def test_private_consumers(self):
+        model = self.base / "model"
+        runtime = self.base / "runtime"
+        runtime.write_text(json.dumps(self.inventory))
+        final = self.base / "restored" / "workshop"
+
+        final.parent.mkdir()
+
+        def gate(phase, *extra):
+            model.write_text(json.dumps(self.model))
+            return subprocess.run([sys.executable, "-I", "-B", ROOT / "lib/checks.py", phase,
+                                   "workshop", self.root, model, *extra], capture_output=True, timeout=5)
+
+        self.assertEqual(gate("backup", runtime).returncode, 0)
+        runtime.write_text("{}")
+        self.assertNotEqual(gate("backup", runtime).returncode, 0)
+        self.spec["volumes"][0]["source"] = str(final / "link")
+        (self.root / "link").symlink_to(final / "data")
+        self.assertEqual(gate("restore-start", final, "regular").returncode, 0)
+        self.data.rmdir()
+        self.assertEqual(gate("restore-stage", final).returncode, 0)
+        self.assertNotEqual(gate("restore-start", final, "regular").returncode, 0)
+        self.assertEqual(gate("monitor", self.base / "counts").returncode, 0)
+        self.spec["volumes"][0]["source"] = "/srv/outside"
+        self.assertNotEqual(gate("restore-stage", final).returncode, 0)
+        self.spec["volumes"][0]["source"] = "/supersecret"
+        result = gate("restore-start", final, "regular")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"supersecret", result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

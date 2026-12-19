@@ -1,0 +1,341 @@
+"""Raw Compose checks, shared by lint and the transaction owners."""
+# SPDX-License-Identifier: 0BSD
+from collections import deque
+from functools import cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+# Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
+# changes need no update. This detects mismatches, it does not authenticate code.
+REQUIREMENTS = "bcfb3d75a6b2f7e289f6627d91f8512235dfb4d7eefd85240042d92a2d74ddb2"
+PREFIX = "com.docker.compose."
+OPERATIONS = ("backup", "restore", "monitor")
+
+
+@cache
+def bundled_requirements():
+    directory = Path(__file__).resolve().parent
+    data = (Path("/usr/local/share/docker-kit") if directory == Path("/usr/local/lib/docker-kit")
+            else directory.parent / "standards")
+    return requirements(json.loads((data / "rules.json").read_bytes()))
+
+
+def requirements(catalog):
+    if catalog is None:
+        return bundled_requirements()
+    rules = catalog["inspection"]
+    if hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest() != REQUIREMENTS:
+        raise ValueError("Check the installation of checks.py and rules.json.")
+    return rules
+
+
+def outcome(rows, phases):
+    expected = {key for key, rule in requirements(None).items() if phases.intersection(rule["required_by"])}
+    states = {r["status"] for r in rows if r["check"] in expected}
+    if "fail" in states:
+        return "blocked"
+    if states != {"pass"} or expected.difference(r["check"] for r in rows):
+        return "unknown"
+    return "ready"
+
+
+def readiness(rows):
+    return {op: outcome(rows, {"restore-start", "restore-stage"} if op == "restore" else {op})
+            for op in OPERATIONS}
+
+
+def qualified(project, service):
+    if service == project or service.startswith(project + "-"):
+        return service
+    return f"{project}-{service}"
+
+
+def deployment_paths(root):
+    return str(root), str(root / "compose.yaml")
+
+
+def canonical(labels, root):
+    observed = labels.get(PREFIX + "project.working_dir"), labels.get(PREFIX + "project.config_files")
+    return observed == deployment_paths(root)
+
+
+def projected(path, root, destination):
+    """Follow staged symlinks where they will live after publication."""
+    todo = deque(path.parts)
+    resolved = Path("/")
+    links = 0
+    while todo:
+        part = todo.popleft()
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        virtual = resolved / part
+        actual = root / virtual.relative_to(destination) if virtual.is_relative_to(destination) else virtual
+        if actual.is_symlink():
+            links += 1
+            if links > 40:
+                raise OSError("symlink cycle")
+            todo.extendleft(reversed(actual.readlink().parts))
+        else:
+            if not actual.exists() or (todo and not actual.is_dir()):
+                raise FileNotFoundError
+            resolved = virtual
+    return resolved
+
+
+def host_profile():
+    path = Path("/var/lib/docker-kit/host/identity")
+    try:
+        import stat
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_size <= 4096:
+            choice = path.read_text().splitlines()[1]
+            if choice in ("regular", "networkless"):
+                return choice
+    except FileNotFoundError:
+        return "regular"
+    except (OSError, UnicodeError, IndexError):
+        pass
+    raise ValueError("Cannot verify the Docker Kit network profile.")
+
+
+def replicas(spec):
+    return spec.get("scale", spec.get("deploy", {}).get("replicas", 1))
+
+
+def inspect(model, project, root, inventory=None, *, catalog=None, networkless=False,
+            active_model=None, destination=None, phase=None):
+    """Use all-profile definitions and raw inspect records. Never run Docker here."""
+    rules = requirements(catalog)
+    root = Path(root)
+    final = Path(destination) if destination else root
+    rows = []
+    completed = set()
+
+    def record(key, status, message="", service=None):
+        rule = rules[key]
+        if phase and phase not in rule["required_by"] and not (
+                (phase == "monitor" and key == "healthcheck") or
+                (phase == "restore-start" and key == "shared-alias")):
+            return
+        if service and not re.fullmatch(r"[A-Za-z0-9_.-]+", service):
+            service = None
+        rows.append(dict(rule=rule["rule"], check=key, stage=rule["stage"],
+                         severity=rule["severity"], status=status, message=message, service=service,
+                         required_by=sorted({p.split("-")[0] for p in rule["required_by"]})))
+
+    def path_check(raw, kind, service):
+        if not isinstance(raw, str) or not raw or "\0" in raw:
+            raise ValueError
+        path = Path(raw)
+        if not path.is_absolute():
+            if kind != "input":
+                raise ValueError
+            path = root / path
+        if ".." in path.parts or path.anchor != "/":
+            record(kind + "-location", "fail", "Use an unambiguous normalized path.", service)
+            return
+        if path.is_relative_to(root):
+            path = final / path.relative_to(root)
+        if not path.is_relative_to(final):
+            if kind == "input" or not (
+                str(path) in ("/etc/localtime", "/run/docker.sock", "/var/run/docker.sock") or
+                any(path.is_relative_to(p) for p in ("/dev", "/proc", "/sys"))
+            ):
+                record(kind + "-location", "fail", "Keep inputs and application binds under the stack directory.", service)
+                return
+            record("host-resource", "fail", "Verify this direct host resource on the restore host.", service)
+        if phase == "restore-stage":
+            return
+        try:
+            resolved = projected(path, root, final) if destination else path.resolve(strict=True)
+        except OSError as error:
+            state = "fail" if isinstance(error, (FileNotFoundError, NotADirectoryError)) else "unknown"
+            record(kind + "-available", state, "Check required path availability and permissions.", service)
+            return
+        if path.is_relative_to(final) and not resolved.is_relative_to(final):
+            record("external-link", "fail", "Verify the external mount and arrange separate backup coverage.", service)
+
+    def definitions():
+        if model.get("name") != project or not project:
+            record("project", "fail", "Match the resolved project name to the installed stack.")
+        services = model["services"]
+        if not isinstance(services, dict) or not services:
+            record("services", "fail", "Define at least one Compose service.")
+            return
+        completed.update(("project", "services"))
+        if active_model is None:
+            record("active-services", "unknown", "Active profile evidence is unavailable.")
+        elif active_model.get("name") != project or not active_model["services"]:
+            record("active-services", "fail", "Check the project and enable services to monitor.")
+        else:
+            for service, spec in active_model["services"].items():
+                count = replicas(spec)
+                if service not in services or type(count) != int or count < 0:
+                    record("active-services", "fail", "Declare a nonnegative replica count.", service)
+        completed.add("active-services")
+        for service, spec in services.items():
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", service) or not isinstance(spec, dict):
+                raise ValueError
+            health = spec.get("healthcheck")
+            if spec.get("restart") in ("always", "unless-stopped") and (
+                    not health or health.get("disable") or health.get("test") == ["NONE"]):
+                record("healthcheck", "fail", "Verify the image supplies a health check.", service)
+            if phase == "monitor":
+                continue
+            for section in ("volumes", "env_file", "configs", "secrets", "volumes_from"):
+                if not isinstance(spec.get(section, []), list):
+                    raise ValueError
+            for section in ("configs", "secrets"):
+                if any(not isinstance(entry.get("source"), str) or not entry["source"]
+                       for entry in spec.get(section, [])):
+                    raise ValueError
+            if spec.get("volumes_from"):
+                record("volumes-from", "fail", "Declare mounts directly instead of volumes_from.", service)
+            for mount in spec.get("volumes", []):
+                if mount["type"] == "bind":
+                    if not isinstance(mount.get("target"), str) or not mount["target"]:
+                        raise ValueError
+                    path_check(mount["source"], "bind", service)
+                elif mount["type"] != "tmpfs":
+                    record("mount-type", "fail", "Use a bind or tmpfs in place of Docker volume storage.", service)
+            for entry in spec.get("env_file", []):
+                if isinstance(entry, str):
+                    path_check(entry, "input", service)
+                elif entry.get("required") is not False:
+                    path_check(entry["path"], "input", service)
+            if networkless is None:
+                record("networkless", "unknown", "Cannot determine the host networking profile.")
+            elif networkless:
+                if spec.get("network_mode") not in ("host", "none") or spec.get("ports"):
+                    record("networkless", "fail", "Use host or none networking without published ports.", service)
+            else:
+                for key, link in spec.get("networks", {}).items():
+                    network = model.get("networks", {}).get(key) or {}
+                    if network.get("external") and network.get("name", key) == "docker-internal":
+                        aliases = (link or {}).get("aliases", [])
+                        if not any(f"{name}.docker.internal" in aliases
+                                   for name in (project, qualified(project, service))):
+                            record("shared-alias", "fail", "Set a stack or stack-service .docker.internal alias without repeating the project prefix.", service)
+        if phase != "monitor":
+            for section in ("configs", "secrets"):
+                for entry in model.get(section, {}).values():
+                    if "file" in entry:
+                        path_check(entry["file"], "input", None)
+
+        completed.update(("healthcheck", "volumes-from", "mount-type", "input-location",
+                          "input-available", "bind-location", "bind-available", "host-resource",
+                          "external-link", "shared-alias", "networkless"))
+
+    def runtime():
+        if not isinstance(inventory, list):
+            raise ValueError
+        for container in inventory:
+            labels = container["Config"]["Labels"] or {}
+            if labels.get(PREFIX + "project") != project:
+                if phase == "backup":
+                    raise ValueError
+                continue
+            service = labels.get(PREFIX + "service")
+            if not canonical(labels, final):
+                record("runtime-path", "fail", "Container deployment path differs from the canonical compose.yaml.", service)
+            declared = model["services"].get(service)
+            if declared is None:
+                record("runtime-service", "fail", "A project container has no matching Compose service.", service)
+            mounts = container["Mounts"]
+            if not isinstance(mounts, list):
+                raise ValueError
+            targets = set()
+            if declared is not None:
+                for section, prefix in (("configs", "/"), ("secrets", "/run/secrets/")):
+                    for entry in declared.get(section, []):
+                        target = entry.get("target") or entry["source"]
+                        targets.add(target if target.startswith("/") else prefix + target)
+                for bind in declared.get("volumes", []):
+                    if bind["type"] == "bind":
+                        targets.add(bind["target"])
+                        if not any(m["Type"] == "bind" and m["Destination"] == bind["target"]
+                                   and m["Source"] == bind["source"]
+                                   and m["RW"] is (not bind.get("read_only", False)) for m in mounts):
+                            record("runtime-bind", "fail", "A deployed bind differs in source, target or access mode.", service)
+            for mount in mounts:
+                if mount["Type"] == "bind":
+                    path_check(mount["Source"], "runtime", service)
+                    if declared is not None and mount["Destination"] not in targets:
+                        record("runtime-extra", "fail", "A deployed bind has no matching declaration.", service)
+                elif mount["Type"] != "tmpfs":
+                    record("runtime-type", "fail", "Container uses unsupported volume storage.", service)
+
+        completed.update(("runtime-service", "runtime-path", "runtime-type", "runtime-bind",
+                          "runtime-extra", "runtime-location", "runtime-available"))
+
+    for stage, evidence, evaluate in (("resolved", model, definitions), ("runtime", inventory, runtime)):
+        if phase and not any(r["stage"] == stage and phase in r["required_by"] for r in rules.values()):
+            continue
+        if evidence is not None and model is not None:
+            try:
+                evaluate()
+            except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError):
+                # Incomplete observations can never produce a passing check.
+                pass
+        seen = {r["check"] for r in rows}
+        for key, rule in rules.items():
+            if rule["stage"] == stage and key not in seen:
+                state = "pass" if key in completed else "unknown"
+                record(key, state, "" if state == "pass" else f"Missing or incomplete {stage} evidence.")
+    return rows
+
+
+def main():
+    if sys.argv[1] == "profile":
+        print(host_profile())
+        return 0
+    if sys.argv[1] == "links":
+        _, _, links, source, destination = sys.argv
+        for item in Path(links).read_bytes().split(b"\0")[:-1]:
+            path = Path(destination) / Path(os.fsdecode(item)).relative_to(source)
+            projected(path, Path(source), Path(destination))
+        return 0
+    phase, project, directory, model_path, *args = sys.argv[1:]
+    root = Path(directory)
+    model = json.loads(Path(model_path).read_bytes())
+    options = {}
+    if phase == "backup":
+        options["inventory"] = json.loads(Path(args[0]).read_bytes())
+    elif phase == "monitor":
+        options["active_model"] = model
+    elif phase in ("restore-stage", "restore-start"):
+        if Path(args[0]) != root:
+            options["destination"] = Path(args[0])
+        if phase == "restore-start":
+            options["networkless"] = args[1] == "networkless"
+    else:
+        raise ValueError
+    rows = inspect(model, project, root, phase=phase, **options)
+    for row in rows:
+        if row["status"] == "pass":
+            continue
+        detail = f'{row["rule"]} {project}/{row["service"] or "-"} | {row["message"]}'
+        if row["required_by"]:
+            print(detail, file=sys.stderr)
+        elif row["status"] == "fail":
+            print("WARN", detail)
+    if outcome(rows, {phase}) != "ready":
+        return 1
+    if phase == "monitor":
+        counts = {name: replicas(spec) for name, spec in model["services"].items()}
+        directory, files = deployment_paths(root)
+        data = dict(stack=project, services=counts, dir=directory, files=files)
+        Path(args[0]).write_text(json.dumps(data) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        sys.exit("Cannot inspect Compose evidence. Verify the toolkit installation and inputs.")

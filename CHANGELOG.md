@@ -2,6 +2,22 @@
 
 Each shell script has its own revision sequence. Compare the `Revision` in your copy's header with the newest entry for that path below. Dates use `YYYY-MM-DD`, with newer entries first.
 
+## 2026-12-19
+
+| Script | Revision | Change |
+| --- | --- | --- |
+| [`bin/docker-backup`](bin/docker-backup) | `r7` | Use shared definition and deployment checks under the configured root. Preserve cold recovery guards. |
+| [`bin/docker-cleanup`](bin/docker-cleanup) | `r2` | Discover protected projects under the validated stack root. |
+| [`bin/docker-kit`](bin/docker-kit) | `r7` | Dispatch installed inspection, update, doctor and uninstall. Retire both legacy validators. |
+| [`bin/docker-monitor`](bin/docker-monitor) | `r6` | Read host YAML and enforce the shared active-service predicates. |
+| [`bin/docker-restore`](bin/docker-restore) | `r3` | Validate staged and published models with shared checks and repeat pre-start safeguards. |
+| [`install.sh`](install.sh) | `r10` | Bootstrap one main snapshot and install private modules, standards data and public tools. |
+| [`tests/bootstrap-vm.sh`](tests/bootstrap-vm.sh) | `r9` | Exercise streamed lifecycle, provenance, integrity, interrupted publication and recovery. |
+| [`tests/cleanup-vm.sh`](tests/cleanup-vm.sh) | `r2` | Check protected paths relative to the selected root. |
+| [`tests/host-vm.sh`](tests/host-vm.sh) | `r5` | Check installed tools and Engine management under the new layout. |
+| [`tests/monitor-vm.sh`](tests/monitor-vm.sh) | `r3` | Use the consolidated settings and installed inspection paths. |
+| [`tests/validate-vm.sh`](tests/validate-vm.sh) | `r2` | Exercise inspection and operational gates against real projects. |
+
 ## 2026-12-16
 
 | Script | Revision | Change |
