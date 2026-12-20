@@ -15,6 +15,10 @@ Keep public commands in [bin](../../bin) and orchestration in Bash. Use packaged
 
 [Show](../show.md) lives in show.py. Both show and lint use projects.py for stack selection. Project inspection coordinates lint evidence and leaves authorization to operational consumers. Reuse the linter's event spans without evaluating house rules. Read selected variables through an inert Compose project in a private temporary directory. Probe presence separately from value and let Compose read service files on request. Keep interpolation separate from coloring and masking. Splice only supported source ranges. Preserve uncertain inputs and signal partial results. Avoid a second model comparison on the ordinary render path. Check equivalent native JSON in tests. Local runtime comparison has a separate short budget and cannot change preview content.
 
+## Stack preferences
+
+Keep [stack settings](../../standards/settings.md) separate from the host configuration reader used during bootstrap. settings.py reads bounded YAML events, reuses preview interpolation and snapshots effective lower layers. Apply recipe fragments in selection order before local settings. Preserve origin paths as arrays because selectors can contain periods. Waiver matching in waivers.py runs after checks and runtime comparison. Never import waiver decisions into operational gates. Discovery may opt out only with trusted, complete preferences. Cleanup must still protect ignored projects.
+
 ## Transaction boundaries
 
 Keep separate commands where failures demand different recovery.

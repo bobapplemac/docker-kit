@@ -1,5 +1,5 @@
 {
-  "schema": "docker-kit.lint/1",
+  "schema": "docker-kit.lint/2",
   "standard": "0.3.0-draft",
   "ruleset": "source-2",
   "scope": {
@@ -42,6 +42,7 @@
       "why": "An implicit latest hides the update choice.",
       "action": "Choose the intended version or digest. Explicit :latest is acceptable.",
       "snippet": "    image: registry.example.invalid:5000/team/proxy",
+      "disposition": "active",
       "reference": {
         "title": "Images and builds",
         "path": "standards/compose.md",
@@ -82,6 +83,7 @@
           "endColumn": 19
         }
       ],
+      "disposition": "active",
       "reference": {
         "title": "Service properties",
         "path": "standards/compose.md",
@@ -122,6 +124,7 @@
           "endColumn": 28
         }
       ],
+      "disposition": "active",
       "reference": {
         "title": "Service properties",
         "path": "standards/compose.md",
@@ -153,6 +156,7 @@
       "why": "Changing representation can change native resolution.",
       "action": "Check duplicates, pass-through names, empty values and interpolation before converting.",
       "snippet": "      - TZ=America/New_York",
+      "disposition": "active",
       "reference": {
         "title": "Configuration and secrets",
         "path": "standards/compose.md",
@@ -193,6 +197,7 @@
           "endColumn": 15
         }
       ],
+      "disposition": "active",
       "reference": {
         "title": "Service properties",
         "path": "standards/compose.md",
@@ -230,6 +235,7 @@
       "why": "Docker Kit makes the implicit TCP default visible.",
       "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
       "snippet": "      - \"127.0.0.1:8080:80\"",
+      "disposition": "active",
       "reference": {
         "title": "Networks, DNS and ports",
         "path": "standards/compose.md",
@@ -269,6 +275,7 @@
           "endColumn": 31
         }
       ],
+      "disposition": "active",
       "reference": {
         "title": "File organization and comments",
         "path": "standards/compose.md",
@@ -303,6 +310,7 @@
       "why": "Quoting can change YAML types and leading zeros.",
       "action": "Confirm the intended string and compare native resolution.",
       "snippet": "      TZ: UTC",
+      "disposition": "active",
       "reference": {
         "title": "Configuration and secrets",
         "path": "standards/compose.md",
@@ -343,6 +351,7 @@
           "endColumn": 11
         }
       ],
+      "disposition": "active",
       "reference": {
         "title": "Service properties",
         "path": "standards/compose.md",
@@ -378,6 +387,7 @@
       "why": "Docker Kit makes the implicit TCP default visible.",
       "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
       "snippet": "      - \"5432\"",
+      "disposition": "active",
       "reference": {
         "title": "Networks, DNS and ports",
         "path": "standards/compose.md",
@@ -393,5 +403,18 @@
     "info": 0,
     "waived": 0
   },
-  "exitCode": 0
+  "exitCode": 0,
+  "settings": {
+    "effective": {
+      "ignore": false,
+      "lint": {
+        "waivers": {}
+      }
+    },
+    "history": [],
+    "diagnostics": [],
+    "origins": [],
+    "valid": true
+  },
+  "waiversDisabled": false
 }

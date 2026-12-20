@@ -89,8 +89,6 @@ def inspect_request(args, source_report, terminal, identifier):
     if path is not None:
         args.file = str(path)
         review, data = source_report(args)
-        if args.stage == "source" and not args.override and root is None:
-            return data, terminal(review, data)
         return stack_report(review, data, root, path, source_report, terminal, identifier)
     return host_report(root, args, source_report, terminal, identifier)
 
@@ -110,8 +108,10 @@ def summarize(data, args):
     if len(rows) > 500:
         del rows[499:]
         note(data, "limit", "Too many diagnostics. Inspect a smaller scope.", result="failed")
+        rows[-1]["disposition"] = "active"
+    data["summary"]["waived"] = sum(r.get("disposition") == "waived" for r in rows)
     for key, severity in (("warnings", "warning"), ("errors", "error"), ("info", "info")):
-        data["summary"][key] = sum(r["severity"] == severity for r in rows)
+        data["summary"][key] = sum(r["severity"] == severity and r.get("disposition") != "waived" for r in rows)
     data["summary"]["unknown"] = sum(r["result"] == "unknown" for r in rows)
     results = {r["result"] for r in rows}
     focused = data.get("readiness", {}).get(args.operation)
@@ -129,6 +129,9 @@ def readiness_text(data, verbose):
         count = sum(op in r.get("blocks", []) and r["result"] == "deviation" for r in data["findings"])
         reason = f" ({count} blocker{'s' if count != 1 else ''})" if count else ""
         lines.append(f"    {label:22} {states[data['readiness'].get(op, 'unknown')]}{reason}")
+        for row in data["findings"]:
+            if op in row.get("blocks", ()) and row.get("disposition") == "waived":
+                lines.append("      " + (row["target"].get("service") or "Stack") + " · " + row["message"])
     if (data["readiness"]["backup"] == "blocked" and
             any(d["material"] for d in data.get("runtime", {}).get("differences", []))):
         lines.append("    Review drift before backup. --allow-drift covers DRIFT-01 only, never safety checks.")
@@ -237,6 +240,7 @@ def automatic_trust(args, installed):
 
 def inspect_models(reviews, data, path, root, identifier, inventory, inventory_error):
     import checks
+    from lint import service_key
     args = reviews[0].args
     installed = root is not None and path.parent.parent == root
     scope = data["scope"]
@@ -311,7 +315,7 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
             continue
         result = "unknown" if row["status"] == "unknown" else "deviation"
         note(data, row["check"], row["message"], stage=row["stage"], rule=row["rule"],
-             service=identifier(row["service"]) if row["service"] else None,
+             service=service_key(row["service"]) if row["service"] else None,
              result=result, required=row["required_by"],
              action="Recheck the affected prerequisite with fresh local evidence." if row["required_by"]
              else "Review the effective service definition before changing it.")
@@ -374,7 +378,23 @@ def stack_report(review, data, root, path, source_report, terminal, identifier,
         data.setdefault("limitations", [])
     if "readiness" in data and (not root or path.parent.parent != root or path.name != "compose.yaml"):
         data["readiness"] = dict.fromkeys(OPERATIONS, "not_applicable")
-    summarize(data, args)
+    if all(r.root and r.root.mapping for r in reviews) and not any(
+               r["result"] in ("failed", "invalid") and r["evidence"] == "source"
+               for r in data["findings"]):
+        import settings
+        import waivers
+        preferences = args
+        if data["coverage"]["native"] in ("skipped", "blocked", "failed"):
+            preferences = argparse.Namespace(**dict(vars(args), stage="skipped"))
+        state = settings.resolve(reviews, preferences)
+        waivers.apply(data, state, args)
+        summarize(data, args)
+        if args.waivers and state.clean:
+            return data, waivers.listing(state, args)
+        if (args.waive or args.unwaive) and state.clean and data["exitCode"] not in (1, 2):
+            args.saved = waivers.manage(reviews, data, state, args)
+    else:
+        summarize(data, args)
     return data, terminal(review, data)
 
 
@@ -425,7 +445,18 @@ def host_report(root, args, source_report, terminal, identifier):
              (f"{len(inventory)} container{'s' if len(inventory) != 1 else ''}" if inventory is not None else "inventory unavailable" if requested
               else "inventory not requested"), "", heading, "  " + "─" * (min(width, len(heading))-2)]
     mapping = {"ready_with_limitations": "!", "unknown": "?", "ready": "✓", "blocked": "✗", "not_applicable": "-"}
+    import settings
+    ignored = []
+    if args.no_waivers:
+        lines.insert(3, "  Saved waivers disabled for this inspection.")
     for project, path in projects.items():
+        exclusion = settings.discovery(path, args.stage == "source")
+        if exclusion:
+            members = [identifier(c["Name"].lstrip("/")) for c in inventory or []
+                       if labels(c).get(PREFIX+"project") == project]
+            ignored.append(dict(stack=project, origin=exclusion,
+                                containers=members if inventory is not None else None))
+            continue
         options = argparse.Namespace(**dict(vars(args), file=str(path)))
         review, data = source_report(options)
         data, text = stack_report(review, data, root, path, source_report, terminal, identifier, inventory, failure)
@@ -436,7 +467,7 @@ def host_report(root, args, source_report, terminal, identifier):
         if any(row["rule"] == "HEALTH-01" and row["severity"] == "warning" for row in data["findings"]):
             health += " !"
         drift = drift_text(data)
-        warnings = sum(row["severity"] == "warning" and row["rule"] not in ("DRIFT-01", "HEALTH-01")
+        warnings = sum(row.get("disposition") != "waived" and row["severity"] == "warning" and row["rule"] not in ("DRIFT-01", "HEALTH-01")
                        for row in data["findings"])
         status = ("Error" if data["summary"]["errors"] else
                   f"{warnings} warning{'s' if warnings != 1 else ''}" if warnings
@@ -450,12 +481,26 @@ def host_report(root, args, source_report, terminal, identifier):
             lines.append(f"  {project:22} {health:12} {status:13} {drift:7} {ready}")
         if args.verbose:
             details.append(text)
+        else:
+            if data["summary"]["waived"]:
+                lines.append(f"    {data['summary']['waived']} waived")
+            for row in data["findings"]:
+                if row.get("blocks") and row["result"] == "deviation":
+                    lines.append("    " + ", ".join(row["blocks"]) + " · " + row["message"])
     if not expanded:
         lines += ["", "  B Backup · R Restore · M Monitoring"]
     lines += ["", "  ✓ Ready or clear   ! Limited   ✗ Blocked",
               "  ? Unknown   - Not applicable", "  + Partial drift count   Health ! Warning",
               "", "  Run docker-kit lint <stack> for details."]
     accounted = {r["stack"] for r in reports if "runtime" in r}
+    if ignored:
+        lines += ["", "  Ignored stacks"]
+        for entry in ignored:
+            accounted.add(entry["stack"])
+            n = len(entry["containers"] or [])
+            count = f"{n} container{'s' if n != 1 else ''}" if inventory is not None else "inventory unavailable"
+            label = " · " + settings.origin(entry["origin"]) if args.verbose else ""
+            lines.append(f"  INFO  {entry['stack']} · {count}{label}")
     for item in inventory or []:
         project = labels(item).get(PREFIX+"project")
         if project in accounted:
@@ -481,8 +526,8 @@ def host_report(root, args, source_report, terminal, identifier):
     code = next((n for n in (2, 1, 3, 5, 4) if n in codes), 0)
     if code in (1, 2, 3):
         lines.append("  Host inspection incomplete.")
-    return dict(schema="docker-kit.host/1", strict=bool(args.strict), redacted=args.redact,
+    return dict(schema="docker-kit.host/2", strict=bool(args.strict), redacted=args.redact,
                 scope=dict(root=str(root), containers=len(inventory) if inventory is not None else None),
-                stacks=reports, unmanaged=other, selectionErrors=errors,
+                stacks=reports, waiversDisabled=args.no_waivers, ignored=ignored, unmanaged=other, selectionErrors=errors,
                 inventory="failed" if failure else "complete" if requested else "not_requested",
                 exitCode=code), "\n".join(lines) + ("\n\n" + "\n\n".join(details) if details else "")

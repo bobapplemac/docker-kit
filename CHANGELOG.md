@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r15 · 2026-12-20
+
+- Resolve [stack preferences](standards/settings.md) from host defaults, Compose extensions and optional local YAML. Explain origins with `docker-kit show --settings -v`.
+- Apply scoped lint waivers after prerequisite evaluation. List, bypass, create and withdraw exceptions. Report active and waived findings in lint and host JSON v2.
+- Respect trusted discovery exclusions in host inspection and monitoring. Keep ignored containers visible and preserve explicit management, cleanup protection and backup checks.
+
 ## r14 · 2026-12-19
 
 - Discover flat private Python modules during installation and update. Reconcile retired modules using protected evidence and authorize local replacements separately with `--replace-modified`. Refresh r13 once through the [bootstrap](docs/host.md#migrate-earlier-installations).

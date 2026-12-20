@@ -44,7 +44,7 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | Path | Purpose |
 |---|---|
 | `/usr/local/bin/docker-*` | Five commands, mode 0755 |
-| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses show.py, projects.py, native.py and the existing lint, config, runtime and checks modules. |
+| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses show.py, projects.py, native.py and shared inspection code. settings.py resolves stack preferences and waivers.py handles lint dispositions and interactive edits. |
 | `/usr/local/share/docker-kit/rules.json` | Installed machine-readable catalog |
 | `/usr/local/share/docker-kit/REVISION` | Installed revision for help and version reporting |
 | `/etc/docker-kit.yaml` | Optional operator settings |
@@ -53,7 +53,9 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
 
-Initial installation creates a commented reference. Missing, empty and commented YAML use built-in defaults. Set `stack_root: /srv/docker` to use a dedicated, existing root-owned directory instead of `/opt`. Use an absolute path with real directory components protected against group or other writes. Changing it moves no data. Protect the file with `chmod 600 /etc/docker-kit.yaml` **before** adding [monitor settings](monitor.md). If the YAML is absent on migration, the installer imports protected `/etc/docker-kit/monitor.json` and leaves the original intact. Review and archive that original separately to avoid a future reimport. Existing YAML stays operator-owned. If inaccessible, use an explicit source path with `lint --source` or run discovery as an authorized user.
+Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --settings` or lint on a stack for stack-schema diagnostics.
+
+Initial installation creates a commented reference. Missing, empty and commented YAML use built-in defaults. Set `stack_root: /srv/docker` to use a dedicated, existing root-owned directory instead of `/opt`. Use an absolute path with real directory components protected against group or other writes. Changing it moves no data. Protect the file with `chmod 600 /etc/docker-kit.yaml` **before** adding [monitor settings](monitor.md). If the YAML is absent on migration, the installer imports protected `/etc/docker-kit/monitor.json` and leaves the original intact. Review and archive that original separately to avoid a future reimport. Existing YAML stays operator-owned. If inaccessible, inspect as an authorized account. Even explicit source checks need readable preferences to apply exceptions.
 
 ## Update Docker Kit
 

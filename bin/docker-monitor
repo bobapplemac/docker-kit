@@ -518,7 +518,9 @@ run_updates() {
     if [[ -n $ids ]]; then
         mapfile -t containers <<< "$ids"
         timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
-            jq -ce 'map({container:(.Name | ltrimstr("/")), reference:.Config.Image, local_id:.Image,
+            jq -ce --rawfile ignored "$work/ignored" '($ignored | split("\n") | map(select(length > 0))) as $skip |
+                map(select((.Config.Labels["com.docker.compose.project"] // "") as $name |
+                    ($skip | index($name)) == null) | {container:(.Name | ltrimstr("/")), reference:.Config.Image, local_id:.Image,
                 stack:(.Config.Labels["com.docker.compose.project"] // ""),
                 service:(.Config.Labels["com.docker.compose.service"] // ""),
                 deployed_manifest:(.ImageManifestDescriptor.digest // ""),
@@ -526,6 +528,8 @@ run_updates() {
                 > "$work/deployed.json" 2>/dev/null ||
             die 'Docker container inspection failed. Any previous cache was retained.'
         jq -r '[.[].local_id] | unique[]' "$work/deployed.json" > "$work/ids"
+    fi
+    if [[ -s $work/ids ]]; then
         mapfile -t images < "$work/ids"
         timeout -k 1 8 docker --host unix:///var/run/docker.sock image inspect "${images[@]}" 2>/dev/null |
             jq -ce 'map({key:.Id,value:{os:.Os,architecture:.Architecture,variant:.Variant,digests:(.RepoDigests // [])}}) | from_entries' \
@@ -647,6 +651,9 @@ run_updates() {
     return "$failed"
 }
 
+# Only trusted definitions can opt out of automatic discovery.
+timeout -k 1 30 /usr/bin/python3 -I -B "$lib/settings.py" "$stack_root" > "$work/ignored" ||
+    die 'Cannot establish stack discovery preferences.'
 if [[ $mode == updates ]]; then
     run_updates
     exit
@@ -693,6 +700,10 @@ while IFS= read -r stack; do
         issue "$stack" 'missing regular compose.yaml'
         continue
     fi
+    if grep -Fxq -- "$stack" "$work/ignored" &&
+        ! jq -e --arg stack "$stack" '(.expected_stacks // []) | index($stack) != null' "$work/config.json" >/dev/null; then
+        continue
+    fi
     # Render Compose without registry access and discard errors that may contain secrets.
     if ! timeout -k 1 8 /usr/bin/python3 -I -B "$lib/native.py" monitor "$dir" "$work" 2>/dev/null; then
         issue "$stack" 'cannot render compose.yaml'
@@ -730,8 +741,8 @@ fi
 
 if [[ $mode == health ]]; then
     # shellcheck disable=SC2016
-    write_state "$expected" jq -n --slurpfile previous "$work/previous.json" --slurpfile models "$work/models" '
-        ($previous[0] + [$models[].stack]) | unique
+    write_state "$expected" jq -n --rawfile ignored "$work/ignored" --slurpfile previous "$work/previous.json" --slurpfile models "$work/models" '
+        ($previous[0] + [$models[].stack]) - ($ignored | split("\n")) | unique
     ' || die 'Could not publish the health expectations.'
 fi
 

@@ -48,7 +48,7 @@ class Lint(unittest.TestCase):
     def report(self, source, *args, status=0):
         data = json.loads(self.run_cli(source, "--json", *args, status=status))
         self.assertEqual(data["exitCode"], status)
-        self.assertEqual(data["schema"], "docker-kit.lint/1")
+        self.assertEqual(data["schema"], "docker-kit.lint/2")
         self.assertEqual(len(data["findings"]), sum(data["summary"].values()))
         return data
 

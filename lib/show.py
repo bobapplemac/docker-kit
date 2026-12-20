@@ -385,6 +385,8 @@ def interpolate(value, values, observe, level=0):
 def mask_scalar(path, original, value):
     import lint
     fields = path[2:] if path[:1] == ("services",) else path
+    if path[:3] == ("x-docker-kit", "lint", "waivers") and value not in ("false", "true"):
+        return "<redacted>"
     sensitive = any(lint.CREDENTIAL.search(k) or k in ("command", "entrypoint", "test", "script", "content")
                     for k in fields)
     if sensitive or "\n" in value or re.search(r"(?i)[?&](auth\w*|pwd|sig|key|token)=", value):
@@ -572,6 +574,7 @@ def show_args():
                     description="Preview a trusted Compose recipe. Output may contain credentials.")
     parser.add_argument("file", nargs="?", metavar="STACK|PATH")
     parser.add_argument("--verbose", "-v", action="store_true", help="Explain inputs on stderr")
+    parser.add_argument("--settings", action="store_true", help="Show effective Docker Kit settings and origins")
     parser.add_argument("--expand", action="store_true", help="Include reviewed service environment files")
     parser.add_argument("--no-runtime", action="store_true", help="Skip local Engine comparison")
     parser.add_argument("--env-file", help="Select an interpolation file instead of local .env")
@@ -584,6 +587,8 @@ def show_args():
     colors.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.set_defaults(stage="source", format="text", host=False, color="auto", redact=False)
     args = parser.parse_args()
+    if args.settings and args.expand:
+        parser.error("conflicting views")
     args.color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
         and os.getenv("TERM", "dumb") not in ("", "dumb") and "NO_COLOR" not in os.environ)
     return args
@@ -618,6 +623,9 @@ def show():
     for index, doc in enumerate(docs):
         if doc.file == "<withheld>":
             doc.file = f"<source {index+1}>"
+    if args.settings:
+        import settings
+        return settings.display(docs, args)
     args.layers = [doc.file for doc in docs[1:]]
     issues = set()
     # Sequence items can share a path. Only scalar replacements in the

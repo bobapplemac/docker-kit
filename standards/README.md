@@ -17,6 +17,6 @@ Beacon and Ledger use isolated project networks and loopback listeners for stand
 
 ## Reading the catalog
 
-All 59 original IDs remain. The rules table describes source coverage only. Partial entries enumerate implemented source subchecks. Invariants describe behavior of the inspector. Outside means no source verdict. The inspection table independently records resolved and runtime checks, severity and mandatory operation phases. A failed warning can block a specific operation. Absence of mandatory evidence cannot mean success. Do not infer a pass for planned checks or invent an exception format. Metadata, selectors and waivers await a dedicated workshop.
+All 59 original IDs remain. The rules table describes source coverage only. Partial entries enumerate implemented source subchecks. Invariants describe behavior of the inspector. Outside means no source verdict. The inspection table independently records resolved and runtime checks, severity and mandatory operation phases. A failed warning can block a specific operation. Absence of mandatory evidence cannot mean success. Do not infer a pass for planned checks or invent an exception format. See [stack preferences](settings.md) for exact selectors, precedence and local overrides.
 
 DRIFT-01 and HEALTH-01 group runtime and lifecycle diagnostics. The diagnostics table lists their subchecks independently of the original 59 rule identifiers.

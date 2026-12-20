@@ -21,6 +21,8 @@ DEFAULT_ROOT = "/opt"
 REFERENCE = """# Docker Kit host settings. Missing or commented settings use built-in defaults.
 # Use an existing absolute directory owned by root. Changing it moves no data.
 # stack_root: /opt
+# defaults:
+#   ignore: false
 #
 # Keep credentials private. Before enabling monitor settings, chmod 600 this file.
 # monitor:
@@ -43,6 +45,26 @@ REFERENCE = """# Docker Kit host settings. Missing or commented settings use bui
 
 
 class Strict(yaml.SafeLoader):
+    def construct_document(self, node):
+        # Settings consumes original events. Do not run PyYAML's implicit
+        # date and boolean conversions on the stack defaults subtree.
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if key.value == "defaults":
+                    for scalar in self.scalars(value):
+                        scalar.tag = "tag:yaml.org,2002:str"
+        return super().construct_document(node)
+
+    def scalars(self, node):
+        if isinstance(node, yaml.ScalarNode):
+            yield node
+        elif isinstance(node, yaml.MappingNode):
+            for _, child in node.value:
+                yield from self.scalars(child)
+        else:
+            for child in node.value:
+                yield from self.scalars(child)
+
     def construct_mapping(self, node, deep=False):
         names = [key.value for key, _ in node.value]
         if any(not isinstance(k, str) for k in names) or len(set(names)) != len(names):
@@ -188,8 +210,8 @@ def load():
         data, public = {}, False
     else:
         data, public = read(HOST)
-    if set(data) - {"stack_root", "monitor"}:
-        raise ValueError("Unknown host configuration key. Supported keys are stack_root and monitor.")
+    if set(data) - {"stack_root", "monitor", "defaults"}:
+        raise ValueError("Unknown host configuration key. Supported keys are stack_root, defaults and monitor.")
     monitor = data.get("monitor", {})
     if not isinstance(monitor, dict) or set(monitor) - {"health", "updates"}:
         raise ValueError("Invalid monitor section in /etc/docker-kit.yaml.")

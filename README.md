@@ -40,6 +40,8 @@ Docker Kit · Compose Linter
     Monitoring             ✓ Ready
 ```
 
+Use [stack preferences](standards/settings.md) to keep recipe choices separate from local ones. Inspect origins with `docker-kit show --settings -v`. List exceptions with `docker-kit lint --waivers`, try a run with `--no-waivers` or manage local choices interactively with `--waive` and `--unwaive`.
+
 Run `docker-kit lint --source --strict --json compose.yaml` for deterministic offline feedback. Use `docker-kit lint ledger --for backup` to investigate a particular operation. Each utility verifies fresh evidence when it runs. A green report cannot predict a future mount failure or guarantee destination capacity.
 
 ## Author and operate

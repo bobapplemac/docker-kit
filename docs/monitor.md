@@ -10,6 +10,8 @@ Install with the [Quick Start](../README.md#quick-start) or run directly from a 
 sudo docker-monitor status
 ```
 
+Trusted [ignored stacks](../standards/settings.md) drop out of automatic health discovery, remembered expectations on the next health run and new update scans. An explicit `health.expected_stacks` selection still requests health checks. Review pusher filters when retiring a project. A pusher that explicitly requires a missing service or container still reports a missing target. An empty selection remains DOWN. The outdated view uses the last saved scan. Invalid or untrusted preferences never remove a stack from inspection.
+
 Health and status use the shared Compose model checks in [checks.py](checks.md). Validation warnings appear in the local report and do not affect service health or Kuma status. Use [lint](lint.md) to review stack layout and storage.
 
 ## Expected services

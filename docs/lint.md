@@ -8,6 +8,7 @@ Use `docker-kit lint` after installation or `./bin/docker-kit lint` from a trust
 docker-kit lint [STACK|PATH | --host] [--source | --resolved | --runtime]
                 [--project NAME] [--profile NAME ...] [--override FILE ...]
                 [--env-file FILE] [--for backup|restore|monitor]
+                [--waive | --unwaive | --waivers | --no-waivers]
                 [-v] [-s] [--plain] [--format text|json | -j]
                 [--redact | --unredacted]
 ```
@@ -18,13 +19,30 @@ docker-kit lint [STACK|PATH | --host] [--source | --resolved | --runtime]
 | `docker-kit lint .` | Current directory only. Select interactively among ambiguous bases, otherwise specify the file. |
 | `docker-kit lint nextcloud` | Named stack under the configured root even if a local directory has that name |
 | `docker-kit lint ./nextcloud` | Explicit local directory. Absolute paths work too. Bare .yaml and .yml select files. |
-| `docker-kit lint --source -sj compose.yaml` | Deterministic offline authoring. No Docker, .env or deployment access. A bare stack or --host needs host settings for discovery. |
+| `docker-kit lint --source -sj compose.yaml` | Deterministic offline authoring. Reads stack preferences without Docker, .env or runtime access. A bare stack or --host needs host settings for discovery. |
 | `docker-kit lint --resolved --profile admin --override prod.yaml ./web` | Trusted Compose resolution, active profile and explicit layer |
 | `docker-kit lint --runtime nextcloud` | Also require local container inventory, including stopped containers |
 | `docker-kit lint --host -v --redact` | Summary and annotated stack reports. Use -j for structured inventory. |
 | `docker-kit lint nextcloud --for backup` | Focus the exit decision on backup prerequisites. Restore and monitor are also supported. |
 
 Recognize exactly compose.yaml, compose.yml, docker-compose.yaml and docker-compose.yml. Operations require one compose.yaml and accept one conventional compose.override.yaml, compose.override.yml, docker-compose.override.yaml or docker-compose.override.yml alongside it. They use the base first. Resolve ambiguous inputs before relying on readiness. `--project` is an expectation, never a native -p override. No arbitrary checkout-directory identity requirement.
+
+## Intentional exceptions
+
+Read the [selector and inheritance guide](../standards/settings.md) before broadening an exception. Use `--waivers` for effective exceptions and enforcement grouped by source. Text listings include explanations by default. Use `--redact` to conceal them or `-v` for history. JSON always returns the full lint report. `--no-waivers` restores all applicable findings for one inspection. Strict mode ignores waived warnings. With `--for backup`, a storage refusal still wins over strict mode even when the convention is waived.
+
+```sh
+docker-kit lint nextcloud --waive
+docker-kit lint nextcloud --waivers -v
+docker-kit lint nextcloud --unwaive
+docker-kit lint nextcloud --no-waivers -sj
+```
+
+The two editing commands require an individual stack and interactive input, output and error streams. In a checkout use `--source` for literal settings without deployment resolution. Pick numbers such as `1,3-5`. Review the exact scope, including future matching warnings. Accept the suggested text, edit it (Ctrl-U clears the suggestion), or use N for boolean true. For interpolated reasons edit manually. Empty selection cancels. Save defaults to No. A successful save reruns inspection.
+
+Withdrawal removes a local preference if ordinary inheritance enforces the rule. Otherwise it writes false, including when a broader subcheck would suppress the warning again. Review any more specific exceptions left in effect. The editor only changes `.docker-kit.yaml`. Use a regular single-link file owned by the invoking user without group or other writes. Keep other editors idle. The command takes an advisory directory lock, rechecks input bytes and local identity, and publishes by atomic replacement. An unrelated writer ignoring locks can still race a rename. Use simple two-space block mappings and one-line scalar entries. Complex mappings, extended attributes or inheritance directives can require manual edits. Recheck with `show --settings -v` before retrying.
+
+A trusted `ignore: true` stack appears separately in host inventory and contributes no aggregate readiness. Its containers are counted once. Invalid settings and untrusted paths cannot cause exclusion. Inspect a stack directly to see its findings. Source-only selection reads only the named base and explicit overrides for checks. Automatic discovery accounts for a conventional override when deciding exclusions.
 
 ## Evidence boundaries
 
@@ -68,7 +86,7 @@ Coverage excludes image filesystem and registry changes, arbitrary engine defaul
 
 For example, a service using another container's network namespace can be healthy while its network comparison is unavailable. This alone leaves backup eligible. A missing source for a required bind still blocks backup. A pure source report omits operational readiness.
 
-Human reports group findings by purpose, preserving source order within each group. Use compact output to find the first issue and `--verbose` to understand it. The rule ID, line and column refer to the authored file. A clean result means the selected **source** checks completed with no findings. An absent environment, bind source or Docker image is outside source-only scope. Review changes, rerun lint and use native Compose with trusted inputs before deployment. Lint never rewrites a file. A lint report, success code or future waiver cannot authorize backup, restoration, setup, cleanup, monitoring or repair.
+Human reports group findings by purpose, preserving source order within each group. Use compact output to find the first issue and `--verbose` to understand it. The rule ID, line and column refer to the authored file. A clean result means the selected **source** checks completed with no findings. An absent environment, bind source or Docker image is outside source-only scope. Review changes, rerun lint and use native Compose with trusted inputs before deployment. Ordinary lint is read-only. A lint report, success code or waiver cannot authorize backup, restoration, setup, cleanup, monitoring or repair.
 
 [Clean output](../tests/fixtures/lint/beacon.txt) · [Multi-service input](../tests/fixtures/lint/gateway/compose.yaml) · [Compact](../tests/fixtures/lint/gateway/compact.txt) · [Verbose](../tests/fixtures/lint/gateway/verbose.txt) · [JSON](../tests/fixtures/lint/gateway/report.json)
 
@@ -106,7 +124,7 @@ A shell can capture both the status and the complete document. Use a caller-owne
 ```sh
 rc=0
 ./bin/docker-kit lint --source --strict --json ./compose.yaml > "$scratch/lint.json" || rc=$?
-jq -e --argjson rc "$rc" '.schema == "docker-kit.lint/1" and .exitCode == $rc' "$scratch/lint.json" || exit 2
+jq -e --argjson rc "$rc" '.schema == "docker-kit.lint/2" and .exitCode == $rc' "$scratch/lint.json" || exit 2
 exit "$rc"
 ```
 
@@ -114,15 +132,18 @@ Valid invocations emit one UTF-8 report on stdout, including failed input reads.
 
 ### JSON contract
 
-- `schema` is docker-kit.lint/1. `standard` identifies the workshop baseline and `ruleset` the selected subset, source-2. `scope` records template stage, logical input basename, nullable expectedProject and declaredProject (literal name when known, withheld for unsafe identifiers). Top-level `strict` records exit policy. `redacted` records presentation. `coverage.source` is complete, partial, blocked by invalid input, or failed. Explicit source lint leaves native and runtime not_requested. Integrated reports add coverage, scope, prerequisites, readiness and available runtime facts. Host JSON uses docker-kit.host/1 with stack reports, unmanaged workload inventory and selection errors.
-- Version 1 retains the readiness string map. Values are `ready`, `ready_with_limitations`, `blocked`, `unknown` and `not_applicable`. Integrated reports include `limitations` with service, container, comparison check, reason and affected operations. See `findings[].blocks` for individual operation attribution and `prerequisites` for mandatory evidence. Supplementary gaps use DRIFT-01/coverage and `comparison`. They can make `coverage.runtime` partial without a failed prerequisite or uncertain health.
+- `schema` is docker-kit.lint/2. `standard` identifies the workshop baseline and `ruleset` the selected subset, source-2. `scope` records template stage, logical input basename, nullable expectedProject and declaredProject (literal name when known, withheld for unsafe identifiers). Top-level `strict` records exit policy. `redacted` records presentation. `coverage.source` is complete, partial, blocked by invalid input, or failed. Explicit source lint leaves native and runtime not_requested. Integrated reports add coverage, scope, prerequisites, readiness and available runtime facts. Host JSON uses docker-kit.host/2 with stack reports, unmanaged workload inventory and selection errors.
+- Version 2 retains the readiness string map. Values are `ready`, `ready_with_limitations`, `blocked`, `unknown` and `not_applicable`. Integrated reports include `limitations` with service, container, comparison check, reason and affected operations. See `findings[].blocks` for individual operation attribution and `prerequisites` for mandatory evidence. Supplementary gaps use DRIFT-01/coverage and `comparison`. They can make `coverage.runtime` partial without a failed prerequisite or uncertain health.
 - Findings with a catalog rule include `reference` with title, repository-relative path, anchor and GitHub URL. Installed URLs use the public receipt commit if its catalog digest matches. Checkouts and missing provenance use main. Links are generated offline. Verbose text displays the corresponding section title.
 - The JSON coverage key `native` still denotes Resolved. The runtime object retains `containers`, `changes` (distinct categories) and `health` (now the aggregate status in a one-element list). It adds per-container `inventory`, per-service `services`, `differences` and `differenceCount`. The count includes both material differences and independent path, service and bind discrepancies listed in findings. Only entries with `material: true` in differences represent ordinary configuration drift. Use coverage to qualify counts.
 - Runtime diagnostics use DRIFT-01 and HEALTH-01 from the [catalog](../standards/rules.json). Restart, hostname, container_name and environment retain their check names. Replica discrepancies replace the earlier missing check. Operational checks retain their own identifiers.
-- `findings` follows source order, unlocated last, then domain, rule, subcheck and semantic target for ties. Each entry has a domain (source, inspection or standard), nullable rule, stable check, raw result, severity, evidence, target, location, optional related spans, message, observed, expected, why, action and snippet. An unavailable detail is null. Result deviation means warning, invalid or failed means error, unknown has null severity. Missing evidence limits only the affected check. A warning may have an ambiguous target.
+- `findings` follows source order, unlocated last, then domain, rule, subcheck and semantic target for ties. Each entry has a domain (source, inspection, settings, standard or an evidence stage), nullable rule, stable check, raw result, severity, evidence, target, location, optional related spans, message, observed, expected, why, action and snippet. An unavailable detail is null. Result deviation means warning, invalid or failed means error, unknown has null severity. Missing evidence limits only the affected check. A warning may have an ambiguous target.
 - Stable identity within a caller-selected project combines domain, rule, check, evidence and target. Targets use service and property where relevant. Known items use a key or port tuple rather than a list index. Ambiguous targets are marked. Do not persist permissions based on ambiguous targets, line numbers or human wording.
 - Positions use one-based Unicode code points and an exclusive end. Quotes count. Ignore an initial BOM. A CRLF pair counts as one line break. Related positions identify the original declaration, ordering reference, earlier separator boundary or first short port style. Only locations refer to source coordinates. Sanitized excerpts can differ in length.
-- `summary` includes errors, warnings, unknown, info and waived, with zeroes. Waived is reserved. Informational findings are neutral. `exitCode` matches the process status. Source reports omit timestamps and absolute input paths. Host inventory includes the configured root. There is no waiver, metadata validation or setup implementation in this release.
+- `summary` includes errors, warnings, unknown, info and waived, with zeroes. Warnings count active warnings only. Waived counts individual suppressed deviations. Informational findings are neutral. `exitCode` matches the process status. Source reports omit timestamps and absolute input paths. Host inventory includes the configured root. Setup remains outside this contract.
+
+- Version 2 adds `disposition` (active or waived) to findings. A matched `waiver` records selector, value and origin even for enforcement or temporary bypass. `waiversDisabled` records the CLI bypass. Filter on disposition before counting active findings. Read `blocks` and `prerequisites` independently.
+- `settings` includes effective values, origins, history with path arrays, resolution diagnostics and validity when the source mapping can be inspected. For invalid or incomplete settings, treat values as partial evidence only. Read the diagnostics. Redaction masks free-text explanations. Missing settings evidence never authorizes suppression. Host `ignored` contains stack names, origins and container names or null if inventory was unavailable.
 
 ### Scope and limits
 

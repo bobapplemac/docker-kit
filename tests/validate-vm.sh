@@ -66,7 +66,7 @@ inspect() {
 cp -- "$stack/compose.yaml" "$stack/config.txt" "$stack/secret.txt" "$work/"
 mkdir "$work/data"
 "$kit" lint --resolved "$work/compose.yaml" --project "${stack##*/}" --format json |
-    jq -e '.coverage.native == "complete" and .schema == "docker-kit.lint/1"' >/dev/null
+    jq -e '.coverage.native == "complete" and .schema == "docker-kit.lint/2"' >/dev/null
 rmdir "$work/data"
 ln -s /etc "$work/data"
 "$kit" lint --resolved "$work/compose.yaml" --project "${stack##*/}" --format json |

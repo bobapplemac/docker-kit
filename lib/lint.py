@@ -1,9 +1,9 @@
 # File:        lib/lint.py
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Description: Read-only Docker Kit diagnostics and source inspection.
+# Description: Docker Kit diagnostics and source inspection.
 # SPDX-License-Identifier: 0BSD
-"""Read-only Docker Kit diagnostics and source inspection."""
+"""Docker Kit diagnostics and source inspection."""
 import argparse
 from bisect import bisect_right
 from functools import cache
@@ -64,6 +64,12 @@ def arguments():
     parser.add_argument("--redact", dest="redact", action="append_const", const=True, help="Conceal likely credentials (best effort)")
     parser.add_argument("--unredacted", dest="redact", action="append_const", const=False,
                         help="Include actual source excerpts. May disclose secrets even in JSON or pipes.")
+    management = parser.add_mutually_exclusive_group()
+    for flag, description in (("waive", "Select warnings to waive locally"),
+                              ("unwaive", "Restore local enforcement interactively"),
+                              ("waivers", "List effective waiver preferences"),
+                              ("no-waivers", "Temporarily disable saved waivers")):
+        management.add_argument("--" + flag, action="store_true", help=description)
     args = parser.parse_args()
     for key in ("project", "format", "redact"):
         values = getattr(args, key) or [None]
@@ -79,10 +85,15 @@ def arguments():
             len(args.override) > 8 or len(args.profile) > 32 or
             any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*|\*", p) for p in args.profile)):
         parser.error("conflicting inspection options")
+    if args.waive or args.unwaive or args.waivers:
+        if args.host or args.operation or (not args.waivers and
+                (args.format == "json" or not all(s.isatty() for s in (sys.stdin, sys.stdout, sys.stderr)))):
+            parser.error("use one stack and an interactive terminal")
+        args.file = args.file or "."
     if args.stage is None and (args.env_file or args.profile or args.override):
         args.stage = "resolved"
     if args.redact is None:
-        args.redact = not args.verbose
+        args.redact = not args.verbose and (not args.waivers or args.format == "json")
     return args
 
 
@@ -95,6 +106,10 @@ def excerpt(text):
 def safe(text):
     """Escape controls, including terminal escapes and Unicode direction overrides."""
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+def service_key(value):
+    return value if re.fullmatch(r"[A-Za-z0-9._-]{1,256}", value) else "<withheld>"
 
 
 def identifier(value):
@@ -296,7 +311,7 @@ class Review:
         severity = {"deviation": "warning", "unknown": None, "invalid": "error", "failed": "error"}[result]
         target = {}
         if service is not None:
-            target["service"] = identifier(service)
+            target["service"] = service_key(service)
             if target["service"] == "<withheld>":
                 target["ambiguous"] = True
         if prop:
@@ -817,7 +832,7 @@ def report(review):
         coverage, code = "partial", 3
     else:
         coverage, code = "complete", 4 if counts["warnings"] and review.args.strict else 0
-    return dict(schema="docker-kit.lint/1", standard=POLICY["standard"], ruleset=POLICY["ruleset"],
+    return dict(schema="docker-kit.lint/2", standard=POLICY["standard"], ruleset=POLICY["ruleset"],
                 scope=dict(stage="template", files=[review.file], expectedProject=review.args.project,
                            declaredProject=review.project), strict=bool(review.args.strict),
                 coverage=dict(source=coverage, native="not_requested", runtime="not_requested"),
@@ -864,7 +879,7 @@ def redacted_lines(review):
                 visit(k, opaque=k.opaque)
                 name = k.value or ""
                 sensitive = key != "services" and (
-                    CREDENTIAL.search(name) or name in ("command", "entrypoint", "test", "script", "content")
+                    CREDENTIAL.search(name) or name in ("waivers", "command", "entrypoint", "test", "script", "content")
                 )
                 visit(v, name, opaque or k.opaque or sensitive)
         elif node.children:
@@ -990,13 +1005,19 @@ def terminal(review, data):
     layers = ["Source"] + [names[stage] for stage in ("native", "runtime") if data["coverage"][stage] in ("complete", "partial")]
     header = ([paint(review.project, 1)] if review.project else []) + [review.file, " + ".join(layers)]
     lines = [title, "", "  " + " · ".join(header), ""]
-    if not data["findings"]:
+    active = [r for r in data["findings"] if r.get("disposition") != "waived"]
+    waived = data["summary"]["waived"]
+    if data.get("waiversDisabled"):
+        lines.append("  Saved waivers disabled for this inspection.")
+    if waived and not active:
+        lines.append("  " + paint("✓ No active findings", 32) + paint(f" · {waived} waived", 2))
+    elif not data["findings"]:
         lines.append("  " + paint("✓ No findings." if layers == ["Source"] else "✓ No findings", 32))
     groups = {title: [] for title in ("Configuration and inspection errors", "Standards", "Health",
                                       "Configuration drift", "Operational restrictions", "Inspection limitations",
                                       "Inspection notes")}
     widths = [0] * 4
-    for row in data["findings"]:
+    for row in active:
         loc = row["location"]
         line, col = (str(loc["line"]), str(loc["column"])) if loc else ("-", "")
         label, tint = {"warning": ("WARN", 33), "error": ("ERROR", 31), None: ("UNKNOWN", 36), "info": ("INFO", 36)}[row["severity"]]
@@ -1016,7 +1037,7 @@ def terminal(review, data):
         for line, col, label, code, tint, row in rows:
             loc = row["location"]
             pos = line + (":" + col if col else "")
-            if loc and len(data["scope"]["files"]) > 1:
+            if loc and (row["domain"] == "settings" or len(data["scope"]["files"]) > 1):
                 pos = loc["file"] + ":" + pos
             blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
             subject = row["target"].get("service") if not loc else None
@@ -1026,7 +1047,7 @@ def terminal(review, data):
                 evidence = ["      Expected   " + excerpt(row["expected"]), "      Observed   " + excerpt(row["observed"])]
             if not verbose:
                 coord = (line.rjust(lw) + ":" + col.ljust(cw)) if col else " " * (lw + cw + 1)
-                if loc and len(data["scope"]["files"]) > 1:
+                if loc and (row["domain"] == "settings" or len(data["scope"]["files"]) > 1):
                     coord = pos
                 message = description + blocked
                 if row["result"] == "failed":
@@ -1041,7 +1062,7 @@ def terminal(review, data):
             if row.get("comparison"):
                 lines.append("      Comparison  " + row["comparison"].replace("-", " ").replace("_", " "))
             lines.extend(evidence)
-            lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc else [])
+            lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc and row["domain"] != "settings" else [])
             if loc:
                 lines.append("")
             if row["check"].endswith("-order"):
@@ -1055,6 +1076,9 @@ def terminal(review, data):
             if ref := reference(row):
                 lines.append("      Docker Kit Compose Standards · " + ref["title"])
             lines.append("")
+    if waived and verbose:
+        import waivers
+        lines.extend(waivers.details(data))
     if "runtime" in data:
         from projects import runtime_text
         if data["findings"] and lines[-1]:
@@ -1065,7 +1089,7 @@ def terminal(review, data):
         if not lines[-1]:
             lines.pop()
         lines.append(readiness_text(data, verbose))
-    if not data["findings"]:
+    if not active:
         return "\n".join(lines)
     if lines[-1]:
         lines.append("")
@@ -1074,6 +1098,8 @@ def terminal(review, data):
         n = data["summary"][key]
         if n or key == "errors":
             counts.append(f"{n} {key.removesuffix('s') if n == 1 else key}")
+    if waived:
+        counts.append(paint(f"{waived} waived", 2))
     if data["coverage"]["source"] != "complete":
         counts.append("Source inspection incomplete.")
     for layer in ("native", "runtime"):
@@ -1149,9 +1175,14 @@ def main():
     from projects import inspect_request
     args = arguments()
     data, output = inspect_request(args, source_report, terminal, identifier)
+    if getattr(args, "saved", False):
+        args.waive = args.unwaive = False
+        data, output = inspect_request(args, source_report, terminal, identifier)
     if args.format == "json":
         for report_data in data.get("stacks", [data]):
+            report_data.setdefault("waiversDisabled", args.no_waivers)
             for row in report_data["findings"]:
+                row.setdefault("disposition", "active")
                 if ref := reference(row):
                     row["reference"] = ref
         output = json.dumps(data, ensure_ascii=False, indent=2)
@@ -1160,8 +1191,11 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["lint"] = sys.modules[__name__]
     try:
         sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Cancelled.")
     except Exception:
         # Third-party exceptions can carry source values or hostile filenames.
         sys.stderr.write("docker-kit lint: inspection failed unexpectedly.\n")

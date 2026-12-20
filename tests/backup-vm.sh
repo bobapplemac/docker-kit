@@ -230,8 +230,8 @@ chmod +x "$docker_wrapper" "$tar_wrapper"
 export loss
 for loss in stop waived remount signal; do
     if [[ $loss == waived ]]; then
-        # Synthetic extension only. No metadata schema is assumed.
-        printf '\nx-docker-kit: {lint: {waivers: [{rule: STOR-03, reason: "Fixture"}]}}\n' >> "$stack/compose.yaml"
+        # An actual waiver must not change recovery.
+        printf '\nx-docker-kit: {lint: {waivers: {STOR-03: "Fixture"}}}\n' >> "$stack/compose.yaml"
     fi
     mount --bind "$work/backing" "$work/external"
     [[ $work/external -ef $work/backing ]]

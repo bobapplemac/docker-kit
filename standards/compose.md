@@ -116,7 +116,7 @@ Direct host resources such as `/etc/localtime` and required devices need deliber
 
 ## External data and backups
 
-Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns without requesting or recording acknowledgement of that exclusion. Docker Kit warns about the exclusion without asking for acknowledgement. Arrange separate protection. Required storage evidence still applies. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
+Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns without requesting or recording acknowledgement of that exclusion. Arrange separate protection. Required storage evidence still applies. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
 
 Verify storage identity before startup. A directory can remain after its filesystem disappears. Declare required mounts to backup and restore. Consider an existing canary file on the expected filesystem, mounted alongside the application data.
 
@@ -164,5 +164,7 @@ Related rules · LOG-01
 ## Validation and deliberate exceptions
 
 Review source first, then local inputs and native `docker compose config --quiet` in a trusted deployment. After deployment inspect `docker compose ps --all` and verify the application. Preserve the original working definition while investigating differences. A change to intended configuration can affect recoverability even when old containers remain healthy. Resolve or explain exceptions. Acknowledging drift never authorizes unsafe storage. No waiver can establish a missing operational prerequisite.
+
+Put optional [stack preferences](settings.md) at the top level under `x-docker-kit`. Use `.docker-kit.yaml` beside the primary file for deployment-specific exceptions. Run `docker-kit lint --no-waivers` to review the full set of applicable warnings.
 
 The [catalog](rules.json) distinguishes implementation coverage from editorial guidance. See [tested recipes](README.md) for complete examples.

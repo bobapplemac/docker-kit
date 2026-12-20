@@ -120,6 +120,7 @@ class Selection(unittest.TestCase):
         item = {"Name": "/helper", "Config": {"Labels": {}}, "HostConfig": {"RestartPolicy": {"Name": "no"}}}
         args = argparse.Namespace(file=None, host=True, stage="runtime", format="json", operation=None,
                                   override=[], profile=[], env_file=None, project=None,
+                                  waive=False, unwaive=False, waivers=False, no_waivers=False,
                                   redact=True, strict=False, verbose=False, plain=True)
         with patch.object(native, "inventory", return_value=[item]), patch.object(
                 native, "resolve", side_effect=native.Failure("trust", "Unsafe input.", "unknown")):
@@ -132,6 +133,7 @@ class Selection(unittest.TestCase):
     def test_source_directory_identity(self):
         args = argparse.Namespace(file=None, host=True, stage="source", format="json", operation=None,
                                   override=[], profile=[], env_file=None, project=None,
+                                  waive=False, unwaive=False, waivers=False, no_waivers=False,
                                   redact=True, strict=False, verbose=False, plain=True)
         root = self.stack/"managed"
         (root/"other").mkdir(parents=True)
@@ -177,6 +179,7 @@ class Selection(unittest.TestCase):
         self.write(BASE, path)
         args = argparse.Namespace(file="demo", host=False, stage="runtime", format="text", operation="backup",
                                   override=[], profile=[], env_file=None, project=None,
+                                  waive=False, unwaive=False, waivers=False, no_waivers=False,
                                   redact=True, strict=False, verbose=True, plain=True)
         labels = {checks.PREFIX + k: v for k, v in {
             "service": "demo", "project": "demo", "container-number": "1",

@@ -40,6 +40,7 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 | Fresh Debian | `sudo tests/bootstrap-vm.sh --disposable-vm` | Checkout and streamed bootstrap, interruption recovery, local edits, exact repair and removal |
 | Fresh clone for each profile or adoption scenario | `sudo tests/host-vm.sh --disposable-vm regular` | Repeatability and service state. Repeat separately with the other scenarios in [host-vm.sh](../../tests/host-vm.sh). |
 | Compose plugin and working namespace isolation | `KIT_NATIVE_TESTS=1 python3 -B -m unittest discover -s tests` | Real interpolation and controlled input selection |
+| Idle regular Engine without running containers or monitor history, installed host file, local busybox:1.37 and unused /srv/kit-settings-proof | `sudo tests/settings-vm.sh --disposable-vm` | Custom discovery root, ignored inventory, explicit archive, blocked storage, drift and monitoring |
 | Regular Engine and local test images | `sudo tests/validate-vm.sh --disposable-vm` | Inventory, coverage and phase decisions |
 | Regular Engine, docker-internal and local busybox:1.37 | `sudo tests/consistency-vm.sh --disposable-vm` | Overrides across consumers, drift refusal and consent, external storage exclusion, original IDs and restored settings |
 | Regular Engine, local busybox:1.37 and unused /opt/kit-drift-test | `sudo tests/drift-vm.sh --disposable-vm` | Deleted command and entrypoint, default refusal, consent and original container identity |

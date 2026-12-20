@@ -13,6 +13,12 @@ docker-kit show --expand --no-runtime
 docker-kit show --color=always | less -R
 ```
 
+## Inspect Docker Kit settings
+
+Run `docker-kit show --settings` to see authored effective [stack preferences](../standards/settings.md) in YAML. Origin comments identify the winning source. Withdrawn selectors can appear as comments alone. With no preferences the result is `{}`. Add `-v` for built-ins on stdout and the declaration history on stderr. Use `--plain` for undecorated YAML, `--redact` to mask explanation text throughout, or `lint --json` for a structured assessment. No Engine comparison runs in this view. `--expand` belongs only to Compose preview.
+
+Use the same file selection and deployment environment as preview. An invalid setting returns 1, an inspection failure 2 and incomplete inputs 3. Correct bad selectors reported alongside partial output. A missing value cannot be replaced by a guessed waiver. Ordinary Compose preview remains independent of local preferences.
+
 ## Selection and inputs
 
 No selection or `.` means this directory only. A bare name uses [stack_root](host.md). Use `./nextcloud` for a local directory, an absolute path for another directory or a YAML filename for a file. Choose among ambiguous conventional definitions interactively or pass an explicit filename. There is no host fallback.

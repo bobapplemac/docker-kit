@@ -2,15 +2,9 @@
 
 Each step needs separate authorization. The command examples and policy sketches here describe future interfaces. For current behavior see the [operator guides](../../README.md) and [architecture](architecture.md).
 
-## Settings preview
+## Delivered through E
 
-The [read-only Compose preview](../show.md) shipped in r13. After E, `docker-kit show --settings [--verbose]` should annotate effective settings with their winning source and optionally show inheritance, resets and withdrawals.
-
-## E · Metadata and waivers
-
-Hold a design workshop before implementing schema or merge behavior. In descending precedence use explicit CLI arguments, stack-local `.docker-kit.yaml`, tracked Compose `x-docker-kit`, host `/etc/docker-kit.yaml` and built-in defaults. Keep `.env` for Compose. Keep local YAML out of Git by default and include both local files in ordinary stack backups.
-
-Track provenance through overrides, deletion of inherited entries, resets to defaults, collection clearing and withdrawal of individual waivers. Keep recipe waivers in the extension and deployment waivers local. Default automated acknowledgement to local scope. Target exceptions precisely, including justified health check exceptions. Waivers must never bypass operational checks. Review versioning, selectors, interpolation, secrets, setup, scripts, storage, monitoring and editing together before settling syntax.
+[Stack preferences](../../standards/settings.md), effective settings preview, discovery exclusions and local waiver management shipped in r15. Extend the shared schema only when its consumer is approved. Keep the same three YAML locations, provenance and typed inheritance. Use service keys for future service references.
 
 ## F · Runtime evidence
 
@@ -74,4 +68,4 @@ Any subsequent upgrade tool needs separate approval. Start with mutable-tag pull
 
 **J** introduces explicit initial setup, local values, reviewed reconciliation and checks against actual stack state. Keep hand-authored stacks valid. Test native initialization behavior on disposable mounts before relying on it. Never automatically run unreviewed extension commands.
 
-**K** may add bounded sanitized export and narrowly authorized waiver edits with a snippet fallback. Avoid a general configuration writer or embedded AI dependency.
+**K** may add bounded sanitized export. Avoid a general configuration writer or embedded AI dependency.

@@ -1,0 +1,468 @@
+# File:        lib/settings.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Typed stack preferences and discovery exclusions.
+# SPDX-License-Identifier: 0BSD
+"""Resolve authored preferences independently of operational checks."""
+import argparse
+import copy
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import yaml
+import config
+import lint
+import native
+import show
+
+LOCAL = ".docker-kit.yaml"
+BUILTIN = {"ignore": False, "lint": {"waivers": {}}}
+LAYERS = ("builtin", "host", "recipe", "local", "cli")
+SELECTOR = re.compile(r"([A-Z]+-\d+)(?:/([a-z0-9-]+))?(?:@([a-zA-Z0-9_.-]+))?")
+
+
+def selector_error(name):
+    match = SELECTOR.fullmatch(name)
+    if len(name) > 320 or not match or len(match[3] or "") > 256:
+        return "Use RULE[/subcheck][@service] with an exact service key."
+    rule, check, _ = match.groups()
+    catalog = lint.POLICY
+    if rule not in catalog["rules"] and rule not in catalog["diagnostics"]:
+        return "Unknown waiver rule. Check the rule catalog."
+    if check:
+        known = set(catalog["rules"].get(rule, {}).get("checks", ()))
+        known.update(catalog["diagnostics"].get(rule, ()))
+        known.update(k for k, v in catalog["inspection"].items() if v["rule"] == rule)
+        if rule == "ID-02":
+            known.update(("expectation", "directory-name"))
+        if check not in known:
+            return f"Unknown {rule} subcheck. Check verbose lint output."
+
+
+def origin(entry):
+    return entry["file"] + (f":{entry['line']}" if entry.get("line") else "")
+
+
+def describe(value):
+    # JSON double quotes are YAML-safe. Escape nonprintable characters alone
+    # so non-BMP characters never turn into pairs of surrogate code points.
+    text = json.dumps(value, ensure_ascii=False)
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+class Settings:
+    """Keep snapshots per lower layer. Recipe fragments share one priority."""
+    def __init__(self, defaults=BUILTIN):
+        self.values = copy.deepcopy(defaults)
+        self.origins = {}
+        self.history = []
+        self.problems = []
+        self.snapshots = {}
+        self.inputs = {}
+        self.identity = None
+        self.entries = 0
+        self.local = None
+        self.env = None
+        self.variables = {}
+        self.trusted = True
+
+    def problem(self, message, node=None, result="invalid"):
+        mark = node.event.start_mark if node else None
+        self.problems.append(dict(file=self.file, line=mark.line+1 if mark else None,
+                                  column=mark.column+1 if mark else None, result=result, message=message))
+
+    def merge(self, layer, mapping, locations=None):
+        index = LAYERS.index(layer)
+        for lower in LAYERS[:index]:
+            if lower not in self.snapshots:
+                self.snapshots[lower] = copy.deepcopy((self.values, self.origins))
+
+        def apply(dest, patch, path):
+            for key, value in patch.items():
+                here = (*path, key)
+                entry = dict(source=layer, file=getattr(self, "file", layer),
+                             **(locations or {}).get(here, {}))
+                if isinstance(value, dict) and "inherit" not in value:
+                    if value:
+                        apply(dest.setdefault(key, {}), value, here)
+                        continue
+                    dest.setdefault(key, {})
+                    if not dest[key] or here == ("lint",):
+                        self.origins[here] = entry
+                    self.history.append(dict(path=list(here), **entry, value={}))
+                    continue
+                if isinstance(value, dict):
+                    for old in list(self.origins):
+                        if old[:len(here)] == here:
+                            del self.origins[old]
+                    target = value["inherit"]
+                    tree, sources = self.snapshots[target]
+                    for part in here:
+                        tree = tree.get(part) if isinstance(tree, dict) else None
+                    entry.update(inherit=target, withdrawn=tree is None)
+                    if tree is None:
+                        dest.pop(key, None)
+                    else:
+                        dest[key] = copy.deepcopy(tree)
+                    for old, winner in sources.items():
+                        if old[:len(here)] == here:
+                            self.origins[old] = winner
+                    entry["selected"] = sources.get(here, {"source": "builtin", "file": "builtin"})
+                else:
+                    dest[key] = value
+                self.origins[here] = entry
+                self.history.append(dict(path=list(here), **entry, value=copy.deepcopy(dest.get(key))))
+        apply(self.values, mapping, ())
+
+    def decode(self, node, path=()):
+        """Use authored YAML events. Only true and false spell booleans."""
+        if node.opaque or node.event.anchor:
+            self.problem("Use explicit configuration without tags, aliases or anchors.", node)
+            return
+        if node.mapping:
+            if "inherit" in node.fields():
+                target = node.fields()["inherit"]
+                if (not path or len(node.children) != 2 or target.opaque or target.event.anchor or
+                        target.value not in LAYERS[:LAYERS.index(self.layer)] or
+                        any(k.opaque or k.event.anchor for k, _ in node.pairs())):
+                    self.problem("Use inherit alone with a lower layer (builtin, host or recipe).", node)
+                    return
+                return {"inherit": target.value}
+            choices = {(): ("ignore", "lint"), ("lint",): ("waivers",)}.get(path)
+            if choices is None and path != ("lint", "waivers"):
+                self.problem("Expected a scalar or a single inheritance directive.", node)
+                return
+            result = {}
+            seen = set()
+            for k, v in node.pairs():
+                self.entries += 1
+                if self.entries > 1024:
+                    raise lint.Limit
+                key = k.value
+                if not key or k.opaque or k.event.anchor or key in seen:
+                    self.problem("Duplicate or unsupported configuration key.", k)
+                    continue
+                seen.add(key)
+                if choices:
+                    if key not in choices:
+                        hint = difflib.get_close_matches(key, choices, n=1)
+                        self.problem("Unknown setting. " + ("Did you mean " + hint[0] + "?" if hint
+                                     else "Use " + " or ".join(choices) + "."), k)
+                        continue
+                elif error := selector_error(key):
+                    self.problem(error, k, "deviation")
+                    continue
+                here = (*path, key)
+                mark = k.event.start_mark
+                self.locations[here] = dict(line=mark.line+1, column=mark.column+1)
+                child = self.decode(v, here)
+                if child is not None:
+                    result[key] = child
+            return result
+        value = node.value
+        plain = not getattr(node.event, "style", None)
+        if value is None or plain and value.lower() in ("null", "", "~"):
+            self.problem("Supply a value. Lists and null cannot reset settings.", node)
+        elif path == ("ignore",) or len(path) == 3:
+            if plain and value in ("true", "false", "True", "False", "TRUE", "FALSE"):
+                return value.lower() == "true"
+            if path == ("ignore",):
+                self.problem("Use a literal boolean true or false for ignore.", node)
+            elif plain and re.fullmatch(r"[-+]?(?:[0-9_.]+(?:[eE][-+]?\d+)?|0[xob][\da-fA-F_]+|\.(?:inf|nan))", value, re.I):
+                self.problem("Quote numeric waiver explanations.", node)
+            else:
+                if "$" in value and self.layer != "host":
+                    value = self.interpolate(node, path)
+                    if value is None:
+                        return
+                if not value.strip() or len(value) > 2048:
+                    self.problem("Use true, false or a nonempty explanation up to 2048 characters.", node)
+                else:
+                    return value
+        else:
+            self.problem("Expected a settings mapping.", node)
+
+    def interpolate(self, node, path):
+        if len(node.value) > 4096 or node.value.count("$") > 64:
+            raise lint.Limit
+        names = set(filter(None, re.findall(r"\$\$|\$\{?([a-zA-Z_]\w*)", node.value, re.ASCII)))
+        if names and self.env is None:
+            self.problem("Deployment inputs unavailable. Inspect trusted settings with Compose.", node, "unknown")
+            return
+        missing = []
+        def observe(key, kind):
+            if kind == show.MISSING:
+                missing.append(key)
+            self.locations[path].setdefault("variables", []).append(dict(
+                name=key, source="missing" if kind == show.MISSING else
+                "default" if kind == show.DEFAULT else self.env))
+        try:
+            parts = show.bounded(show.interpolate(node.value, self.variables, observe))
+            result = "".join(v for v, _ in parts).replace("$$", "$")
+        except (show.Partial, lint.Limit):
+            self.problem("Check the interpolation expression.", node)
+            return
+        if missing:
+            self.problem("Missing deployment input: " + ", ".join(sorted(set(missing))), node, "unknown")
+            return
+        return result
+
+    def apply(self, layer, file, node):
+        self.layer, self.file, self.locations = layer, file, {}
+        patch = self.decode(node)
+        if patch:
+            self.merge(layer, patch, self.locations)
+
+    @property
+    def valid(self):
+        return all(p["result"] in ("info", "deviation") for p in self.problems)
+
+    @property
+    def clean(self):
+        return all(p["result"] == "info" for p in self.problems)
+
+    @property
+    def ignored(self):
+        return self.trusted and self.clean and self.values["ignore"]
+
+    @property
+    def waivers(self):
+        return self.values["lint"]["waivers"]
+
+    def winner(self, path):
+        while path:
+            if path in self.origins:
+                return self.origins[path]
+            path = path[:-1]
+        return {"source": "builtin", "file": "builtin"}
+
+    def report(self, redact):
+        report = copy.deepcopy(dict(effective=self.values, history=self.history, diagnostics=self.problems,
+                                    origins=[dict(path=list(k), **v) for k, v in self.origins.items()],
+                                    valid=self.valid))
+        if redact:
+            def mask(value):
+                if isinstance(value, dict):
+                    return {k: mask(v) for k, v in value.items()}
+                return "<redacted>" if isinstance(value, str) else value
+            report["effective"] = mask(report["effective"])
+            for row in report["history"]:
+                row["value"] = mask(row["value"])
+        return report
+
+
+def document(raw, file):
+    review = lint.Review(argparse.Namespace(file=file))
+    root = review.parse(raw.decode("utf-8-sig"))
+    if review.findings:
+        raise ValueError
+    return root
+
+
+def declarations(node):
+    """Inspect explicit mapping keys, including inline YAML merge operands."""
+    if node.mapping:
+        for key, value in node.pairs():
+            if key.value == "<<":
+                yield from declarations(value)
+            else:
+                yield key.value, value
+    elif node.value is None:
+        for item in node.children:
+            yield from declarations(item)
+
+
+def resolve(docs, args, *, replacement=None):
+    state = Settings()
+    base = Path(docs[0].args.file).parent
+    local = base/LOCAL
+    layers = []
+    try:
+        state.file = str(config.HOST)
+        state.inputs[config.HOST] = None
+        if show.present(config.HOST):
+            config.read(config.HOST)
+            raw = lint.read_source(config.HOST)
+            state.inputs[config.HOST] = raw
+            host = document(raw, state.file)
+            if host and "defaults" in host.fields():
+                layers.append(("host", state.file, host.fields()["defaults"]))
+        state.trusted = base.resolve() == base and native.trusted(base, directory=True)
+        for doc in docs:
+            state.file = doc.file
+            path = Path(doc.args.file)
+            state.inputs[path] = getattr(doc, "raw", None)
+            state.trusted &= path.resolve() == path and native.trusted(path)
+            if not doc.root or not doc.root.mapping or doc.root.opaque:
+                state.trusted = False
+                if doc.root and doc.root.opaque:
+                    state.problem("Cannot identify the top-level settings mapping.", result="unknown")
+                continue
+            fields = doc.root.fields()
+            if "<<" in fields or any(k.opaque for k, _ in doc.root.pairs()):
+                state.problem("Cannot establish inherited top-level settings. Declare x-docker-kit explicitly.",
+                              doc.root, "unknown")
+            if "x-docker-kit" in fields:
+                layers.append(("recipe", doc.file, fields["x-docker-kit"]))
+            if any(k.value == "x-docker-kit" for name, template in fields.items()
+                   if name.startswith("x-") and name != "x-docker-kit"
+                   for k, _, key in show.walk(template) if key):
+                state.problem("Do not nest x-docker-kit inside extension templates.", doc.root)
+            services = fields.get("services")
+            if services and services.mapping:
+                for _, service in declarations(services):
+                    for key, value in declarations(service):
+                        if key == "x-docker-kit":
+                            state.problem("Move x-docker-kit to the document root.", value)
+        state.file = LOCAL
+        if replacement is not None or show.present(local):
+            if replacement is None and (not native.trusted(local) or local.lstat().st_nlink != 1):
+                raise OSError
+            raw = replacement if replacement is not None else lint.read_source(local)
+            state.inputs[local] = raw
+            if replacement is None:
+                state.identity = local.lstat()
+            state.local = document(raw, LOCAL)
+            if state.local:
+                layers.append(("local", LOCAL, state.local))
+        else:
+            state.inputs[local] = None
+    except yaml.YAMLError as exc:
+        state.problem("Invalid configuration YAML. Check indentation.", result="invalid")
+        if mark := getattr(exc, "problem_mark", None):
+            state.problems[-1].update(line=mark.line+1, column=mark.column+1)
+    except (ValueError, show.Invalid, UnicodeError, RecursionError):
+        state.problem("Check configuration syntax and use one plain YAML mapping.")
+    except (OSError, lint.Limit):
+        state.problem("Cannot safely read settings. Check ownership, permissions and file type.", result="failed")
+    names = set()
+    for layer, file, root in layers:
+        state.file = file
+        try:
+            for node, _, key in show.walk(root):
+                if not key and layer != "host":
+                    names.update(filter(None, re.findall(r"\$\$|\$\{?([a-zA-Z_]\w*)", node.value or "", re.ASCII)))
+        except show.Invalid:
+            state.problem("Use simple configuration keys and valid Unicode strings.", root)
+            return state
+    if names and state.trusted and args.stage not in ("source", "skipped"):
+        try:
+            env = native.selected_environment(base, args, state.inputs)
+            project = next((d.root.fields()["name"] for d in reversed(docs)
+                            if d.root and "name" in d.root.fields()), None)
+            name = project.value if project else None
+            if name and not re.fullmatch("[a-z0-9][a-z0-9_-]*", name):
+                name = None
+            raw = state.inputs[env]
+            if (names.intersection({"HOME", "DOCKER_CONFIG", "PATH", "LC_ALL"}) or
+                    re.search(rb"\$\{?(?:HOME|DOCKER_CONFIG|PATH|LC_ALL)\b", raw or b"") or
+                    not name and ("COMPOSE_PROJECT_NAME" in names or b"COMPOSE_PROJECT_NAME" in (raw or b""))):
+                raise show.Partial
+            if raw or names.intersection({"COMPOSE_PROJECT_NAME", "PWD"}):
+                state.variables, _ = native.preview_values(base, name, raw, names, {})
+            state.env = lint.safe(env.name)
+            conflicts = sorted(k for k in names if k in os.environ and
+                               os.environ[k].replace("$", "$$") != state.variables.get(k))
+            if conflicts:
+                state.file = state.env
+                state.problem("Different shell inputs ignored: " + ", ".join(conflicts), result="info")
+        except (native.Failure, show.Partial, OSError, ValueError, KeyError):
+            pass
+    for layer, file, root in layers:
+        try:
+            state.apply(layer, file, root)
+        except lint.Limit:
+            state.problem("Settings limit reached. Reduce entries or expression size.", root, "failed")
+            break
+    return state
+
+
+def history(state, redact):
+    lines = []
+    for item in state.report(redact)["history"]:
+        value = describe(item["value"])
+        if "inherit" in item:
+            value = "inherit " + item["inherit"] + " → " + ("absent" if item["withdrawn"] else value)
+        var = ", ".join(v["name"] + " from " + v["source"] for v in item.get("variables", ()))
+        lines.append(f"  {'.'.join(item['path'])} · {origin(item)} · {value}" + (f" ({var})" if var else ""))
+    return lines
+
+
+def display(docs, args):
+    args.stage = "settings"
+    state = resolve(docs, args)
+    print("⚠ Best-effort redaction. Review before sharing." if args.redact else
+          "⚠ Unredacted output. Use --redact before sharing.", file=sys.stderr)
+    if args.verbose:
+        print("Docker Kit · Configuration History", *history(state, args.redact), sep="\n", file=sys.stderr)
+    results = set()
+    for issue in state.problems:
+        print(origin(issue), issue["message"], file=sys.stderr)
+        results.add(issue["result"])
+    if not state.valid:
+        print("Cannot establish effective settings. Correct the declarations first.", file=sys.stderr)
+        return 2 if "failed" in results else 1 if "invalid" in results else 3
+    if not state.history and state.clean:
+        print("No authored stack settings. Built-in defaults apply.", file=sys.stderr)
+    lines = []
+    def paint(text, code):
+        return show.colorize(text, code, args.color)
+
+    authored = {tuple(h["path"][:i]) for h in state.history for i in range(1, len(h["path"])+1)}
+
+    def emit(mapping, path=()):
+        for key, value in mapping.items():
+            here = (*path, key)
+            if not args.verbose and here not in authored:
+                continue
+            entry = state.winner(here)
+            label = origin(entry)
+            if "inherit" in entry:
+                label += " → " + entry["inherit"]
+                if not isinstance(value, dict):
+                    label += " (" + origin(entry["selected"]) + ")"
+            prefix = "  "*len(path) + paint(key, "36") + ":"
+            if isinstance(value, dict) and value and (args.verbose or any(
+                    tuple(h["path"][:len(here)]) == here and len(h["path"]) > len(here)
+                    for h in state.history)):
+                lines.append(prefix + (paint("  # " + label, "2") if here in state.origins else ""))
+                emit(value, here)
+            else:
+                lines.append(prefix + " " + describe({} if isinstance(value, dict) else value) + paint("  # " + label, "2"))
+    emit(state.report(args.redact)["effective"])
+    for path, entry in state.origins.items():
+        if entry.get("withdrawn"):
+            lines.append(paint("# " + ".".join(path) + " withdrawn at " + origin(entry) +
+                               " → " + entry["inherit"], "2"))
+    print("\n".join(lines) or "{}")
+    return 0 if state.clean else 3
+
+
+def discovery(path, source=False):
+    """Only a complete, trusted preference can exclude an automatic target."""
+    try:
+        base = path.parent
+        extra = native.conventional(base, native.OVERRIDES)
+        if len(extra) > 1 or native.conventional(base, native.BASES) != [path]:
+            return
+        docs = [show.read_document(p) for p in [path, *extra]]
+        state = resolve(docs, argparse.Namespace(stage="source" if source else "discovery", env_file=None))
+        if state.ignored:
+            return state.winner(("ignore",))
+    except (OSError, ValueError, lint.Limit, show.Invalid, RecursionError):
+        return
+
+
+if __name__ == "__main__":
+    # docker-monitor consumes local, verified directory names only.
+    root = Path(sys.argv[1])
+    for path in sorted(root.glob("*/compose.yaml")):
+        if re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", path.parent.name) and discovery(path):
+            print(path.parent.name)

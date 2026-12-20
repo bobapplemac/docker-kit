@@ -234,7 +234,9 @@ mv "$source_lib/renamed.py" "$source_lib/successor.py"
 rm "$source_lib"/{obsolete,edited,missing}.py
 printf 'value = 2\n' > "$source_lib/extra.py"
 printf '# future\n' >> "$source_lib/native.py"
-printf 'r15\n' > "$work/docker-kit-main/REVISION"
+revision=$(<REVISION)
+future="r$((${revision#r} + 1))"
+printf '%s\n' "$future" > "$work/docker-kit-main/REVISION"
 snapshot
 docker-kit update --check --json | jq -e '
     .retired_components == ["lib/edited.py","lib/missing.py","lib/obsolete.py","lib/renamed.py"]
@@ -256,7 +258,7 @@ grep -Fx '# local' "$lib/edited.py"
 docker-kit update --yes --replace-modified
 for module in obsolete renamed missing edited; do [[ ! -e $lib/$module.py ]]; done
 for module in extra successor native; do cmp "$lib/$module.py" "$source_lib/$module.py"; done
-jq -e '.revision == "r15" and (.components | has("lib/successor.py") and has("lib/extra.py")
+jq -e --arg future "$future" '.revision == $future and (.components | has("lib/successor.py") and has("lib/extra.py")
     and (has("lib/renamed.py")|not) and (has("lib/edited.py")|not))' "$state/installed.json"
 cmp "$state/installed.json" "$state/tools/integrity.json"
 jq -r '.components | to_entries[] | select(.key | startswith("lib/")) |
