@@ -1,0 +1,19 @@
+name: nextcloud
+
+services:
+  nextcloud:
+    build:
+      context: ./build
+      args: {VERSION: "${VERSION:-31}"}
+    image: local/cloud:$TAG
+    hostname: "${DOCKER_HOSTNAME}-cloud"
+
+    volumes:
+      - ./app:/var/www/html
+      - "${STORAGE:-/mnt/cloud}:/mnt/data"
+
+
+  nextcloud-worker:
+    profiles: [jobs]
+    image: local/cloud:$TAG
+    command: ["/bin/sh", "-c", "echo $$USER"]

@@ -36,6 +36,13 @@ YAML
     "${lint[@]}" --json | jq -e '.readiness.backup == "ready" and .runtime.differenceCount == 0'
     sed -i "/^    $key:/d" compose.yaml
     echo "Removed $key"
+    "$kit/docker-kit" show -v >"$work/saved" 2>"$work/drift"
+    cmp compose.yaml "$work/saved"
+    grep -F 'Running deployment differs' "$work/drift"
+    grep -F "app · $key ·" "$work/drift"
+    "$kit/docker-kit" show --no-runtime >"$work/offline" 2>"$work/no-drift"
+    cmp "$work/saved" "$work/offline"
+    if grep -Eq 'Running deployment|3600' "$work/no-drift" || grep -Fq 3600 "$work/drift"; then exit 1; fi
     rc=0
     "${lint[@]}" --strict --json > "$work/report" || rc=$?
     [[ $rc == 5 ]]

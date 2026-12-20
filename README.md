@@ -18,7 +18,8 @@ Upgrading from the older per-script installation? Run the bootstrap once with `b
 
 | Utility | Common use |
 |---|---|
-| [docker-kit](docs/lint.md) | Run `docker-kit lint` inside a stack or outside one for the host overview. Inspect toolkit and Engine with `sudo docker-kit doctor --check`. |
+| [docker-kit show](docs/show.md) | Run `docker-kit show` in a trusted stack to read the recipe with local values. Output includes credentials by default, even in pipes. Use `--redact` and review before sharing. |
+| [docker-kit lint](docs/lint.md) | Run `docker-kit lint` inside a stack or outside one for the host overview. Inspect toolkit and Engine with `sudo docker-kit doctor --check`. |
 | [docker-backup](docs/backup-restore.md) | Preview `sudo docker-backup ledger --dry-run`. Ordinary backups stop and resume the original running containers. |
 | [docker-restore](docs/backup-restore.md) | Review `sudo docker-restore ARCHIVE.tar.gz --list` before restoring a trusted archive into a new directory. |
 | [docker-monitor](docs/monitor.md) | Check `sudo docker-monitor status` or review cached image updates with `sudo docker-monitor outdated`. |

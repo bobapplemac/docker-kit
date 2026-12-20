@@ -1,0 +1,13 @@
+name: netbird
+
+services:
+  netbird:
+    image: netbirdio/netbird:${TAG}
+    command: ["run", "--token", "${ACCESS_TOKEN}"]
+
+    env_file:
+      - ./proxy.env
+      - ./local.env
+    environment:
+      TZ: "$TZ"
+    labels: {role: "proxy", zone: "${ZONE:-west}"}

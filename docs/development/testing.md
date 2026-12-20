@@ -12,6 +12,8 @@ git diff --check
 
 Expect successful exits. Investigate skipped tests separately. Recovery fixtures substitute inventory and simulate changes between starts. Keep intentional deviations in [fixtures](../../tests/fixtures) and working examples in [standards](../../standards/examples). Run `bin/docker-kit lint --source --strict --json FILE` on each example and review the findings. Require zero exit status. Review redaction before sharing any report.
 
+Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_show.py -v` with a local Compose plugin and usable isolated network namespaces. Compare native models under the same directory, interpolation file and all profiles for both the original sources and a plain preview. Use synthetic inputs only. Test redirected, terminal and redacted output separately. In a disposable VM verify that removed overrides warn on stderr without changing the saved preview, then repeat with `--no-runtime`.
+
 ## Integration
 
 Use disposable Debian 13 systemd guests with snapshots. The VM scripts can install packages, change host networking, stop services and remove resources. Run only in the intended isolated guest. Do not use a live host or share its Docker socket. Start each independent scenario from the specified baseline. Check script preconditions, image tags and registry access before the run.

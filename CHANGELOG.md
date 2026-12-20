@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r13 · 2026-12-19
+
+- Add `docker-kit show` for read-only source previews with deployment interpolation, limited override consolidation and optional service environment expansion.
+- Keep credentials visible by default with a disclosure notice. Add best-effort redaction, terminal highlighting, input attribution and a bounded running-deployment drift warning.
+- Cover native model equivalence, partial previews, installed execution and runtime separation with synthetic fixtures and disposable guest tests.
+
 ## r12 · 2026-12-19
 
 - Compare removed execution and identity overrides with image defaults and generated Docker values. Preserve mandatory backup checks and require separate consent for confirmed material drift.

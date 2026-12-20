@@ -72,6 +72,7 @@ Usage:
   docker-kit install [--tools-only | --with-engine | --engine-only] [ENGINE OPTIONS]
   ./install.sh --uninstall [--dry-run] [--purge] [--yes]
   docker-kit update [--check [--json] | --yes]
+  docker-kit show [STACK | PATH] [--plain] [--redact] [--expand] [--no-runtime] [--verbose]
   docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json]
   docker-kit doctor [--check | --json | --repair [--yes]]
   docker-kit uninstall [--dry-run] [--purge] [--yes]
@@ -210,7 +211,7 @@ case $operation in
     --help|-h|help) usage; exit 0 ;;
     update|doctor|uninstall) shift; maintenance "$operation" "$@"; exit ;;
     install) shift; install_kit "$@"; exit ;;
-    lint)
+    lint|show)
         shift
         if [[ $source_script == "$entry" ]]; then
             exec {read_lock}</var/lib
@@ -220,8 +221,10 @@ case $operation in
         else
             library=${source_script%/*}/../lib
         fi
-        [[ -f $library/lint.py && -x /usr/bin/python3 ]] || die 'Missing lint prerequisites. Rerun install.sh.'
-        exec /usr/bin/python3 -I -B "$library/lint.py" "$@" ;;
+        module=lint
+        if [[ $operation == show ]]; then module=inspection; fi
+        [[ -f $library/$module.py && -x /usr/bin/python3 ]] || die 'Missing inspection prerequisites. Rerun install.sh.'
+        exec /usr/bin/python3 -I -B "$library/$module.py" "$@" ;;
     engine)
         shift
         operation=${1:-help}

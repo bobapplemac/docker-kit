@@ -1,0 +1,12 @@
+name: litellm
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:${VERSION:-main-latest}
+    restart: unless-stopped
+
+    environment:
+      DATABASE_URL: "postgresql://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:5432/${DB_NAME}"
+      LITELLM_MASTER_KEY: "${MASTER_KEY:?Supply a local key}"
+      LOG_LEVEL: "${LOG_LEVEL:-${LEVEL:-INFO}}"
+      INSTANCE: "${DOCKER_HOSTNAME}-proxy"

@@ -38,7 +38,7 @@ Run the current bootstrap once with `--tools-only` to migrate a per-script insta
 | Path | Purpose |
 |---|---|
 | `/usr/local/bin/docker-*` | Five commands, mode 0755 |
-| `/usr/local/lib/docker-kit/*.py` | Interpreter-invoked Python implementation, mode 0644 |
+| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses inspection.py, native.py and the existing lint, config, runtime and checks modules. |
 | `/usr/local/share/docker-kit/rules.json` | Installed machine-readable catalog |
 | `/usr/local/share/docker-kit/REVISION` | Installed revision for help and version reporting |
 | `/etc/docker-kit.yaml` | Optional operator settings |

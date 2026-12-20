@@ -71,7 +71,7 @@ def run(args, *, cwd="/", network=False, variables=None):
     cmd = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock" if network else "unix:///dev/null"]
     if not network:
         cmd = isolation + cmd
-    with tempfile.TemporaryDirectory() as home, selectors.DefaultSelector() as poll:
+    with tempfile.TemporaryDirectory(dir="/tmp") as home, selectors.DefaultSelector() as poll:
         env = dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home)
         env.update(variables or {})
         with subprocess.Popen(cmd + args, cwd=cwd, env=env, start_new_session=True,
@@ -115,8 +115,10 @@ def run(args, *, cwd="/", network=False, variables=None):
     return bytes(output), bytes(errors)
 
 
-def inventory():
-    ids = run(["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"], network=True)[0].splitlines()
+def inventory(project=None):
+    filters = ["--filter", "label=com.docker.compose.project=" + project] if project else []
+    ids = run(["container", "ls", "--all", "--no-trunc", *filters, "--format", "{{.ID}}"],
+              network=True)[0].splitlines()
     if len(ids) > 4096 or any(not re.fullmatch(rb"[0-9a-f]{64}", i) for i in ids):
         raise Failure("inventory", "Unexpected or oversized local container inventory.")
     if not ids:
@@ -188,6 +190,19 @@ def references(node, root, inputs, destination):
             references(child, root, inputs, destination)
 
 
+def selected_environment(base, args, inputs):
+    env = Path(args.env_file).absolute() if args.env_file else base/".env"
+    if env.resolve() != env:
+        unavailable("Review the selected environment file path.")
+    inputs[env] = read_local(env, optional=not args.env_file)
+    if inputs[env]:
+        keys = re.findall(r"""(?m)^\s*(?:export\s+)?["']?([\w.]+)["']?\s*(?:[=:]|$)""",
+                          inputs[env].decode("utf-8-sig"))
+        if CONTROLS.intersection(keys):
+            unavailable("Remove Docker, Compose or process control settings from the environment file.")
+    return env
+
+
 def prepare(reviews, args, destination=None):
     base = Path(args.file).parent
     if not trusted(base, directory=True) or base.resolve() != base:
@@ -205,19 +220,54 @@ def prepare(reviews, args, destination=None):
         references(review.root, base, inputs, destination)
         command.extend(["--file", str(path)])
         sources.append(review.raw.decode("utf-8-sig"))
-    env = Path(args.env_file).absolute() if args.env_file else base/".env"
-    if env.resolve() != env:
-        unavailable("Review the selected environment file path.")
-    inputs[env] = read_local(env, optional=not args.env_file)
-    if inputs[env]:
-        keys = re.findall(r"""(?m)^\s*(?:export\s+)?["']?([\w.]+)["']?\s*(?:[=:]|$)""",
-                          inputs[env].decode("utf-8-sig"))
-        if CONTROLS.intersection(keys):
-            unavailable("Remove Docker, Compose or process control settings from the environment file.")
+    env = selected_environment(base, args, inputs)
     if any(raw and re.search(rb"(?<!\$)\$\{?(?:HOME|DOCKER_CONFIG)\b", raw) for raw in inputs.values()):
         unavailable("Use explicit deployment paths instead of private HOME or DOCKER_CONFIG interpolation.")
     command += ["--env-file", str(env) if inputs[env] is not None else "/dev/null"]
     return command, inputs, sources, env
+
+
+def preview_values(base, project, env, names, files):
+    """Ask Compose for selected values without evaluating the application source.
+
+    One inert service probes presence separately from value. Each additional
+    service resolves one reviewed service env_file. Keep Compose's doubled
+    dollars so the preview can be parsed without interpolating them again.
+    """
+    if len(names) > 2048 or len(files) > 64:
+        unavailable("Too many preview inputs.")
+    names = sorted(names)
+    probe = {}
+    for i, key in enumerate(names):
+        probe[f"V{i}"] = "${" + key + "-}"
+        probe[f"P{i}"] = "${" + key + "+yes}"
+    services = {"probe": {"image": "scratch", "environment": probe}}
+    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+        root = Path(work)
+        # Absolute private copies avoid a second lookup through untrusted links.
+        (root/"variables").write_bytes(env or b"")
+        for i, sources in enumerate(files.values()):
+            paths = []
+            for j, raw in enumerate(sources):
+                path = root/f"vars{i}-{j}"
+                path.write_bytes(raw)
+                paths.append(str(path))
+            services[f"file{i}"] = {"image": "scratch", "env_file": paths}
+        model = {"services": services}
+        if project:
+            model["name"] = project
+        path = root/"probe.yaml"
+        path.write_text(json.dumps(model))
+        command = ["compose", "--project-directory", str(base), "-f", str(path),
+                   "--env-file", str(root/"variables")]
+        result, missing = render(base, command, [])
+    if missing:
+        unavailable("Unresolved variables inside an environment file.")
+    services = result["services"]
+    values = services["probe"].get("environment", {})
+    selected = {key: values[f"V{i}"] for i, key in enumerate(names) if values[f"P{i}"] == "yes"}
+    expanded = {name: services[f"file{i}"].get("environment", {}) for i, name in enumerate(files)}
+    return selected, expanded
 
 
 def render(base, command, profiles, variables=None, *, definitions=False):

@@ -5,7 +5,7 @@ Give an author the [standard](compose.md), [catalog](rules.json), the relevant e
 1. Read the stack, its documentation and the selected conventions. Run `docker-kit lint --source --strict --json compose.yaml` where the CLI is available.
 2. Identify the specific rule and subcheck, source span, affected service and any reference span. Separate invalid input, unavailable evidence and conventions. Ask before changing deployment identity, storage, published ports or credential semantics.
 3. Make the smallest deliberate change. Keep readable constants in Compose. Prefer native interpolation defaults for installation differences. Keep secrets out of Git. Repeat the check and inspect the diff. A source warning alone does not establish operational danger.
-4. Use `docker-kit lint --resolved` only with trusted inputs and `docker-kit lint --runtime` for deployment evidence. Operators perform actual changes through ordinary Compose. A readiness report never grants permission.
+4. Use `docker-kit lint --resolved` only with trusted inputs and `docker-kit lint --runtime` for deployment evidence. For a readable preview of a trusted local deployment use `docker-kit show --redact` and review before sharing. Operators perform actual changes through ordinary Compose. A readiness report never grants permission.
 
 ## Tested examples
 

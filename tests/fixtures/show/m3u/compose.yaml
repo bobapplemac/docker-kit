@@ -1,0 +1,15 @@
+name: m3u
+
+services:
+  editor:
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    image: example.invalid/editor:${TAG}
+
+    environment: {MODE: "${MODE-default}", NOTE: 'user $USER_NAME'}
+
+
+  seed:
+    image: busybox:1.37
+    command: ["mkdir", "-p", "./${FOLDER:-data}"]

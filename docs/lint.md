@@ -1,5 +1,7 @@
 # Docker Kit inspection
 
+To read a trusted recipe with local values in place, use [docker-kit show](show.md). Its default output can include credentials.
+
 Use `docker-kit lint` after installation or `./bin/docker-kit lint` from a trusted checkout. Source inspection uses Debian python3 and python3-yaml. Install with the [main bootstrap](host.md). No privileged escalation is automatic.
 
 ```text

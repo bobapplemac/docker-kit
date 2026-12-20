@@ -11,6 +11,10 @@ Keep public commands in [bin](../../bin) and orchestration in Bash. Use packaged
 3. **Runtime** associates local containers with projects. Consider stopped containers, scale and inactive services when assessing identity or coverage. `runtime.py` compares supported fields and classifies lifecycle evidence. Never follow an untrusted path from a container label.
 4. **Decisions** depend on fresh evidence. [Shared checks](../checks.md) supply phase prerequisites. [Lint](../lint.md) presents available evidence. Missing rows and an unavailable inventory cannot establish readiness. Keep redaction and display preferences independent of evaluation. Never log raw subprocess output containing credentials.
 
+## Read-only preview
+
+[Show](../show.md) uses the existing inspection module so the fixed component set in an r12 updater can publish the whole command. Reuse the linter's event spans without evaluating house rules. Read selected variables through an inert Compose project in a private temporary directory. Probe presence separately from value and let Compose read service files on request. Keep interpolation separate from coloring and masking. Splice only supported source ranges. Preserve uncertain inputs and signal partial results. Avoid a second model comparison on the ordinary render path. Check equivalent native JSON in tests. Local runtime comparison has a separate short budget and cannot change preview content.
+
 ## Transaction boundaries
 
 Keep separate commands where failures demand different recovery.

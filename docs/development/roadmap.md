@@ -2,22 +2,9 @@
 
 Each step needs separate authorization. The command examples and policy sketches here describe future interfaces. For current behavior see the [operator guides](../../README.md) and [architecture](architecture.md).
 
-## Read-only preview
+## Settings preview
 
-Plan `docker-kit show [--plain] [--redact | --unredacted]` as an interpolated view of the authored recipe. Keep comments, order, whitespace, relative paths, quote style and compact syntax wherever practical. Send only YAML to stdout. Highlight substitutions and unresolved values on interactive terminals unless plain output is selected. Default to unredacted on every destination and warn on stderr before printing it.
-
-```text
-docker-kit: Unredacted output may contain credentials.
-Use --redact to conceal them.
-```
-
-Apply [lint disclosure controls](../lint.md#presentation-and-disclosure), including masking sensitive unresolved defaults on request and always escaping terminal controls. Preserve uncertain expressions, explain omissions on stderr and return 3 for incomplete evidence, 1 for invalid input or 2 for invocation or inspection failure. Withhold the preview if uncertainty cannot be localized. Leave the merged model to `docker compose config`. Never deploy generated output.
-
-Reuse the trusted input selection, profile handling, isolation and limits used by Resolved inspection. Start with a unique scalar at a stable semantic path. Map proven native values to original byte spans, preserve untouched ranges, quote safely and compare typed values and native JSON again in private with identical inputs. Reject ambiguous provenance, normalization or unstable input. Neither keys nor comments should be interpolated. Keep service environment file references intact. Never source files or implement interpolation with shell substitution.
-
-Earlier Compose v5.8.1 experiments found that even reduced normalization expanded short binds and ports and lost source layout. Single-quoted Compose scalars interpolated, dollars could remain doubled, and environment reports disclosed secrets. Recheck this behavior against the target plugin. Equivalent JSON alone cannot prove source fidelity or container process values.
-
-After E, `docker-kit show --settings [--verbose]` should annotate effective settings with their winning source and optionally show inheritance, resets and withdrawals.
+The [read-only Compose preview](../show.md) shipped in r13. After E, `docker-kit show --settings [--verbose]` should annotate effective settings with their winning source and optionally show inheritance, resets and withdrawals.
 
 ## E · Metadata and waivers
 

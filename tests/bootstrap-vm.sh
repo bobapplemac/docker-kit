@@ -123,6 +123,8 @@ source_dir=$(mktemp -d)
 install -m 0644 "$(find standards/examples -name compose.yaml -print -quit)" "$source_dir/compose.yaml"
 chmod 755 "$source_dir"
 runuser -u nobody -- docker-kit lint --source --strict "$source_dir/compose.yaml"
+printf 'services: {web: {image: busybox:1.37}}\n' > "$source_dir/compose.yaml"
+runuser -u nobody -- docker-kit show --no-runtime "$source_dir/compose.yaml" | cmp - "$source_dir/compose.yaml"
 rm "$source_dir/compose.yaml"
 rmdir "$source_dir"
 reject flock -s /var/lib ./install.sh --tools-only

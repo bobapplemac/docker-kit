@@ -1,0 +1,16 @@
+# Edge listener on $HOST (authored comment)
+name: caddy
+
+services:
+  caddy:
+    image: caddy:${CADDY_TAG:-2-alpine}
+    hostname: "${DOCKER_HOSTNAME}-caddy"  # Keep this note
+
+    environment:
+      TZ: "$TZ"
+
+    ports:
+      - "80:80/tcp"
+
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
