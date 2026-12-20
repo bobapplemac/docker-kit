@@ -1,0 +1,5 @@
+.env
+.docker-kit.yaml
+/database/data/
+/caddy/data/
+/caddy/config/

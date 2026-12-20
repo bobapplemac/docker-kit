@@ -7,6 +7,7 @@
 from collections import Counter, defaultdict
 from decimal import Decimal
 import re
+import socket
 
 PREFIX = "com.docker.compose."
 
@@ -69,7 +70,7 @@ def healthcheck(spec, members, required, task, report):
         report("healthcheck", reason, severity="warning")
 
 
-def environment(spec, container, report):
+def environment(spec, container, image, report):
     def parse(values):
         return dict(v.split("=", 1) for v in values or [] if "=" in v)
 
@@ -83,11 +84,10 @@ def environment(spec, container, report):
         elif actual[key] != str(value).replace("$$", "$"):
             report("environment", f"Changed variable {identifier(key)}.", "configured value", "different value")
     if spec.get("env_file") and not spec.get("_resolved_env"):
-        report("coverage", "Inactive service environment file unresolved.", severity="info")
+        report("coverage", "Inactive service environment file unresolved.", severity="info", comparison="environment")
         return
-    image = container.get("ImageConfig")
     if image is None:
-        report("coverage", "Image defaults unavailable for additional variables.", severity="info")
+        report("coverage", "Image defaults unavailable for additional variables.", severity="info", comparison="environment")
         return
     defaults = parse(image.get("Env"))
     # A null pass-through without a resolved value may still inherit an image default.
@@ -109,13 +109,13 @@ def networking(model, spec, container, report):
         if mode != host.get("NetworkMode"):
             report("network", "Network mode differs.", mode, identifier(host.get("NetworkMode")))
     elif mode:
-        report("coverage", "Shared network namespace comparison unavailable.", severity="info")
+        report("coverage", "Shared network namespace comparison unavailable.", severity="info", comparison="network-namespace")
     else:
         actual = (container.get("NetworkSettings") or {}).get("Networks")
         networks = {model["networks"][key].get("name", key): link or {}
                     for key, link in spec.get("networks", {}).items()}
         if actual is None or not networks:
-            report("coverage", "Network attachments unavailable.", severity="info")
+            report("coverage", "Network attachments unavailable.", severity="info", comparison="network")
         else:
             if actual.keys() != networks.keys():
                 report("network", "Network attachments differ.",
@@ -135,7 +135,7 @@ def networking(model, spec, container, report):
     for port in spec.get("ports", []):
         published = str(port.get("published") or "")
         if "-" in published:
-            report("coverage", "Dynamic port range comparison unavailable.", severity="info")
+            report("coverage", "Dynamic port range comparison unavailable.", severity="info", comparison="ports")
             return
         expected.append((str(port["target"]) + "/" + port.get("protocol", "tcp"),
                          port.get("host_ip") or "", published))
@@ -148,20 +148,84 @@ def networking(model, spec, container, report):
         report("ports", "Published ports differ.", display(expected), display(observed))
 
 
+def identity(spec, container, project, service, report):
+    config = container["Config"]
+    hostname = spec.get("hostname")
+    mode = spec.get("network_mode") or ""
+    # A shared namespace inherits its owner's hostname. Networking already
+    # records the corresponding limitation. Host mode uses the local Engine.
+    if hostname or not mode.startswith(("service:", "container:")):
+        if not hostname:
+            hostname = socket.gethostname() if mode == "host" else container.get("Id", "")[:12]
+        if not hostname or not config.get("Hostname"):
+            report("coverage", "Generated or deployed hostname unavailable.", severity="info", comparison="hostname")
+        elif hostname != config["Hostname"]:
+            report("hostname", "Deployed hostname differs.", identifier(hostname), identifier(config["Hostname"]))
+
+    name = container["Name"].lstrip("/")
+    expected = spec.get("container_name")
+    if not expected:
+        labels = config.get("Labels") or {}
+        number = labels.get(PREFIX + "container-number")
+        if not project or not re.fullmatch(r"[1-9][0-9]*", number or ""):
+            report("coverage", "Compose project or replica number unavailable.", severity="info",
+                   comparison="container_name")
+            return
+        parts = (project, service, number)
+        if name == "_".join(parts):  # Compose compatibility naming
+            return
+        expected = "-".join(parts)
+    if name != expected:
+        report("container_name", "Deployed container name differs.", identifier(expected), identifier(name))
+
+
+def execution(spec, container, image, report):
+    config = container["Config"]
+    for field, key in (("command", "Cmd"), ("entrypoint", "Entrypoint")):
+        value = spec.get(field)
+        if key not in config:
+            report("coverage", f"Deployed {field} unavailable.", severity="info", comparison=field)
+            continue
+        # Engine merges image Cmd when both argument vectors have length
+        # zero. Entrypoint itself is inherited only when null, never for [].
+        if field == "command" and not value and spec.get("entrypoint"):
+            expected, source = [], "no default arguments" if value is None else "explicitly empty"
+        elif value or (field == "entrypoint" and value is not None):
+            expected = [v.replace("$$", "$") for v in value]
+            source = "declared arguments" if expected else "explicitly empty"
+        elif image is not None:
+            expected = image.get(key) or []
+            source = "image default" if value is None else "image default (empty command)"
+        else:
+            report("coverage", f"Image default unavailable for {field}.", severity="info", comparison=field)
+            continue
+        if field == "entrypoint" and expected == [""]:
+            expected, source = [], "cleared entrypoint"
+        observed = config[key] or []
+        if expected != observed:
+            report(field, f"Deployed {field} differs.", source, "different arguments" if observed else "empty")
+
+
 def compare(model, spec, container, report):
     config = container["Config"]
     host = container["HostConfig"]
-    for field, value in (("hostname", config.get("Hostname")), ("container_name", container["Name"].lstrip("/"))):
-        if spec.get(field) and spec[field] != value:
-            report(field, f"Deployed {field} differs.", identifier(spec[field]), identifier(value))
-    if spec.get("image") and spec["image"] != config.get("Image"):
+    labels = config["Labels"]
+    project = model.get("name") or labels.get(PREFIX + "project")
+    service = labels[PREFIX + "service"]
+    identity(spec, container, project, service, report)
+    image = container.get("ImageConfig")
+    reference_name = spec.get("image")
+    if not reference_name and project and "build" in spec:
+        reference_name = f"{project}-{service}"
+        if config.get("Image") == f"{project}_{service}":
+            reference_name = config["Image"]
+    if reference_name and reference_name != config.get("Image"):
         def reference(value):
             return value if re.fullmatch(r"[a-zA-Z0-9_./:-]{1,160}(@sha256:[a-f0-9]{64})?", value or "") else "<withheld>"
-        report("image", "Image reference differs.", reference(spec["image"]), reference(config.get("Image")))
-    for field, key in (("command", "Cmd"), ("entrypoint", "Entrypoint")):
-        value = spec.get(field)
-        if value is not None and [v.replace("$$", "$") for v in value] != (config.get(key) or []):
-            report(field, f"Explicit {field} differs.", "declared arguments", "different arguments")
+        report("image", "Image reference differs.", reference(reference_name), reference(config.get("Image")))
+        # The deployed image cannot establish defaults for another reference.
+        image = None
+    execution(spec, container, image, report)
     policy = host["RestartPolicy"]
     actual = policy.get("Name") or "no"
     if policy.get("MaximumRetryCount"):
@@ -176,7 +240,7 @@ def compare(model, spec, container, report):
     if expected == "on-failure:0":
         expected = "on-failure"
     if not expected or not re.fullmatch(r"always|unless-stopped|no|on-failure(:[0-9]+)?", expected):
-        report("coverage", "Restart policy comparison unavailable.", severity="info")
+        report("coverage", "Restart policy comparison unavailable.", severity="info", comparison="restart")
     elif expected != actual:
         report("restart", "Restart policy differs.", expected, actual)
     limits = (deploy.get("resources") or {}).get("limits") or {}
@@ -188,7 +252,7 @@ def compare(model, spec, container, report):
         actual = host.get(key) or 0
         if int(expected) != actual and not (field == "pids_limit" and expected in (0, -1) and actual in (0, -1)):
             report("limits", f"{key} differs.", str(expected), str(actual))
-    environment(spec, container, report)
+    environment(spec, container, image, report)
     networking(model, spec, container, report)
 
 
@@ -206,10 +270,10 @@ def evaluate(full, active, inventory):
     summaries = []
     states = []
 
-    def report(check, message, expected=None, observed=None, severity=None):
+    def report(check, message, expected=None, observed=None, severity=None, comparison=None):
         differences.append(dict(check=check, message=message, service=identifier(name),
                                 expected=expected, observed=observed, material=severity is None,
-                                severity=severity or "warning", container=current))
+                                severity=severity or "warning", container=current, comparison=comparison))
 
     for container in inventory or []:
         labels = container["Config"].get("Labels") or {}
@@ -220,14 +284,14 @@ def evaluate(full, active, inventory):
         current = identifier(container["Name"].lstrip("/"))
         observed.append(dict(name=current, service=identifier(name), state=status, oneoff=oneoff))
         if oneoff or name not in services:
-            report("coverage", "One-off or unmatched container excluded from comparison.", severity="info")
+            report("coverage", "One-off or unmatched container excluded from comparison.", severity="info", comparison="inventory")
             continue
         members[name].append(container)
         states.append(status)
         if status in ("unhealthy", "failed"):
             report("state", f"Container is {status}.", severity="warning")
         elif status == "unknown":
-            report("coverage", "Container state unavailable.", severity="info")
+            report("coverage", "Container state unavailable.", severity="info", comparison="state")
         compare(full, selected.get(name, services[name]), container, report)
 
     deployed = bool(members)
@@ -244,13 +308,13 @@ def evaluate(full, active, inventory):
         expected = spec.get("scale", deploy.get("replicas", 1))
         if deploy.get("mode", "replicated") != "replicated" or type(expected) != int or expected < 0:
             expected = None
-            report("coverage", "Replica target unavailable.", severity="info")
+            report("coverage", "Replica target unavailable.", severity="info", comparison="replicas")
         count = len(group)
         missing = max(0, expected - count) if expected is not None else None
         if deployed and expected is not None and expected != count:
             if not explicit and count > expected:
                 report("coverage", "Additional replicas may reflect a scale override.", str(expected), str(count),
-                       severity="info")
+                       severity="info", comparison="replicas")
             else:
                 report("replicas", "Replica count differs.", str(expected), str(count))
                 states.append("degraded")

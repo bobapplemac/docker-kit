@@ -18,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"lib"))
 import config
+import checks
 import inspection
 import lint
 import native
@@ -154,7 +155,7 @@ class Selection(unittest.TestCase):
                                   operation=None, redact=True, project=None)
         review, data = lint.source_report(args)
         data["scope"]["stage"] = "installed"
-        data["readiness"] = {"backup": "ready"}
+        data["readiness"] = dict.fromkeys(inspection.OPERATIONS, "ready")
         full = {"services": {"demo": {"restart": "always", "network_mode": "none", "image": "demo:1"}}}
         item = {"Name": "/demo", "Config": {"Labels": {"com.docker.compose.service": "demo"},
                 "Image": "demo:ghp_0123456789abcdef"}, "State": {"Status": "running"},
@@ -167,6 +168,98 @@ class Selection(unittest.TestCase):
         self.assertNotIn("ghp_", text + json.dumps(data))
         self.assertEqual(data["readiness"]["backup"], "blocked")
         self.assertEqual(data["runtime"]["differenceCount"], 2)
+
+    def test_readiness_matrix(self):
+        root = self.stack
+        directory = root/"demo"
+        directory.mkdir()
+        path = directory/"compose.yaml"
+        self.write(BASE, path)
+        args = argparse.Namespace(file="demo", host=False, stage="runtime", format="text", operation="backup",
+                                  override=[], profile=[], env_file=None, project=None,
+                                  redact=True, strict=False, verbose=True, plain=True)
+        labels = {checks.PREFIX + k: v for k, v in {
+            "service": "demo", "project": "demo", "container-number": "1",
+            "project.working_dir": str(directory), "project.config_files": str(path)}.items()}
+        item = dict(Id="a"*64, Name="/demo-demo-1", State={"Status": "running", "Health": {"Status": "healthy"}},
+                    Config=dict(Labels=labels, Image="nginx:1", Hostname="a"*12, Cmd=["private"], Entrypoint=None),
+                    HostConfig=dict(NetworkMode="none", RestartPolicy={"Name": "no"}), Mounts=[])
+        spec = {"image": "nginx:1", "network_mode": "none"}
+        full = {"name": "demo", "services": {"demo": spec}}
+
+        def run(expected, code=0):
+            with patch.object(native, "inventory", return_value=[item]), patch.object(
+                    native, "resolve", return_value=(full, full, [], False)), patch.object(
+                    checks, "host_profile", return_value="regular"), patch.object(inspection, "host_root", return_value=root):
+                data, text = inspection.inspect_request(argparse.Namespace(**vars(args)), lint.source_report,
+                                                        lint.terminal, lint.identifier)
+            self.assertEqual(data["exitCode"], code, text)
+            self.assertEqual(data["readiness"]["backup"], expected, text)
+            self.assertNotIn("private", text + json.dumps(data))
+            return data, text
+
+        data, text = run("ready_with_limitations")
+        self.assertEqual(data["readiness"]["monitor"], "ready")
+        self.assertEqual(data["readiness"]["restore"], "ready")
+        self.assertIn("! Ready with limitations", text)
+        self.assertIn("✓ 1 healthy container", text)
+        self.assertNotIn("No configuration drift", text)
+        self.assertEqual({r["check"] for r in data["limitations"]}, {"command", "entrypoint", "environment"})
+        for gap in data["limitations"]:
+            self.assertEqual(gap["container"], "demo-demo-1")
+            self.assertEqual(gap["operations"], ["backup"])
+            self.assertIn(gap["reason"], text)
+        args.verbose = False
+        self.assertEqual(data, run("ready_with_limitations")[0])
+        for width in ("48", "120"):
+            host_args = argparse.Namespace(**dict(vars(args), file=None, host=True))
+            with patch.object(native, "inventory", return_value=[item]), patch.object(
+                    native, "resolve", return_value=(full, full, [], False)), patch.object(
+                    checks, "host_profile", return_value="regular"), patch.dict(os.environ, COLUMNS=width):
+                report, overview = inspection.host_report(root, host_args, lint.source_report, lint.terminal, lint.identifier)
+            self.assertIn("Healthy", overview)
+            self.assertNotIn("Healthy?", overview)
+            self.assertIn("! Limited", overview)
+            self.assertIn("Run docker-kit lint <stack>", overview)
+            self.assertIn("Backup  Restore" if width == "120" else "B R M", overview)
+            self.assertEqual(report["exitCode"], 0)
+            self.assertEqual(report["stacks"][0]["limitations"], data["limitations"])
+        args.strict = True
+        run("ready_with_limitations")
+        self.write(BASE.replace("nginx:1", "nginx"), path)
+        run("ready_with_limitations", 4)
+        spec["restart"] = "always"
+        mixed, text = run("blocked", 5)
+        self.assertTrue(mixed["limitations"])
+        self.assertEqual(text.count("Restart policy differs."), 1)
+        self.assertLess(text.index("Standards"), text.index("Configuration drift"))
+        self.assertIn("✗ Blocked (1 blocker)", text)
+        self.assertEqual(mixed["summary"]["warnings"], 2)
+        del spec["restart"]
+        item["ImageConfig"] = {"Cmd": ["private"]}
+        self.write(BASE, path)
+        self.assertIn("✓ No configuration drift", run("ready")[1])
+        del item["Mounts"]
+        run("unknown", 3)
+        args.file = str(self.path)
+        run("not_applicable", 3)
+
+    def test_precedence(self):
+        args = argparse.Namespace(operation="backup", strict=True)
+        data = dict(readiness={"backup": "blocked"}, findings=[], summary={})
+        for result, code in (("deviation", 5), ("unknown", 3), ("invalid", 1), ("failed", 2)):
+            inspection.note(data, "check", "Test", result=result)
+            inspection.summarize(data, args)
+            self.assertEqual(data["exitCode"], code)
+            self.assertEqual(data["readiness"]["backup"], "blocked")
+
+    def test_partial_image_batch(self):
+        rows = [{"Image": "sha256:"+letter*64} for letter in "ab"]
+        found = [{"Id": rows[0]["Image"], "Config": {"Cmd": ["default"]}}]
+        with patch.object(native, "run", return_value=(json.dumps(found).encode(), b"missing")):
+            native.attach_images(rows)
+        self.assertEqual(rows[0]["ImageConfig"]["Cmd"], ["default"])
+        self.assertNotIn("ImageConfig", rows[1])
 
     def test_control_variables(self):
         for key in ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "COMPOSE_FILE",
@@ -189,7 +282,8 @@ class Selection(unittest.TestCase):
         for recipe in sorted((ROOT/"standards/examples").glob("*/compose.yaml")):
             with self.subTest(recipe=recipe.parent.name):
                 self.write(recipe.read_text())
-                self.write("POSTGRES_PASSWORD=synthetic-only-example\n", self.stack/".env")
+                self.write("POSTGRES_PASSWORD=synthetic-only-example\n"
+                           "MINIFLUX_PASSWORD=synthetic-only-example\nDOCKER_HOSTNAME=demo\n", self.stack/".env")
                 data = self.report("--resolved")
                 self.assertEqual(data["coverage"]["native"], "complete")
                 self.assertNotIn("synthetic-only-example", json.dumps(data))

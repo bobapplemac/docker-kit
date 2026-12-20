@@ -41,7 +41,13 @@
       "expected": "explicit tag or digest",
       "why": "An implicit latest hides the update choice.",
       "action": "Choose the intended version or digest. Explicit :latest is acceptable.",
-      "snippet": "    image: registry.example.invalid:5000/team/proxy"
+      "snippet": "    image: registry.example.invalid:5000/team/proxy",
+      "reference": {
+        "title": "Images and builds",
+        "path": "standards/compose.md",
+        "anchor": "images-and-builds",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#images-and-builds"
+      }
     },
     {
       "domain": "standard",
@@ -75,7 +81,13 @@
           "endLine": 7,
           "endColumn": 19
         }
-      ]
+      ],
+      "reference": {
+        "title": "Service properties",
+        "path": "standards/compose.md",
+        "anchor": "service-properties",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#service-properties"
+      }
     },
     {
       "domain": "standard",
@@ -109,7 +121,13 @@
           "endLine": 8,
           "endColumn": 28
         }
-      ]
+      ],
+      "reference": {
+        "title": "Service properties",
+        "path": "standards/compose.md",
+        "anchor": "service-properties",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#service-properties"
+      }
     },
     {
       "domain": "standard",
@@ -134,7 +152,13 @@
       "expected": "mapping",
       "why": "Changing representation can change native resolution.",
       "action": "Check duplicates, pass-through names, empty values and interpolation before converting.",
-      "snippet": "      - TZ=America/New_York"
+      "snippet": "      - TZ=America/New_York",
+      "reference": {
+        "title": "Configuration and secrets",
+        "path": "standards/compose.md",
+        "anchor": "configuration-and-secrets",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#configuration-and-secrets"
+      }
     },
     {
       "domain": "standard",
@@ -168,7 +192,13 @@
           "endLine": 12,
           "endColumn": 15
         }
-      ]
+      ],
+      "reference": {
+        "title": "Service properties",
+        "path": "standards/compose.md",
+        "anchor": "service-properties",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#service-properties"
+      }
     },
     {
       "domain": "standard",
@@ -199,7 +229,13 @@
       "expected": "explicit protocol",
       "why": "Docker Kit makes the implicit TCP default visible.",
       "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
-      "snippet": "      - \"127.0.0.1:8080:80\""
+      "snippet": "      - \"127.0.0.1:8080:80\"",
+      "reference": {
+        "title": "Networks, DNS and ports",
+        "path": "standards/compose.md",
+        "anchor": "networks-dns-and-ports",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#networks-dns-and-ports"
+      }
     },
     {
       "domain": "standard",
@@ -232,7 +268,13 @@
           "endLine": 18,
           "endColumn": 31
         }
-      ]
+      ],
+      "reference": {
+        "title": "File organization and comments",
+        "path": "standards/compose.md",
+        "anchor": "file-organization-and-comments",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#file-organization-and-comments"
+      }
     },
     {
       "domain": "standard",
@@ -260,7 +302,13 @@
       "expected": "quoted string",
       "why": "Quoting can change YAML types and leading zeros.",
       "action": "Confirm the intended string and compare native resolution.",
-      "snippet": "      TZ: UTC"
+      "snippet": "      TZ: UTC",
+      "reference": {
+        "title": "Configuration and secrets",
+        "path": "standards/compose.md",
+        "anchor": "configuration-and-secrets",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#configuration-and-secrets"
+      }
     },
     {
       "domain": "standard",
@@ -294,7 +342,13 @@
           "endLine": 29,
           "endColumn": 11
         }
-      ]
+      ],
+      "reference": {
+        "title": "Service properties",
+        "path": "standards/compose.md",
+        "anchor": "service-properties",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#service-properties"
+      }
     },
     {
       "domain": "standard",
@@ -323,7 +377,13 @@
       "expected": "explicit protocol",
       "why": "Docker Kit makes the implicit TCP default visible.",
       "action": "Append /tcp to retain the default. Preserve the address and port mapping.",
-      "snippet": "      - \"5432\""
+      "snippet": "      - \"5432\"",
+      "reference": {
+        "title": "Networks, DNS and ports",
+        "path": "standards/compose.md",
+        "anchor": "networks-dns-and-ports",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#networks-dns-and-ports"
+      }
     }
   ],
   "summary": {

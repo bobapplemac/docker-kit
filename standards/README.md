@@ -9,10 +9,11 @@ Give an author the [standard](compose.md), [catalog](rules.json), the relevant e
 
 ## Tested examples
 
+- [Miniflux](examples/miniflux/README.md) combines a feed reader, a private PostgreSQL database and a Caddy endpoint on the shared bridge. Start here for a complete multi-service recipe.
 - [Beacon](examples/beacon/README.md) serves a persistent web page using BusyBox, a one-shot seeding service and an HTTP probe.
 - [Ledger](examples/ledger/README.md) runs PostgreSQL 17 on a local data bind with a required local password and a readiness check.
 
-Both examples use isolated project networks and loopback listeners for standalone testing. Read each recipe's prerequisites. Test a new installation in an empty directory. Keep data, .env and local settings out of Git even if copying an example separately.
+Beacon and Ledger use isolated project networks and loopback listeners for standalone testing. Read each recipe's prerequisites. Test a new installation in an empty directory. Keep data, .env and local settings out of Git even if copying an example separately.
 
 ## Reading the catalog
 

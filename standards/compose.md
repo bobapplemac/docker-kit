@@ -55,6 +55,8 @@ Related rules · ID-03, ID-04
 
 Specify an explicit tag or digest. A deliberate `:latest` counts. A registry port alone does not. Prefer a meaningful upstream version. Preserve image variants when updating. `postgres:${VERSION}` declares a tag position. A whole-image variable needs resolved evidence. Build-only services need no invented reference. Keep the Dockerfile and a small .dockerignore beside the build context. Centralize upstream version arguments when this simplifies updates. Do not put secrets in build arguments or layers.
 
+Check the image defaults before adding or removing `command` or `entrypoint`. An entrypoint override can suppress the image command. Removing it can restore both the executable and its arguments. An empty list and an omitted property need not have the same effect. Compare actual container behavior after a deliberate recreation.
+
 Related rules · IMG-01
 
 ## Configuration and secrets
@@ -74,21 +76,37 @@ Related rules · CFG-01
 
 ## Networks, DNS and ports
 
-Use the external `docker-internal` bridge for applications that need shared discovery on a regular host. Keep internal dependencies private where practical. Shared network membership is a trust decision. The bridge name does not imply Docker internal isolation.
+Prefer the external `docker-internal` bridge for ordinary services on a regular host. Declare it once at the top level.
 
 ```yaml
 networks:
   docker-internal:
-    aliases: ["ledger-db.docker.internal"]
+    external: true
 ```
 
-That fragment belongs on a service. Also declare the top-level network as external. Qualify the service alias once. Compose can add service names automatically, so keep them unique on shared networks. Additional intentional aliases are fine. Avoid static IPs unless required.
+Choose membership deliberately. Peers on a shared bridge can reach listeners even without host port publication. The name `docker-internal` does not set Docker's `internal: true` or create a security boundary. A separate project network is a good choice for a database, administration interface or sensitive application. A proxy can join both networks. A private network alone does not guarantee blocked outbound access. Deliberate project isolation, host networking, disconnected services, namespace sharing and application-specific networks are all legitimate.
+
+For a listener on the shared bridge, qualify its alias with the stack name once. Here is the networking group for a service named `notes-proxy` in project `notes`.
+
+```yaml
+networks:
+  docker-internal:
+    aliases: ["notes-proxy.docker.internal"]
+extra_hosts:
+  - "host.docker.internal:host-gateway"
+```
+
+Use `notes.docker.internal` for the primary endpoint. Keep automatic service names unique across a shared network. Additional intentional aliases are fine. A helper without a listener need not advertise one. The shared-alias check is advisory and cannot infer every listener. Avoid static IPs unless required.
+
+Prefer the host-gateway mapping on compatible bridge services for consistent access to the Docker host. Preserve other host entries. Omit it when unnecessary, unsupported or inappropriate for the trust boundary. Verify the selected gateway, listener and firewall before relying on connectivity. Neither shared bridge membership nor the mapping is a general prerequisite for backup.
 
 Use `ports` for publication and `expose` for internal listener documentation. Include explicit transport protocols. Short entries may be quoted or unquoted. Keep quoting consistent across ports and expose throughout the file. Either quote style counts. Long mappings specify protocol separately. Prefer narrow host bindings such as `"127.0.0.1:8080:80/tcp"`. Group ports logically. Expose does not enforce access control.
 
-On a networkless host use host networking or disconnected `none`. Avoid bridge attachments and published ports. Document host listeners with expose or comments and check host collisions and firewall policy. A service sharing another service's namespace depends on that service's lifecycle. Put port publishing and network configuration on the namespace owner.
+On a networkless host use host networking or disconnected `none`. Avoid bridge attachments and published ports. Document host listeners with expose or comments and check host collisions and firewall policy. Host and disconnected services have no independent bridge alias. Do not assume a bridge gateway exists.
 
-Related rules · NET-01, NET-02, NET-04
+A service sharing another service's network namespace depends on that owner's lifecycle. Put listeners' published ports, expose entries, network attachments, aliases and host mappings on the owner. Omit independent hostname, DNS and network configuration on the consumer. Recheck consumers when recreating the owner.
+
+Related rules · NET-01, NET-02, NET-03, NET-04, NET-05, NET-06, NET-07, NET-08
 
 ## Storage and permissions
 
@@ -98,7 +116,7 @@ Direct host resources such as `/etc/localtime` and required devices need deliber
 
 ## External data and backups
 
-Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external bind is also supported and remains outside ordinary archive scope. Arrange separate protection. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
+Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns without requesting or recording acknowledgement of that exclusion. Docker Kit warns about the exclusion without asking for acknowledgement. Arrange separate protection. Required storage evidence still applies. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
 
 Verify storage identity before startup. A directory can remain after its filesystem disappears. Declare required mounts to backup and restore. Consider an existing canary file on the expected filesystem, mounted alongside the application data.
 

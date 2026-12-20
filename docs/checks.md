@@ -16,7 +16,9 @@ The [catalog](../standards/rules.json) records mandatory phases in `inspection.r
 | Backup | Check the mount table for nested filesystems and bind mounts (`nested-mount`). Require running, exited or created states (`runtime-state`). Match project container paths, ordered Compose files and services against all profiles (`runtime-path`, `runtime-service`). |
 | Backup | Compare deployed bind sources, targets and access, recognize config and secret targets, reject unsupported mounts and check availability (`runtime-type`, `runtime-bind`, `runtime-extra`, `runtime-location`, `runtime-available`). |
 
-A direct external application bind is supported and excluded from the archive. Protect its data separately. Verify host resources and external links. An existing directory alone cannot prove that its intended filesystem is mounted. Specify required mounts explicitly. Missing ordinary health checks and shared alias advice do not independently block these phases.
+A direct external application bind is supported and excluded from the archive. The exclusion produces a warning without an acknowledgement prompt or persisted decision. Protect its data separately. Verify host resources and external links. An existing directory alone cannot prove that its intended filesystem is mounted. Specify required mounts explicitly. Missing ordinary health checks and shared alias advice do not independently block these phases.
+
+A backup can be **ready with limitations** when all mandatory rows pass and only supplementary runtime comparisons are incomplete. This label belongs to inspection. The command evaluates the actual mandatory rows again, reports missing supplementary coverage and asks separately about confirmed eligible drift. A missing mandatory observation can never produce limited readiness.
 
 ## What the commands still check
 

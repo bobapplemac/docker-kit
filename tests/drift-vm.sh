@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# File:        tests/drift-vm.sh
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Verify removed overrides and backup consent using real Docker defaults.
+# SPDX-License-Identifier: 0BSD
+# -----------------------------------------------------------------------------
+set -euo pipefail
+umask 077
+cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+[[ $# == 1 && $1 == --disposable-vm && $EUID == 0 ]] && systemd-detect-virt --vm --quiet || exit 2
+kit=$PWD/bin
+stack=/opt/kit-drift-test
+[[ ! -e $stack && ! -L $stack ]]
+work=$(mktemp -d)
+mkdir "$stack"
+cd "$stack"
+backup=("$kit/docker-backup" kit-drift-test --destination "$work")
+lint=("$kit/docker-kit" lint . --for backup)
+for key in command entrypoint; do
+    cat >compose.yaml <<YAML
+name: kit-drift-test
+
+services:
+  app:
+    image: busybox:1.37
+    stop_grace_period: 1s
+    $key: ["sleep", "3600"]
+
+    network_mode: none
+YAML
+    docker compose up -d --pull never
+    id=$(docker compose ps -q app)
+    started=$(docker inspect -f '{{.State.StartedAt}}' "$id")
+    "${lint[@]}" --json | jq -e '.readiness.backup == "ready" and .runtime.differenceCount == 0'
+    sed -i "/^    $key:/d" compose.yaml
+    echo "Removed $key"
+    rc=0
+    "${lint[@]}" --strict --json > "$work/report" || rc=$?
+    [[ $rc == 5 ]]
+    # Removing the entrypoint also restores BusyBox's previously suppressed CMD.
+    jq -e --arg key "$key" '.runtime.changes == (if $key == "command" then ["command"]
+        else ["command", "entrypoint"] end) and .readiness.backup == "blocked"
+        and .exitCode == 5 and .runtime.differenceCount == (.runtime.changes | length)' "$work/report"
+    if grep -Fq '"3600"' "$work/report"; then exit 1; fi
+    "${lint[@]}" || [[ $? == 5 ]]
+    if "${backup[@]}" </dev/null; then exit 1; fi
+    [[ $(docker inspect -f '{{.State.StartedAt}}' "$id") == "$started" ]]
+    "${backup[@]}" --allow-drift
+    [[ $(docker compose ps -q app) == "$id" && $(docker inspect -f '{{.State.StartedAt}}' "$id") != "$started" ]]
+    docker compose down
+done
+mv "$stack" "$work/recipe"
+echo 'Removed command and entrypoint blocked unattended backup. Explicit consent preserved the running IDs.'

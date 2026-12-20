@@ -106,7 +106,8 @@
       "coverage": "outside"
     },
     "ID-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#project-identity-and-layout"
     },
     "ID-02": {
       "coverage": "partial",
@@ -118,19 +119,24 @@
       "section": "compose.md#project-identity-and-layout"
     },
     "ID-03": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#containers-and-hostnames"
     },
     "ID-04": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#containers-and-hostnames"
     },
     "NET-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-02": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-03": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-04": {
       "coverage": "partial",
@@ -141,34 +147,43 @@
       "section": "compose.md#networks-dns-and-ports"
     },
     "NET-05": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-06": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-07": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "NET-08": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#networks-dns-and-ports"
     },
     "STOR-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#storage-and-permissions"
     },
     "STOR-02": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#storage-and-permissions"
     },
     "STOR-03": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#external-data-and-backups"
     },
     "STOR-04": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#storage-and-permissions"
     },
     "STOR-05": {
       "coverage": "outside"
     },
     "STOR-06": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#external-data-and-backups"
     },
     "SET-01": {
       "coverage": "outside"
@@ -256,7 +271,8 @@
       "section": "compose.md#service-properties"
     },
     "LIFE-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#lifecycle-and-health"
     },
     "LIFE-02": {
       "coverage": "outside"
@@ -268,7 +284,8 @@
       "coverage": "outside"
     },
     "LOG-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#resources-and-logging"
     },
     "LOG-02": {
       "coverage": "outside"
@@ -302,7 +319,8 @@
       "coverage": "outside"
     },
     "BAK-01": {
-      "coverage": "outside"
+      "coverage": "outside",
+      "section": "compose.md#external-data-and-backups"
     },
     "BAK-02": {
       "coverage": "outside"
@@ -527,13 +545,57 @@
       "runtime-service",
       "runtime-bind",
       "runtime-extra",
-      "runtime-path"
+      "runtime-path",
+      "coverage"
     ],
     "HEALTH-01": [
       "healthcheck",
       "dependency-health",
-      "state",
-      "coverage"
+      "state"
     ]
+  },
+  "diagnosticSections": {
+    "DRIFT-01": "compose.md#validation-and-deliberate-exceptions",
+    "HEALTH-01": "compose.md#lifecycle-and-health"
+  },
+  "subcheckSections": {
+    "FMT-01/filename": "compose.md#project-identity-and-layout",
+    "STOR-02/nested-mount": "compose.md#external-data-and-backups",
+    "HEALTH-01/dependency-health": "compose.md#initialization-and-dependencies",
+    "FMT-05/line-ending": "compose.md#file-organization-and-comments",
+    "FMT-05/final-newline": "compose.md#file-organization-and-comments",
+    "FMT-05/indent": "compose.md#file-organization-and-comments",
+    "FMT-05/section-gap": "compose.md#file-organization-and-comments",
+    "FMT-05/service-gap": "compose.md#file-organization-and-comments",
+    "FMT-05/leading-blank": "compose.md#file-organization-and-comments",
+    "FMT-05/header-gap": "compose.md#file-organization-and-comments",
+    "FMT-05/trailing-space": "compose.md#file-organization-and-comments",
+    "FMT-05/separator-space": "compose.md#file-organization-and-comments",
+    "DRIFT-01/hostname": "compose.md#containers-and-hostnames",
+    "DRIFT-01/container_name": "compose.md#containers-and-hostnames",
+    "DRIFT-01/command": "compose.md#images-and-builds",
+    "DRIFT-01/entrypoint": "compose.md#images-and-builds",
+    "DRIFT-01/image": "compose.md#images-and-builds",
+    "DRIFT-01/environment": "compose.md#configuration-and-secrets",
+    "DRIFT-01/network": "compose.md#networks-dns-and-ports",
+    "DRIFT-01/ports": "compose.md#networks-dns-and-ports",
+    "DRIFT-01/restart": "compose.md#lifecycle-and-health",
+    "DRIFT-01/replicas": "compose.md#lifecycle-and-health",
+    "DRIFT-01/limits": "compose.md#resources-and-logging"
+  },
+  "referenceTitles": {
+    "compose.md#project-identity-and-layout": "Project identity and layout",
+    "compose.md#file-organization-and-comments": "File organization and comments",
+    "compose.md#service-properties": "Service properties",
+    "compose.md#containers-and-hostnames": "Containers and hostnames",
+    "compose.md#images-and-builds": "Images and builds",
+    "compose.md#configuration-and-secrets": "Configuration and secrets",
+    "compose.md#networks-dns-and-ports": "Networks, DNS and ports",
+    "compose.md#storage-and-permissions": "Storage and permissions",
+    "compose.md#external-data-and-backups": "External data and backups",
+    "compose.md#initialization-and-dependencies": "Initialization and dependencies",
+    "compose.md#lifecycle-and-health": "Lifecycle and health",
+    "compose.md#resources-and-logging": "Resources and logging",
+    "compose.md#validation-and-deliberate-exceptions": "Validation and deliberate exceptions"
   }
 }

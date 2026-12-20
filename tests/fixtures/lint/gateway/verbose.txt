@@ -2,6 +2,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
   gateway · compose.yaml · Source
 
+  Standards
   WARN  IMG-01/explicit-tag  5:12  Specify an explicit image tag or digest.
      4 │   gateway:
      5 │     image: registry.example.invalid:5000/team/proxy
@@ -10,6 +11,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       An implicit latest hides the update choice.
       Choose the intended version or digest. Explicit :latest is acceptable.
+      Docker Kit Compose Standards · Images and builds
 
   WARN  FMT-05/property-order  6:5  Place hostname after container_name.
      5 │     image: registry.example.invalid:5000/team/proxy
@@ -21,6 +23,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Expected order: image → container_name → hostname → restart
       Keep the value and attached comments together.
+      Docker Kit Compose Standards · Service properties
 
   WARN  FMT-05/group-gap  9:5  Insert a blank line before environment.
      7 │     container_name: gateway
@@ -34,6 +37,7 @@ Docker Kit · Compose Linter · UNREDACTED
     13 │     ports:
 
       Separate populated groups with one empty line.
+      Docker Kit Compose Standards · Service properties
 
   WARN  CFG-01/mapping-style  10:7  Use mapping syntax for environment.
      9 │     environment:
@@ -45,6 +49,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Changing representation can change native resolution.
       Check duplicates, pass-through names, empty values and interpolation before converting.
+      Docker Kit Compose Standards · Configuration and secrets
 
   WARN  FMT-05/group-gap  13:5  Insert a blank line before ports.
     11 │       - ACCESS_TOKEN
@@ -56,6 +61,7 @@ Docker Kit · Compose Linter · UNREDACTED
     15 │       - "8443:443/tcp"
 
       Separate populated groups with one empty line.
+      Docker Kit Compose Standards · Service properties
 
   WARN  NET-04/explicit-protocol  14:9  Specify an explicit transport protocol.
     13 │     ports:
@@ -65,6 +71,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Docker Kit makes the implicit TCP default visible.
       Append /tcp to retain the default. Preserve the address and port mapping.
+      Docker Kit Compose Standards · Networks, DNS and ports
 
   WARN  FMT-05/service-gap  19:3  Leave two blank lines before service gateway-db.
     17 │     volumes:
@@ -75,6 +82,7 @@ Docker Kit · Compose Linter · UNREDACTED
     20 │     image: postgres:${POSTGRES_VERSION}
 
       Keep attached comments with the following service.
+      Docker Kit Compose Standards · File organization and comments
 
   WARN  CFG-01/quoted-value  24:11  Quote the environment value.
     23 │     environment:
@@ -84,6 +92,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Quoting can change YAML types and leading zeros.
       Confirm the intended string and compare native resolution.
+      Docker Kit Compose Standards · Configuration and secrets
 
   WARN  FMT-05/group-order  27:5  Place volumes after expose.
     27 │     volumes:
@@ -95,6 +104,7 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Expected order: expose → volumes
       Keep the value and attached comments together.
+      Docker Kit Compose Standards · Service properties
 
   WARN  NET-04/explicit-protocol  30:9  Specify an explicit transport protocol.
     29 │     expose:
@@ -103,5 +113,6 @@ Docker Kit · Compose Linter · UNREDACTED
 
       Docker Kit makes the implicit TCP default visible.
       Append /tcp to retain the default. Preserve the address and port mapping.
+      Docker Kit Compose Standards · Networks, DNS and ports
 
   10 warnings · 0 errors

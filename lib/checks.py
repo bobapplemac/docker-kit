@@ -369,6 +369,10 @@ def main():
         active = json.loads(Path(args[1]).read_bytes())
         report = runtime.evaluate(model, active, inventory)
         changes = [r for r in report["differences"] if r["material"]]
+        limitations = sorted({r["comparison"] for r in report["differences"] if r["check"] == "coverage"})
+        if limitations:
+            print("Limited drift comparison:", ", ".join(limitations),
+                  "· Review docker-kit lint --for backup --verbose --redact.", file=sys.stderr)
         for change in changes:
             target = change.get("container") or change["service"]
             print("DRIFT-01", target, change["message"], file=sys.stderr)

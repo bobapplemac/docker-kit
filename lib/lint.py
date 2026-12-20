@@ -6,6 +6,8 @@
 """Read-only Docker Kit diagnostics and source inspection."""
 import argparse
 from bisect import bisect_right
+from functools import cache
+import hashlib
 import json
 from ipaddress import ip_address
 from pathlib import Path
@@ -146,12 +148,47 @@ def span(file, start, end):
 
 try:
     POLICY = json.loads(CATALOG.read_text())
+    if not all(isinstance(POLICY[key], dict) for key in ("referenceTitles", "subcheckSections", "diagnosticSections")):
+        raise ValueError
     SECTIONS = {name: (i, 0) for i, name in enumerate(POLICY["sections"])}
     RANK = {name: (group, i) for group, keys in enumerate(POLICY["groups"], 1)
             for i, name in enumerate(keys)}
 except (OSError, ValueError, KeyError, TypeError):
     sys.stderr.write("Cannot read lint policy. Check the installed catalog or standards/rules.json.\n")
     sys.exit(2)
+
+
+@cache
+def documentation_revision():
+    """Use public provenance only as a hint for links to this installed catalog."""
+    if LIB == Path("/usr/local/lib/docker-kit"):
+        receipt = Path("/var/lib/docker-kit/installed.json")
+        try:
+            info = receipt.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o022 == 0 and info.st_size <= 65536:
+                data = json.loads(receipt.read_bytes())
+                commit = data["commit"]
+                if (isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit) and
+                        data["components"]["standards/rules.json"] == hashlib.sha256(CATALOG.read_bytes()).hexdigest()):
+                    return commit
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            pass
+    return "main"
+
+
+def reference(row):
+    rule = row["rule"]
+    if not rule:
+        return None
+    check = row.get("comparison") or row["check"]
+    if check == "network-namespace":
+        check = "network"
+    section = (POLICY["subcheckSections"].get(rule + "/" + check) or
+               POLICY["diagnosticSections"].get(rule) or POLICY["rules"][rule]["section"])
+    path, anchor = ("standards/" + section).split("#")
+    return dict(title=POLICY["referenceTitles"][section], path=path, anchor=anchor,
+                url=f"https://github.com/bobapplemac/docker-kit/blob/{documentation_revision()}/{path}#{anchor}")
+
 
 PORT = r"[0-9]{1,5}(?:-[0-9]{1,5})?"
 SHORT_PORT = re.compile(r"(?:(\[[a-fA-F0-9:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3}):)?" rf"(?:({PORT}):)?({PORT})")
@@ -235,7 +272,7 @@ class Review:
         self.findings = []
 
     def runtime_evidence(self, diff):
-        rule = "DRIFT-01" if diff["material"] else "HEALTH-01"
+        rule = "DRIFT-01" if diff["material"] or diff["check"] == "coverage" else "HEALTH-01"
         if diff["check"] not in POLICY["diagnostics"][rule]:
             raise ValueError("Unregistered runtime diagnostic")
         for key in ("expected", "observed"):
@@ -924,6 +961,20 @@ def annotation(review, row):
     return context
 
 
+def section(row):
+    if row["result"] in ("failed", "invalid"):
+        return "Configuration and inspection errors"
+    if row["result"] == "unknown" or row["check"] == "coverage":
+        return "Inspection limitations"
+    if row["rule"] == "HEALTH-01":
+        return "Health"
+    if row["rule"] == "DRIFT-01":
+        return "Configuration drift"
+    if row.get("blocks") or row["check"] in ("external-bind", "external-link"):
+        return "Operational restrictions"
+    return "Standards" if row["rule"] else "Inspection notes"
+
+
 def terminal(review, data):
     color = (not review.args.plain and sys.stdout.isatty() and os.environ.get("TERM", "dumb") not in ("", "dumb")
              and "NO_COLOR" not in os.environ)
@@ -936,13 +987,15 @@ def terminal(review, data):
     if verbose:
         title += " · REDACTED" if review.args.redact else " · UNREDACTED"
     names = {"native": "Resolved", "runtime": "Runtime"}
-    layers = ["Source"] + [names[stage] for stage in ("native", "runtime") if data["coverage"][stage] == "complete"]
+    layers = ["Source"] + [names[stage] for stage in ("native", "runtime") if data["coverage"][stage] in ("complete", "partial")]
     header = ([paint(review.project, 1)] if review.project else []) + [review.file, " + ".join(layers)]
     lines = [title, "", "  " + " · ".join(header), ""]
     if not data["findings"]:
-        return "\n".join(lines + ["  " + paint("✓ No findings.", 32)])
-
-    rows = []
+        lines.append("  " + paint("✓ No findings." if layers == ["Source"] else "✓ No findings", 32))
+    groups = {title: [] for title in ("Configuration and inspection errors", "Standards", "Health",
+                                      "Configuration drift", "Operational restrictions", "Inspection limitations",
+                                      "Inspection notes")}
+    widths = [0] * 4
     for row in data["findings"]:
         loc = row["location"]
         line, col = (str(loc["line"]), str(loc["column"])) if loc else ("-", "")
@@ -950,40 +1003,70 @@ def terminal(review, data):
         code = row["rule"] or names.get(row["domain"], row["domain"]).lower()
         if not row["rule"] or verbose:
             code += "/" + row["check"]
-        rows.append((line, col, label, code, tint, row))
-    lw, cw, sw, rw = [max(len(r[i]) for r in rows) for i in range(4)]
-    for line, col, label, code, tint, row in rows:
-        loc = row["location"]
-        pos = line + (":" + col if col else "")
-        if loc and len(data["scope"]["files"]) > 1:
-            pos = loc["file"] + ":" + pos
-        blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
-        subject = row["target"].get("service") if not loc else None
-        description = (subject + " · " if subject else "") + row["message"]
-        evidence = []
-        if row["rule"] in ("DRIFT-01", "HEALTH-01") and row["expected"] is not None:
-            evidence = ["      Expected   " + excerpt(row["expected"]), "      Observed   " + excerpt(row["observed"])]
-        if not verbose:
-            coord = line.rjust(lw) + (":" if col else " ") + col.ljust(cw)
-            if loc and len(data["scope"]["files"]) > 1:
-                coord = pos
-            message = description + blocked
-            if row["result"] == "failed":
-                message += " " + row["action"]
-            lines.append(f"  {paint(coord, 2)}  {paint(label.ljust(sw), tint)}  {code.ljust(rw)}  {message}")
-            lines.extend(evidence)
+        columns = (line, col, label, code)
+        widths = [max(width, len(value)) for width, value in zip(widths, columns)]
+        groups[section(row)].append((*columns, tint, row))
+    lw, cw, sw, rw = widths
+    for title, rows in groups.items():
+        if not rows:
             continue
-        lines.append(f"  {paint(label, tint)}  {code}  {paint(pos, 2)}  {description}{blocked}")
-        if row["target"].get("container"):
-            lines.append("      Container  " + row["target"]["container"])
-        lines.extend(evidence)
-        lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc else [])
-        lines.append("")
-        if row["check"].endswith("-order"):
-            lines.append("      Expected order: " + row["expected"])
-        if row["why"]:
-            lines.append("      " + row["why"])
-        lines.extend(["      " + row["action"], ""])
+        if lines[-1]:
+            lines.append("")
+        lines.append("  " + paint(title, 1))
+        for line, col, label, code, tint, row in rows:
+            loc = row["location"]
+            pos = line + (":" + col if col else "")
+            if loc and len(data["scope"]["files"]) > 1:
+                pos = loc["file"] + ":" + pos
+            blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
+            subject = row["target"].get("service") if not loc else None
+            description = (subject + " · " if subject else "") + row["message"]
+            evidence = []
+            if row["rule"] in ("DRIFT-01", "HEALTH-01") and row["expected"] is not None:
+                evidence = ["      Expected   " + excerpt(row["expected"]), "      Observed   " + excerpt(row["observed"])]
+            if not verbose:
+                coord = (line.rjust(lw) + ":" + col.ljust(cw)) if col else " " * (lw + cw + 1)
+                if loc and len(data["scope"]["files"]) > 1:
+                    coord = pos
+                message = description + blocked
+                if row["result"] == "failed":
+                    message += " " + row["action"]
+                lines.append(f"  {paint(coord, 2)}  {paint(label.ljust(sw), tint)}  {code.ljust(rw)}  {message}")
+                lines.extend("  " + entry for entry in evidence)
+                continue
+            position = "  " + paint(pos, 2) if loc else ""
+            lines.append(f"  {paint(label, tint)}  {code}{position}  {description}{blocked}")
+            if row["target"].get("container"):
+                lines.append("      Container  " + row["target"]["container"])
+            if row.get("comparison"):
+                lines.append("      Comparison  " + row["comparison"].replace("-", " ").replace("_", " "))
+            lines.extend(evidence)
+            lines.extend(annotation(getattr(review, "contexts", {}).get(loc["file"], review), row) if loc else [])
+            if loc:
+                lines.append("")
+            if row["check"].endswith("-order"):
+                lines.append("      Expected order: " + row["expected"])
+            if row["why"]:
+                lines.append("      " + row["why"])
+            if row["check"] == "external-bind":
+                lines.append("      Protect the dataset separately or explicitly include a reviewed symlink target.")
+            elif row["action"] and row["action"] != "Review the selected project and local deployment inputs.":
+                lines.append("      " + row["action"])
+            if ref := reference(row):
+                lines.append("      Docker Kit Compose Standards · " + ref["title"])
+            lines.append("")
+    if "runtime" in data:
+        from inspection import runtime_text
+        if data["findings"] and lines[-1]:
+            lines.append("")
+        lines.extend(runtime_text(data, verbose))
+    if "readiness" in data:
+        from inspection import readiness_text
+        if not lines[-1]:
+            lines.pop()
+        lines.append(readiness_text(data, verbose))
+    if not data["findings"]:
+        return "\n".join(lines)
     if lines[-1]:
         lines.append("")
     counts = []
@@ -995,7 +1078,10 @@ def terminal(review, data):
         counts.append("Source inspection incomplete.")
     for layer in ("native", "runtime"):
         if data["coverage"][layer] in ("partial", "failed", "blocked", "unavailable"):
-            counts.append(names[layer] + " inspection incomplete.")
+            if layer == "runtime" and data.get("limitations") and not data["summary"]["unknown"]:
+                counts.append("Limited drift coverage")
+            else:
+                counts.append(names[layer] + " inspection incomplete.")
     lines.append("  " + " · ".join(counts))
     output = "\n".join(lines)
     if len(output.encode()) > MAX_REPORT:
@@ -1042,8 +1128,9 @@ def source_report(args, *, fragment=False, failure=None):
     finally:
         signal.alarm(0)
     data = report(review)
-    # Budget the worst-case snippet size for every row in every presentation.
-    fixed = sum(len(json.dumps(dict(row, snippet=None), ensure_ascii=False, indent=2).encode()) + 800
+    # Reserve room for snippets and standards links independently of presentation.
+    fixed = sum(len(json.dumps(dict(row, snippet=None), ensure_ascii=False, indent=2).encode()) +
+                (1200 if row["rule"] else 800)
                 for row in data["findings"])
     if fixed + 2048 >= MAX_REPORT:
         review.findings.clear()
@@ -1063,6 +1150,10 @@ def main():
     args = arguments()
     data, output = inspect_request(args, source_report, terminal, identifier)
     if args.format == "json":
+        for report_data in data.get("stacks", [data]):
+            for row in report_data["findings"]:
+                if ref := reference(row):
+                    row["reference"] = ref
         output = json.dumps(data, ensure_ascii=False, indent=2)
     print(output, flush=True)
     return data["exitCode"]

@@ -2,6 +2,7 @@ Docker Kit · Compose Linter
 
   gateway · compose.yaml · Source
 
+  Standards
    5:12  WARN  IMG-01  Specify an explicit image tag or digest.
    6:5   WARN  FMT-05  Place hostname after container_name.
    9:5   WARN  FMT-05  Insert a blank line before environment.

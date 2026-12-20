@@ -101,6 +101,10 @@ def run(args, *, cwd="/", network=False, variables=None):
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
     if proc.returncode:
+        # A missing image makes the whole batch exit 1, but the CLI still
+        # returns JSON for found IDs. Only accept exact matches in attach_images.
+        if network and args[:2] == ["image", "inspect"] and proc.returncode == 1:
+            return bytes(output), bytes(errors)
         if network:
             raise Failure("inventory", "Cannot inspect all containers on the local Docker socket.")
         if b"required variable" in errors or b"env file" in errors or b"required value" in errors:
@@ -132,7 +136,7 @@ def attach_images(rows):
         return
     try:
         images = json.loads(run(["image", "inspect", *ids], network=True)[0])
-        configs = {i["Id"]: i["Config"] for i in images}
+        configs = {i["Id"]: i["Config"] for i in images if isinstance(i, dict) and isinstance(i.get("Config"), dict)}
         for row in rows:
             if row.get("Image") in configs:
                 row["ImageConfig"] = configs[row["Image"]]

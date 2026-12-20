@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r12 · 2026-12-19
+
+- Compare removed execution and identity overrides with image defaults and generated Docker values. Preserve mandatory backup checks and require separate consent for confirmed material drift.
+- Report limited supplementary comparisons separately from health and mandatory prerequisites. Group terminal findings, refine the host summary and link diagnostics to the portable standards.
+- Clarify shared networking and excluded external storage. Add a tested Miniflux deployment with PostgreSQL and Caddy alongside Beacon and Ledger.
+
 ## r11 · 2026-12-19
 
 - Replace per-file revisions with one global revision in all five commands, help, installation provenance and update checks.

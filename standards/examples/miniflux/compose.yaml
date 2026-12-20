@@ -1,0 +1,87 @@
+name: miniflux
+
+networks:
+  docker-internal:
+    external: true
+  frontend: {}
+  database:
+    internal: true
+
+services:
+  miniflux:
+    image: miniflux/miniflux:2.3.6
+    container_name: miniflux
+    hostname: "${DOCKER_HOSTNAME:?Set DOCKER_HOSTNAME}-miniflux"
+    restart: unless-stopped
+    depends_on:
+      miniflux-db:
+        condition: service_healthy
+
+    environment:
+      DATABASE_URL: "postgres://miniflux:${MINIFLUX_PASSWORD:?Set a hex database password}@miniflux-db/miniflux?sslmode=disable"
+      RUN_MIGRATIONS: "1"
+
+    networks: [frontend, database]
+    expose: ["8080/tcp"]
+
+    healthcheck:
+      test: ["CMD", "/usr/bin/miniflux", "-healthcheck", "auto"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+
+  miniflux-db:
+    image: postgres:17-alpine
+    container_name: miniflux-db
+    hostname: "${DOCKER_HOSTNAME}-miniflux-db"
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set the PostgreSQL administrator password}"
+      MINIFLUX_PASSWORD: "${MINIFLUX_PASSWORD}"
+
+    networks: [database]
+    expose: ["5432/tcp"]
+
+    volumes:
+      - ./database/data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "miniflux", "-d", "miniflux"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+
+  miniflux-caddy:
+    image: caddy:2-alpine
+    container_name: miniflux-caddy
+    hostname: "${DOCKER_HOSTNAME}-miniflux-caddy"
+    restart: unless-stopped
+    depends_on:
+      miniflux:
+        condition: service_healthy
+
+    networks:
+      docker-internal:
+        aliases: ["miniflux.docker.internal"]
+      frontend: {}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-18080}:80/tcp"
+
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

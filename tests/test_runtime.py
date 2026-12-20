@@ -6,6 +6,7 @@
 """Runtime evidence using project-filtered Docker inspect fixtures."""
 import json
 from pathlib import Path
+import socket
 import sys
 import unittest
 
@@ -16,11 +17,13 @@ import runtime
 
 def container(service="app", status="running", health="healthy", code=0):
     state = dict(Status=status, Running=status == "running", ExitCode=code)
-    config = dict(Labels={runtime.PREFIX + "service": service}, Image="local:1", Env=["PATH=/bin"])
+    config = dict(Labels={runtime.PREFIX + "service": service, runtime.PREFIX + "project": "demo",
+                          runtime.PREFIX + "container-number": "1"}, Image="local:1", Env=["PATH=/bin"],
+                  Hostname="a"*12, Cmd=None, Entrypoint=None)
     if health:
         state["Health"] = {"Status": health}
         config["Healthcheck"] = {"Test": ["CMD", "true"]}
-    return dict(Name="/demo-" + service, State=state, Config=config, ImageConfig={"Env": ["PATH=/bin"]},
+    return dict(Id="a"*64, Name="/demo-" + service + "-1", State=state, Config=config, ImageConfig={"Env": ["PATH=/bin"]},
                 HostConfig={"RestartPolicy": {"Name": "no"}, "NetworkMode": "none"})
 
 
@@ -34,7 +37,7 @@ class Runtime(unittest.TestCase):
         result = runtime.evaluate(self.full, active or self.full, inventory)
         catalog = json.loads((ROOT/"standards/rules.json").read_text())["diagnostics"]
         for diff in result["differences"]:
-            self.assertIn(diff["check"], catalog["DRIFT-01" if diff["material"] else "HEALTH-01"])
+            self.assertIn(diff["check"], catalog["DRIFT-01" if diff["material"] or diff["check"] == "coverage" else "HEALTH-01"])
         return result
 
     def test_scale(self):
@@ -92,6 +95,79 @@ class Runtime(unittest.TestCase):
         self.assertEqual(len(result["inventory"]), 2)
         self.assertTrue(result["partial"])
 
+    def test_removed_execution_overrides(self):
+        for field, key in (("command", "Cmd"), ("entrypoint", "Entrypoint")):
+            with self.subTest(field=field):
+                self.live["ImageConfig"][key] = ["private-default"]
+                self.live["Config"][key] = ["private-value"]
+                self.app[field] = ["private-value"]
+                self.assertFalse(self.evaluate([self.live])["differences"])
+                self.app[field] = ["private-change"]
+                self.assertEqual(self.evaluate([self.live])["changes"], [field])
+                del self.app[field]
+                result = self.evaluate([self.live])
+                self.assertEqual(result["changes"], [field])
+                self.assertEqual(result["differences"][0]["expected"], "image default")
+                self.assertNotIn("private", json.dumps(result))
+                self.live["Config"][key] = None
+                self.assertEqual(self.evaluate([self.live])["changes"], [field])
+                self.live["ImageConfig"][key] = None
+
+    def test_engine_argument_defaults(self):
+        self.live["ImageConfig"].update(Cmd=["true"], Entrypoint=["echo"])
+        # Observed with docker compose create, Engine 29.10.2.
+        for cmd, entry, args, program in [
+                (None, None, ["true"], ["echo"]), ([], None, ["true"], ["echo"]),
+                (None, [], ["true"], []), ([], [], ["true"], []),
+                (None, ["printf"], None, ["printf"]), ([], ["printf"], None, ["printf"]),
+                (["$$arg"], [], ["$arg"], []), (["true"], [""], ["true"], None)]:
+            with self.subTest(cmd=cmd, entry=entry):
+                self.app.update(command=cmd, entrypoint=entry)
+                self.live["Config"].update(Cmd=args, Entrypoint=program)
+                self.assertFalse(self.evaluate([self.live])["differences"])
+
+    def test_unavailable_execution_defaults(self):
+        del self.live["ImageConfig"]
+        self.live["Config"]["Cmd"] = ["private"]
+        result = self.evaluate([self.live])
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["health"], ["healthy"])
+        self.assertTrue(result["partial"])
+        self.assertEqual({d["comparison"] for d in result["differences"]},
+                         {"command", "entrypoint", "environment"})
+        self.assertNotIn("private", json.dumps(result))
+        self.app["entrypoint"] = ["private"]
+        self.assertEqual(set(self.evaluate([self.live])["changes"]), {"command", "entrypoint"})
+        self.live["ImageConfig"] = {"Cmd": ["old"]}
+        del self.app["entrypoint"]
+        self.app["image"] = "another:1"
+        self.assertEqual(self.evaluate([self.live])["changes"], ["image"])
+
+    def test_generated_identity(self):
+        self.live["Name"] = "/demo_app_1"
+        self.assertFalse(self.evaluate([self.live])["differences"])
+        self.live["Name"] = "/custom"
+        self.live["Config"]["Hostname"] = "custom"
+        self.assertEqual(self.evaluate([self.live])["changes"], ["container_name", "hostname"])
+        self.app.update(container_name="custom", hostname="custom")
+        self.assertFalse(self.evaluate([self.live])["differences"])
+        del self.app["container_name"], self.app["hostname"]
+        del self.live["Config"]["Labels"][runtime.PREFIX+"container-number"]
+        self.app["network_mode"] = "service:other"
+        result = self.evaluate([self.live])
+        self.assertEqual(result["changes"], [])
+        self.assertEqual({d["comparison"] for d in result["differences"]},
+                         {"container_name", "network-namespace"})
+
+    def test_removed_properties(self):
+        del self.app["image"]
+        self.app["build"] = {"context": "."}
+        self.live["HostConfig"].update(Memory=1024, RestartPolicy={"Name": "always"},
+                                       PortBindings={"80/tcp": [{"HostPort": "8080", "HostIp": ""}]})
+        self.assertEqual(self.evaluate([self.live])["changes"], ["image", "limits", "ports", "restart"])
+        self.live["Config"]["Image"] = "demo-app"
+        self.assertEqual(self.evaluate([self.live])["changes"], ["limits", "ports", "restart"])
+
     def test_environment(self):
         self.app["environment"] = {"SECRET": "new-private", "MISSING": "private", "ESC": "a$$b"}
         self.live["Config"]["Env"] += ["SECRET=old-private", "ADDED=private", "ESC=a$b"]
@@ -119,6 +195,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["health"], ["degraded"])
 
     def test_material_fields(self):
+        self.live["Config"]["Hostname"] = socket.gethostname()
         self.app.update(command=["private"], entrypoint=["private"], image="app:2", restart="always",
                         cpus=0.5, mem_limit="1024", pids_limit=10, ports=[{"target": 80, "published": "8080"}],
                         network_mode="host")
@@ -136,7 +213,7 @@ class Runtime(unittest.TestCase):
         del self.app["network_mode"]
         self.full["networks"] = {"net": {"name": "bridge"}}
         self.app["networks"] = {"net": {"aliases": ["web.local"]}}
-        aliases = ["demo-app", "app"]
+        aliases = ["demo-app-1", "app"]
         self.live["NetworkSettings"] = {"Networks": {"bridge": {"Aliases": aliases}}}
         self.assertEqual(self.evaluate([self.live])["changes"], ["network"])
         aliases.append("web.local")

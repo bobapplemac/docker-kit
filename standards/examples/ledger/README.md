@@ -2,6 +2,8 @@
 
 PostgreSQL 17 with a stack-local database, a loopback-only listener and an in-container readiness check. Start from an empty database directory on a regular Docker host with Compose. Reserve port 5432 or set PG_PORT. Run the following once on a fresh checkout with OpenSSL available.
 
+The database stays on the project network so unrelated services on `docker-internal` cannot connect over that bridge. It needs no host gateway entry. In a larger stack, connect the application to the database's private network and omit the host port unless a local client needs it.
+
 ```bash
 umask 077
 test ! -e .env && printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env

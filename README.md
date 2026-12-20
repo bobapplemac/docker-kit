@@ -29,10 +29,11 @@ Docker Kit · Compose Linter
 
   ledger · compose.yaml · Source + Resolved + Runtime
 
-  ✓ No findings.
-  1 container · healthy · 0 drift differences in 0 categories
+  ✓ No findings
+  ✓ 1 healthy container
+  ✓ No configuration drift
 
-  Operational readiness · inspected prerequisites only
+  Operational readiness
     Backup                 ✓ Ready
     Restore prerequisites  ✓ Ready
     Monitoring             ✓ Ready
@@ -42,7 +43,7 @@ Run `docker-kit lint --source --strict --json compose.yaml` for deterministic of
 
 ## Author and operate
 
-- Read the [portable Compose guide](standards/compose.md) and try [Beacon](standards/examples/beacon/README.md) or [Ledger](standards/examples/ledger/README.md). Keep deployment values private and local.
+- Read the [portable Compose guide](standards/compose.md) and try [Miniflux behind Caddy](standards/examples/miniflux/README.md) with PostgreSQL. For smaller examples see [Beacon](standards/examples/beacon/README.md) or [Ledger](standards/examples/ledger/README.md). Keep deployment values private and local.
 - See [installation and host settings](docs/host.md) for revision reporting, updates, exact repair and removal. [Engine management](docs/engine.md) covers ownership, profiles and networking. A compatible unmanaged Engine is supported.
 - Installed stacks normally live at `/opt/<stack>/compose.yaml`. Configure the root in `/etc/docker-kit.yaml`. Review [operational prerequisites](docs/checks.md) and protect external data separately.
 - The tested target is rootful Docker on Debian 13 amd64 with systemd. Resolved inspection needs a compatible Compose plugin and local network namespace support. Runtime inspection requires authorized access to the local Docker socket. No automatic privilege escalation during lint. Only resolve trusted projects. Verbose lint can display credentials even in redirected output.

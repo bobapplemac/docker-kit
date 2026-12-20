@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import subprocess
 import tempfile
 import unittest
@@ -278,6 +279,39 @@ class C3(Lint):
         self.assertEqual(data["ruleset"], self.report(BASE+"app:1\n")["ruleset"])
         self.assertEqual({k for k,v in data["rules"].items() if v["coverage"] == "partial"},
                          {"ID-02","IMG-01","FMT-01","FMT-05","CFG-01","NET-04"})
+
+    def test_standards_references(self):
+        catalog = json.loads((ROOT/"standards/rules.json").read_text())
+        rules = catalog["rules"]
+        checks = {(key, check) for key, rule in rules.items() for check in rule.get("checks", [])}
+        checks.update((row["rule"], key) for key, row in catalog["inspection"].items())
+        checks.update((key, check) for key, group in catalog["diagnostics"].items() for check in group)
+        sections = catalog["subcheckSections"]
+        self.assertLessEqual(set(sections), {f"{key}/{name}" for key, name in checks})
+        self.assertEqual(catalog["diagnostics"].keys(), catalog["diagnosticSections"].keys())
+        titles = catalog["referenceTitles"]
+        for key, name in checks:
+            default = catalog["diagnosticSections"].get(key) or rules[key]["section"]
+            self.assertIn(sections.get(f"{key}/{name}", default), titles)
+        for section in [r["section"] for r in rules.values() if "section" in r]:
+            if "#" in section:
+                self.assertIn(section, titles)
+            else:
+                self.assertTrue((ROOT/"standards"/section).is_file())
+        for section, title in titles.items():
+            path, anchor = section.split("#")
+            doc = (ROOT/"standards"/path).read_text()
+            self.assertEqual(doc.splitlines().count("## " + title), 1)
+            self.assertEqual(anchor, re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-"))
+
+        rows = self.report(BASE + "app\n    environment:\n      TZ: UTC\n")["findings"]
+        self.assertEqual([row["reference"]["anchor"] for row in rows],
+                         ["images-and-builds", "service-properties", "configuration-and-secrets"])
+        for row in rows:
+            ref = row["reference"]
+            self.assertEqual(ref["path"], "standards/compose.md")
+            self.assertEqual(ref["title"], titles["compose.md#" + ref["anchor"]])
+            self.assertTrue(ref["url"].endswith("/main/standards/compose.md#" + ref["anchor"]))
 
     def test_diagnostic_safety_and_locations(self):
         source = BASE + '"nginx" # untrusted\u202e\n'
