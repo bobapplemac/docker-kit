@@ -12,13 +12,25 @@ curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install
 
 A fresh host offers Docker Engine and Docker Kit together. With Docker already present, the default is toolkit only. Without an interactive terminal, Engine changes require explicit authorization. For an independent Engine choose Engine only. For a development checkout use `./bin/docker-kit lint --source .` with Debian python3 and python3-yaml.
 
-**Upgrading from r13?** Rerun the bootstrap above once and select Update Docker Kit. The r13 updater will reject the new component layout before writing files. See [migration and unattended options](docs/host.md#migrate-earlier-installations).
+**Upgrading from r16?** Rerun the bootstrap with `--tools-only` for the new terminal dependency, or follow the ordinary update with `sudo docker-kit doctor --repair` if it is missing. Move any development-era local preferences to `.docker-kit/config.yaml` after review. See [migration and unattended options](docs/host.md#migrate-earlier-installations).
+
+## Prepare a trusted recipe
+
+```bash
+cd /opt/miniflux
+docker-kit setup
+docker-kit setup --check
+docker compose up -d --wait
+```
+
+Run the last command yourself once the checks pass. [Setup](docs/setup.md) saves accepted deployment values, prepares declared resources and suggests native commands. It never deploys an application. See the [worked example](standards/examples/miniflux/README.md) and [recipe guide](standards/setup.md).
 
 ## Everyday commands
 
 | Utility | Common use |
 |---|---|
-| [docker-kit show](docs/show.md) | Run `docker-kit show` in a trusted stack to read the recipe with local values. Output includes credentials by default, even in pipes. Use `--redact` and review before sharing. |
+| [docker-kit setup](docs/setup.md) | Inspect one stack with `docker-kit setup --check`. Run `docker-kit setup` to prepare it or review outstanding changes. |
+| [docker-kit show](docs/show.md) | Run `docker-kit show` in a trusted stack to read the recipe with local values. Only declared secrets and recognized references are masked. Review before sharing. |
 | [docker-kit lint](docs/lint.md) | Run `docker-kit lint` inside a stack or outside one for the host overview. Inspect toolkit and Engine with `sudo docker-kit doctor --check`. |
 | [docker-backup](docs/backup-restore.md) | Preview `sudo docker-backup ledger --dry-run`. Ordinary backups stop and resume the original running containers. |
 | [docker-restore](docs/backup-restore.md) | Review `sudo docker-restore ARCHIVE.tar.gz --list` before restoring a trusted archive into a new directory. |
@@ -35,12 +47,13 @@ Docker Kit · Compose Linter
   ✓ No configuration drift
 
   Operational readiness
+    Setup                  ✓ Complete
     Backup                 ✓ Ready
     Restore prerequisites  ✓ Ready
     Monitoring             ✓ Ready
 ```
 
-Use [stack preferences](standards/settings.md) to keep recipe choices separate from local ones. Inspect origins with `docker-kit show --settings -v`. List exceptions with `docker-kit lint --waivers`, try a run with `--no-waivers` or manage local choices interactively with `--waive` and `--unwaive`.
+Use [stack preferences](standards/settings.md) to keep recipe choices separate from local ones. Inspect origins with `docker-kit show --config -v`. List exceptions with `docker-kit lint --waivers`, try a run with `--no-waivers` or manage local choices interactively with `--waive` and `--unwaive`.
 
 Run `docker-kit lint --source --strict --json compose.yaml` for deterministic offline feedback. Use `docker-kit lint ledger --for backup` to investigate a particular operation. Each utility verifies fresh evidence when it runs. A green report cannot predict a future mount failure or guarantee destination capacity.
 
@@ -49,7 +62,7 @@ Run `docker-kit lint --source --strict --json compose.yaml` for deterministic of
 - Read the [portable Compose guide](standards/compose.md) and try [Miniflux behind Caddy](standards/examples/miniflux/README.md) with PostgreSQL. For smaller examples see [Beacon](standards/examples/beacon/README.md) or [Ledger](standards/examples/ledger/README.md). Keep deployment values private and local.
 - See [installation and host settings](docs/host.md) for revision reporting, updates, exact repair and removal. [Engine management](docs/engine.md) covers ownership, profiles and networking. A compatible unmanaged Engine is supported.
 - Installed stacks normally live at `/opt/<stack>/compose.yaml`. Configure the root in `/etc/docker-kit.yaml`. Review [operational prerequisites](docs/checks.md) and protect external data separately.
-- The tested target is rootful Docker on Debian 13 amd64 with systemd. Resolved inspection needs a compatible Compose plugin and local network namespace support. Runtime inspection requires authorized access to the local Docker socket. No automatic privilege escalation during lint. Only resolve trusted projects. Verbose lint can display credentials even in redirected output.
+- The tested target is rootful Docker on Debian 13 amd64 with systemd. Resolved inspection needs a compatible Compose plugin and local network namespace support. Runtime inspection requires authorized access to the local Docker socket. No automatic privilege escalation during lint. Only resolve trusted projects. `--show-secrets` discloses declared values in previews and relevant diagnostics. Unclassified credentials may always appear.
 
 ## Project
 

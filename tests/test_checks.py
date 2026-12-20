@@ -14,6 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import checks
+import settings
 
 
 class Inspection(unittest.TestCase):
@@ -23,6 +24,7 @@ class Inspection(unittest.TestCase):
         self.base = Path(temporary.name)
         self.root = self.base / "configured" / "workshop"
         self.root.mkdir(parents=True)
+        self.root.chmod(0o700)
         self.data = self.root / "data"
         self.data.mkdir()
         self.spec = {"volumes": [{"type": "bind", "source": str(self.data), "target": "/app"}]}
@@ -36,7 +38,7 @@ class Inspection(unittest.TestCase):
 
     def inspect(self, **options):
         return checks.inspect(self.model, "workshop", self.root, self.inventory,
-                              active_model=self.model, **options)
+                              active_model=self.model, preferences=settings.Settings(), **options)
 
     def failure(self, check, blocked=("backup", "restore"), **options):
         rows = self.inspect(**options)
@@ -49,7 +51,8 @@ class Inspection(unittest.TestCase):
     def test_unknown(self):
         self.assertEqual(set(checks.readiness(self.inspect()).values()), {"ready"})
         self.assertEqual(set(checks.readiness(checks.inspect(None, "workshop", self.root)).values()), {"unknown"})
-        self.assertEqual(checks.readiness(checks.inspect(self.model, "workshop", self.root)),
+        self.assertEqual(set(checks.readiness(checks.inspect(self.model, "workshop", self.root)).values()), {"unknown"})
+        self.assertEqual(checks.readiness(checks.inspect(self.model, "workshop", self.root, preferences=settings.Settings())),
                          {"backup": "unknown", "restore": "ready", "monitor": "unknown"})
         self.inventory[0].pop("Mounts")
         self.assertEqual(checks.readiness(self.inspect())["backup"], "unknown")
@@ -170,6 +173,9 @@ class Inspection(unittest.TestCase):
             return subprocess.run([sys.executable, "-I", "-B", ROOT / "lib/checks.py", phase,
                                    "workshop", self.root, model, *extra], capture_output=True, timeout=5)
 
+        self.assertNotEqual(gate("backup", runtime).returncode, 0)
+        (self.root/"compose.yaml").write_text("name: workshop\nservices: {}\n")
+        (self.root/"compose.yaml").chmod(0o600)
         self.assertEqual(gate("backup", runtime).returncode, 0)
         runtime.write_text("{}")
         self.assertNotEqual(gate("backup", runtime).returncode, 0)

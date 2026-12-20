@@ -107,7 +107,9 @@ def run(args, *, cwd="/", network=False, variables=None):
             return bytes(output), bytes(errors)
         if network:
             raise Failure("inventory", "Cannot inspect all containers on the local Docker socket.")
-        if b"required variable" in errors or b"env file" in errors or b"required value" in errors:
+        if b"env file" in errors and b"required variable" not in errors and b"required value" not in errors:
+            unavailable("Review the required service environment file and its permissions.")
+        if b"required variable" in errors or b"required value" in errors:
             unavailable("Required deployment inputs are missing. Review the selected environment file.")
         if b"validating " in errors or b"invalid compose project" in errors:
             raise Failure("invalid", "Compose rejected the selected project. Check schema and references.", "invalid")
@@ -281,6 +283,13 @@ def render(base, command, profiles, variables=None, *, definitions=False):
     model = json.loads(out)
     if not isinstance(model, dict) or not isinstance(model.get("services"), dict) or not model.get("name"):
         raise Failure("model", "Compose returned an incomplete project model.")
+    # Compose JSON escapes literal dollars for replay. Filesystem consumers
+    # require the actual path Docker mounts, not a replayable Compose scalar.
+    for service in model["services"].values():
+        for mount in service.get("volumes", []):
+            for key in ("source", "target"):
+                if key in mount:
+                    mount[key] = mount[key].replace("$$", "$")
     return model, b"variable is not set" in err
 
 
@@ -341,22 +350,6 @@ def resolve(reviews, args):
         notices.append(("ambient-unknown", "Other referenced shell inputs were excluded. Their effect is unknown."))
     if missing:
         notices.append(("unset", "Compose substituted an empty value. Check local deployment inputs."))
-    try:
-        example = read_local(base/".env.example", optional=True)
-        if example is not None:
-            example = example.decode()
-    except (Failure, OSError, UnicodeError):
-        notices.append(("template-unused", "Could not safely inspect .env.example. Review it locally."))
-        example = None
-    required = set(re.findall(r"(?<!\$)\$\{(\w+):?\?", source))
-    if required and example is None:
-        notices.append(("template", "Document required deployment inputs in a safe .env.example."))
-    if example is not None:
-        documented = set(re.findall(r"(?m)^(?:export +)?([A-Za-z_]\w*)=", example))
-        if required - documented:
-            notices.append(("template-missing", "Document missing required variables in .env.example."))
-        if documented - names and not any(s.get("env_file") for s in full["services"].values()):
-            notices.append(("template-unused", "Review template entries without visible source references."))
     if any(read_local(path, optional=True) != original for path, original in inputs.items()):
         unavailable("A selected input changed during inspection. Retry with stable files.")
     return full, active, notices, inputs[env] is not None
@@ -385,10 +378,22 @@ def operation(action, base, work, destination=None):
     for path, raw in sorted(inputs.items()):
         digest.update(os.fsencode(path.relative_to(base)) + b"\0")
         digest.update(hashlib.sha256(raw).digest() if raw is not None else bytes(32))
+    if action in ("backup", "verify", "stage", "published", "start"):
+        import config
+        import localfiles
+        localfiles.private_directory(base)
+        for path in (base/localfiles.LOCAL, config.HOST):
+            raw = localfiles.read(path)
+            digest.update(hashlib.sha256(raw).digest() if raw is not None else bytes(32))
     signature = work/"inputs.sha256"
     if action in ("verify", "start", "published"):
         if signature.read_bytes() != digest.digest():
             unavailable("Compose inputs changed. Review the project and retry.")
+        if action in ("verify", "start"):
+            import filesystem
+            current = filesystem.operational_storage(base, json.loads((work/"compose.json").read_bytes()))
+            if json.dumps(current) != (work/"storage.json").read_text():
+                unavailable("Declared storage identity changed. Review before resuming.")
         if action == "start":
             with tempfile.TemporaryDirectory() as home:
                 env = dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home)

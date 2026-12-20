@@ -320,6 +320,10 @@ PY
 }
 
 check_storage() {
+    if ! verify_inputs; then
+        printf '%s\n' 'docker-backup: Cannot verify declarations or storage prerequisites.' >&2
+        return 1
+    fi
     if ! storage_identity > "$work/current-storage"; then
         printf '%s\n' 'docker-backup: Required storage inspection failed or timed out.' >&2
         return 1
@@ -421,6 +425,9 @@ jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die '
 compose_inputs() {
     timeout -k 2 70 /usr/bin/python3 -I -B "$lib/native.py" "$1" "$source" "$work" ||
         die 'Cannot verify Compose files. Check the deployment inputs before backup.'
+}
+verify_inputs() {
+    timeout -k 2 70 /usr/bin/python3 -I -B "$lib/native.py" verify "$source" "$work"
 }
 compose_inputs backup
 # Check both the declared paths and the mounts of existing containers.
@@ -644,7 +651,6 @@ fi
 mkdir -p -- "$destination"
 stage=$(mktemp -d -- "$destination/.docker-kit-backup.XXXXXXXX")
 stage_identity=$(stat -Lc '%d:%i' -- "$stage")
-compose_inputs verify
 check_project preflight || die 'Project membership, configuration or state changed. Review and retry.'
 check_storage || die 'Storage changed before backup.'
 if (( ${#running[@]} )); then
@@ -660,7 +666,6 @@ guard_cold_storage() {
     fi
 }
 guard_cold_storage
-compose_inputs verify
 archive_size cold
 (( included <= limit )) || die 'Cold backup exceeds the authorized size.'
 check_capacity

@@ -14,4 +14,7 @@ Docker Kit · Compose Linter
   27:5   WARN  FMT-05  Place volumes after expose.
   30:9   WARN  NET-04  Specify an explicit transport protocol.
 
-  10 warnings · 0 errors
+  Setup recommendations
+  25:26  WARN  CFG-05  POSTGRES_PASSWORD may contain a secret.
+
+  11 warnings · 0 errors

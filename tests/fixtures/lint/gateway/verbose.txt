@@ -1,4 +1,4 @@
-Docker Kit · Compose Linter · UNREDACTED
+Docker Kit · Compose Linter · Showing secrets
 
   gateway · compose.yaml · Source
 
@@ -115,4 +115,18 @@ Docker Kit · Compose Linter · UNREDACTED
       Append /tcp to retain the default. Preserve the address and port mapping.
       Docker Kit Compose Standards · Networks, DNS and ports
 
-  10 warnings · 0 errors
+  Setup recommendations
+  WARN  CFG-05/secret-classification  25:26  POSTGRES_PASSWORD may contain a secret.
+    24 │       TZ: UTC
+    25 │       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set locally}"
+       │                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+      Declare secret: true to mask this variable, or false for an intentional public value.
+      Suggested declaration
+        x-docker-kit:
+          environment:
+            POSTGRES_PASSWORD:
+              secret: true
+      Docker Kit Compose Standards · Disclosure
+
+  11 warnings · 0 errors

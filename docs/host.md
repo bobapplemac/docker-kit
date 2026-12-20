@@ -2,7 +2,7 @@
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie, root or sudo, Bash, GNU tar, curl and CA certificates. The Engine requires systemd and access to Docker's APT repository. Docker Kit installs missing prerequisites from Debian with APT. These include jq, iproute2, util-linux, curl, ca-certificates, python3, python3-yaml and acl. A minimal host without Python first needs the bootstrap's Python installation.
+Use Debian 13 Trixie, root or sudo, Bash, GNU tar, curl and CA certificates. The Engine requires systemd and access to Docker's APT repository. Docker Kit installs missing prerequisites from Debian with APT. These include jq, iproute2, util-linux, curl, ca-certificates, python3, python3-yaml, python3-prompt-toolkit and acl. Only interactive stack setup imports the terminal library. A minimal host without Python first needs the bootstrap's Python installation.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
@@ -31,6 +31,10 @@ These are independent examples. Engine-only setup defaults to upstream settings.
 
 ### Migrate earlier installations
 
+For r16 and earlier the installed updater checks its **own** dependency list. After `sudo docker-kit update` run `sudo docker-kit doctor --check`. If the new terminal package is missing, use `sudo docker-kit doctor --repair` and verify again. For one pass use the current tools-only bootstrap below. This does not change Docker or running applications.
+
+Review local development preferences before moving them to `.docker-kit/config.yaml` beside the primary Compose file. Use a private `0700` directory and a `0600` file. No automatic conversion or legacy aliases are provided. Verify with `docker-kit show --config -v` and review [secret classifications](../standards/setup.md#disclosure) before sharing reports.
+
 From r13, repeat the standard curl command above once. Choose **Update Docker Kit** on the existing installation. For a tools-only refresh without the menu, use the following command. With a terminal, review and confirm the plan.
 
 ```bash
@@ -44,7 +48,7 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | Path | Purpose |
 |---|---|
 | `/usr/local/bin/docker-*` | Five commands, mode 0755 |
-| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses show.py, projects.py, native.py and shared inspection code. settings.py resolves stack preferences and waivers.py handles lint dispositions and interactive edits. |
+| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses show.py, projects.py, native.py and shared inspection code. settings.py resolves stack preferences and waivers.py handles lint dispositions and interactive edits. [Setup](setup.md) uses setup.py, terminal.py, environment.py, filesystem.py and accounts.py. Disclosure and local writes are shared in disclosure.py and localfiles.py. |
 | `/usr/local/share/docker-kit/rules.json` | Installed machine-readable catalog |
 | `/usr/local/share/docker-kit/REVISION` | Installed revision for help and version reporting |
 | `/etc/docker-kit.yaml` | Optional operator settings |
@@ -53,7 +57,7 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
 
-Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --settings` or lint on a stack for stack-schema diagnostics.
+Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
 
 Initial installation creates a commented reference. Missing, empty and commented YAML use built-in defaults. Set `stack_root: /srv/docker` to use a dedicated, existing root-owned directory instead of `/opt`. Use an absolute path with real directory components protected against group or other writes. Changing it moves no data. Protect the file with `chmod 600 /etc/docker-kit.yaml` **before** adding [monitor settings](monitor.md). If the YAML is absent on migration, the installer imports protected `/etc/docker-kit/monitor.json` and leaves the original intact. Review and archive that original separately to avoid a future reimport. Existing YAML stays operator-owned. If inaccessible, inspect as an authorized account. Even explicit source checks need readable preferences to apply exceptions.
 
@@ -73,6 +77,10 @@ The receipt records one global `revision`, ruleset, UTC installation time and co
 The protected receipt establishes ownership. Unchanged obsolete modules retire automatically. Missing retired files are harmless. Unknown regular files are reported and kept. Unexpected symlinks, unsafe ownership, unsupported objects and import shadows require manual review. Do not put local Python code or bytecode in the installed library.
 
 Review the plan before confirming. A separate default-No prompt lists local implementation edits and new destinations that already exist. Save any changes you want to keep yourself. Replacement and removal do not make automatic copies. Ordinary `--yes` refuses edits. For deliberate automation use `sudo docker-kit update --yes --replace-modified` or `sudo docker-kit doctor --repair --yes --replace-modified`. The bootstrap accepts `--tools-only --replace-modified`. The flag authorizes only the listed implementation replacements or removals. It never waives path safety or changes operator settings. Only explicit uninstall with `--purge` removes the recognized host configuration.
+
+## Prepare a stack
+
+Use [docker-kit setup](setup.md) on an individual trusted stack. Local setup never creates networks or changes Engine settings. Use doctor to diagnose host prerequisites.
 
 ## Validate Compose stacks
 
@@ -99,7 +107,7 @@ Doctor inspects protected records, managed files, Debian dependencies and host c
 
 Missing prerequisites may be installed. If APT would upgrade installed packages, review that transaction separately. Toolkit repair never adopts an Engine, restarts a daemon or changes a stack. Use the separate [Engine repair preview](engine.md) before authorizing infrastructure changes.
 
-Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. `--purge` also removes the recognized host YAML after validation. Both retain Debian prerequisites, preserved edits, legacy settings, Engine and monitoring history, Docker, volumes, stacks and backups. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
+Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. `--purge` also removes the recognized host YAML after validation. Both retain Debian prerequisites, preserved edits, legacy settings, Engine and monitoring history, Docker, volumes, stacks and backups. Local deployment files, data and declared system accounts remain. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
 
 ## Recover from a failed run
 

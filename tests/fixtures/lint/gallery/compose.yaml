@@ -1,5 +1,9 @@
 name: gallery
 
+x-docker-kit:
+  environment:
+    STORAGE_TOKEN: {secret: true}
+
 services:
   gallery:
     image: example.invalid/gallery:2

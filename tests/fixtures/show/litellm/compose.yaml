@@ -1,5 +1,10 @@
 name: litellm
 
+x-docker-kit:
+  environment:
+    DB_PASSWORD: {secret: true}
+    MASTER_KEY: {secret: true}
+
 services:
   litellm:
     image: ghcr.io/berriai/litellm:${VERSION:-main-latest}

@@ -22,6 +22,7 @@ trap 'cp -p "$work/host" "$host"; echo "Evidence: $work"' EXIT
 printf 'stack_root: %s\ndefaults:\n  lint:\n    waivers:\n      FMT-05: true\n' "$root" >"$host"
 for name in hidden visible; do
     cd "$root/$name"
+    mkdir .docker-kit
     cat >compose.yaml <<YAML
 name: $name
 
@@ -36,7 +37,7 @@ YAML
     docker compose up -d --pull never
 done
 cd "$root/hidden"
-echo 'ignore: true' >.docker-kit.yaml
+echo 'ignore: true' >.docker-kit/config.yaml
 echo 'DEMO=example' >.env
 "$kit/docker-kit" lint --host --json >"$work/host.json"
 jq -e '(.ignored | length)==1 and .ignored[0].stack=="hidden" and (.ignored[0].containers | length)==1
@@ -48,14 +49,14 @@ if grep -Fq hidden "$work/status"; then exit 1; fi
 printf '{"health":{"expected_stacks":["hidden"]}}\n' >"$work/explicit.json"
 "$kit/docker-monitor" status --config "$work/explicit.json" > "$work/explicit"
 grep -F 'UP hidden/app' "$work/explicit"
-echo 'ignore: true' > "$root/visible/.docker-kit.yaml"
+echo 'ignore: true' > "$root/visible/.docker-kit/config.yaml"
 "$kit/docker-monitor" updates | grep -F 'No containers matched'
-unlink "$root/visible/.docker-kit.yaml"
-"$kit/docker-kit" show --settings -v
+unlink "$root/visible/.docker-kit/config.yaml"
+"$kit/docker-kit" show --config -v
 "$kit/docker-kit" lint hidden --for backup
 "$kit/docker-backup" hidden --destination "$work/archive"
 tar -tzf "$work"/archive/*.tar.gz >"$work/list"
-grep -Fx hidden/.docker-kit.yaml "$work/list"
+grep -Fx hidden/.docker-kit/config.yaml "$work/list"
 grep -Fx hidden/.env "$work/list"
 echo 'Ignored inventory, monitoring, explicit backup and local files passed.'
 docker compose down
@@ -69,7 +70,7 @@ cat >> compose.yaml <<'YAML'
 volumes:
   state: {}
 YAML
-cat >.docker-kit.yaml <<'YAML'
+cat >.docker-kit/config.yaml <<'YAML'
 lint:
   waivers:
     STOR-01: true

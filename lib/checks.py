@@ -15,7 +15,7 @@ import sys
 
 # Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
 # changes need no update. This detects mismatches, it does not authenticate code.
-REQUIREMENTS = "2e5f47c9c9d466c273f65c9c3e1cb3b36ceb07df00e31e5932237fdf4618b9d2"
+REQUIREMENTS = "086979806f5ae56bc61bd9756c996a1b48496d271e05587ff1db635b3cde1160"
 PREFIX = "com.docker.compose."
 OPERATIONS = ("backup", "restore", "monitor")
 
@@ -107,12 +107,16 @@ def host_profile():
     raise ValueError("Cannot verify the Docker Kit network profile.")
 
 
+def needs_bridge(spec):
+    return spec.get("network_mode") not in ("host", "none") or bool(spec.get("ports"))
+
+
 def replicas(spec):
     return spec.get("scale", spec.get("deploy", {}).get("replicas", 1))
 
 
 def inspect(model, project, root, inventory=None, *, catalog=None, networkless=False,
-            active_model=None, destination=None, phase=None, files=None):
+            active_model=None, destination=None, phase=None, files=None, storage=None, preferences=None):
     """Use all-profile definitions and raw inspect records. Never run Docker here."""
     rules = requirements(catalog)
     root = Path(root)
@@ -154,7 +158,9 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                     record("input-location", "fail", "Keep Compose inputs under the stack directory.", service)
                     return
                 if kind == "bind":
-                    record("external-bind", "fail", f"External bind {ascii(str(path))} excluded from backup. "
+                    label = ("<redacted>" if preferences and {"*", "volumes"} & preferences.private_fields
+                             else ascii(str(path)))
+                    record("external-bind", "fail", f"External bind {label} excluded from backup. "
                            "Verify its mount and protect it separately.", service)
             else:
                 record("host-resource", "fail", "Verify this direct host resource on the restore host.", service)
@@ -187,6 +193,19 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 if service not in services or type(count) != int or count < 0:
                     record("active-services", "fail", "Declare a nonnegative replica count.", service)
         completed.add("active-services")
+        if phase != "restore-stage":
+            import filesystem
+            try:
+                if preferences is None:
+                    raise filesystem.Incomplete("Missing evidence for declared storage.")
+                facts = filesystem.declared_storage(root, model, preferences, final)
+                if storage is not None:
+                    storage.extend(facts)
+                completed.add("declared-storage")
+            except filesystem.Incomplete as error:
+                record("declared-storage", "unknown", str(error))
+            except ValueError:
+                record("declared-storage", "fail", "Verify declared links, required mounts and canaries before proceeding.")
         for service, spec in services.items():
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", service) or not isinstance(spec, dict):
                 raise ValueError
@@ -216,7 +235,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
             if networkless is None:
                 record("networkless", "unknown", "Cannot determine the host networking profile.")
             elif networkless:
-                if spec.get("network_mode") not in ("host", "none") or spec.get("ports"):
+                if needs_bridge(spec):
                     record("networkless", "fail", "Use host or none networking without published ports.", service)
             else:
                 for key, link in spec.get("networks", {}).items():
@@ -326,8 +345,10 @@ def main():
     model = json.loads(Path(model_path).read_bytes())
     options = {}
     import native
-    if (root/"compose.yaml").exists():
-        options["files"] = native.operational_files(root)
+    import filesystem
+    options["files"] = native.operational_files(root)
+    if phase != "restore-stage":
+        options["preferences"] = filesystem.operational_state(root)
     if phase == "backup":
         options["inventory"] = json.loads(Path(args[0]).read_bytes())
     elif phase == "monitor":
@@ -342,7 +363,8 @@ def main():
             options["networkless"] = args[1] == "networkless"
     else:
         raise ValueError
-    rows = inspect(model, project, root, phase=phase, **options)
+    storage = []
+    rows = inspect(model, project, root, phase=phase, storage=storage, **options)
     for row in rows:
         if row["status"] == "pass":
             continue
@@ -353,6 +375,12 @@ def main():
             print("WARN", detail)
     if outcome(rows, {phase}) != "ready":
         return 1
+    if phase in ("backup", "restore-start"):
+        path = Path(model_path).with_name("storage.json")
+        current = json.dumps(storage)
+        if path.exists() and path.read_text() != current:
+            sys.exit("Declared storage identity changed. Review mounts, links and canaries.")
+        path.write_text(current)
     if phase == "monitor":
         counts = {name: replicas(spec) for name, spec in options["active_model"]["services"].items()}
         optional = {name: replicas(spec) for name, spec in model["services"].items() if name not in counts}
@@ -368,11 +396,14 @@ def main():
         native.attach_images(inventory)
         active = json.loads(Path(args[1]).read_bytes())
         report = runtime.evaluate(model, active, inventory)
+        if "preferences" in options:
+            import disclosure
+            disclosure.protect_runtime(report, options["preferences"].private_fields)
         changes = [r for r in report["differences"] if r["material"]]
         limitations = sorted({r["comparison"] for r in report["differences"] if r["check"] == "coverage"})
         if limitations:
             print("Limited drift comparison:", ", ".join(limitations),
-                  "· Review docker-kit lint --for backup --verbose --redact.", file=sys.stderr)
+                  "· Review docker-kit lint --for backup --verbose.", file=sys.stderr)
         for change in changes:
             target = change.get("container") or change["service"]
             print("DRIFT-01", target, change["message"], file=sys.stderr)

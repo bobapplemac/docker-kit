@@ -4,16 +4,12 @@
 # Description: Standards dispositions and interactive local exceptions.
 # SPDX-License-Identifier: 0BSD
 """Waiver matching happens after inspection. Operational consumers never import this module."""
-import fcntl
-import os
+import localfiles
 from pathlib import Path
 import readline
-import stat
 import sys
-import tempfile
 
 import lint
-import native
 import settings
 from settings import LOCAL, describe, origin
 
@@ -47,6 +43,8 @@ def eligible(row):
     # practical consequences must remain visible, even when the warning is waived.
     if row["domain"] != "standard" or row["result"] != "deviation":
         return False
+    if row.get("suggestion"):
+        return True
     if row["rule"] == "HEALTH-01":
         return row["check"] == "healthcheck"
     return row["evidence"] == "source" or row["check"] in (
@@ -65,7 +63,7 @@ def apply(data, state, args):
     data["waiversDisabled"] = args.no_waivers
     for problem in state.problems:
         note(data, "configuration", problem["message"], stage="settings", result=problem["result"],
-             action="Review the declaration with docker-kit show --settings --verbose.")
+             action="Review the declaration with docker-kit show --config --verbose.")
         row = data["findings"][-1]
         if problem["line"]:
             row["location"] = dict(file=problem["file"], line=problem["line"], column=problem["column"],
@@ -101,7 +99,7 @@ def details(data):
 
 
 def listing(state, args):
-    lines = ["Docker Kit · Lint Waivers" + (" · REDACTED" if args.redact else " · UNREDACTED"), ""]
+    lines = ["Docker Kit · Lint Waivers" + (" · Declared secrets masked" if args.redact else " · Showing secrets"), ""]
     values = state.report(args.redact)["effective"]["lint"]["waivers"]
     groups = {}
     for selector, value in sorted(values.items()):
@@ -223,52 +221,15 @@ def patch(state, path, changes):
     return "".join(lines).encode()
 
 
-def publish(state, path, raw):
-    if path.parent.resolve() != path.parent or not native.trusted(path.parent, directory=True):
-        raise ValueError
-    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as f:
-            if state.inputs[path] is not None:
-                info = path.lstat()
-                if (info.st_nlink != 1 or not native.trusted(path) or os.listxattr(path, follow_symlinks=False)
-                        or info.st_ctime_ns != state.identity.st_ctime_ns or not os.path.samestat(info, state.identity)):
-                    raise ValueError
-                os.fchown(f.fileno(), -1, info.st_gid)
-                os.fchmod(f.fileno(), stat.S_IMODE(info.st_mode) & 0o644)
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-            f.close()
-            for source, before in state.inputs.items():
-                if before is None:
-                    if os.path.lexists(source):
-                        raise ValueError
-                elif lint.read_source(source) != before:
-                    raise ValueError
-            if not os.path.samestat(os.fstat(fd), path.parent.lstat()):
-                raise ValueError
-            if state.inputs[path] is None:
-                os.link(f.name, path)
-            else:
-                if path.lstat().st_ctime_ns != state.identity.st_ctime_ns:
-                    raise ValueError
-                os.replace(f.name, path)
-            os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def manage(docs, data, state, args):
     path = Path(args.file).parent/LOCAL
     if (not state.trusted or path in [Path(d.args.file) for d in docs] or
             args.env_file and path == Path(args.env_file).absolute()):
-        print("Unsafe input ownership or path. Review .docker-kit.yaml manually.", file=sys.stderr)
+        print("Unsafe input ownership or path. Review .docker-kit/config.yaml manually.", file=sys.stderr)
         raise SystemExit(2)
     groups = {}
     print("Docker Kit · " + ("Waiver Management" if args.waive else "Remove Waivers"))
-    print("\n  " + (docs[0].project or lint.identifier(path.parent.name)) + " · " + docs[0].file)
+    print("\n  " + (docs[0].project or lint.identifier(path.parent.parent.name)) + " · " + docs[0].file)
     for row in data["findings"]:
         if eligible(row) and row["disposition"] == "active":
             key = next(matches(row))
@@ -320,7 +281,8 @@ def manage(docs, data, state, args):
         proposed = settings.resolve(docs, args, replacement=raw)
         if not proposed.clean or len(raw) > lint.MAX_BYTES:
             raise ValueError
-        if proposed.values["ignore"] != state.values["ignore"] or any(
+        if any(proposed.values.get(k) != state.values.get(k) for k in
+               state.values.keys() | proposed.values.keys() if k != "lint") or any(
                 state.waivers.get(s) != proposed.waivers.get(s)
                 for s in state.waivers.keys() | proposed.waivers.keys() if s not in changes):
             raise ValueError
@@ -342,10 +304,10 @@ def manage(docs, data, state, args):
             print(f"Current warnings to suppress: {total}")
         if input("Save changes? [y/N] ").strip().lower() not in ("y", "yes"):
             return False
-        publish(state, path, raw)
+        localfiles.write(path, raw, state.inputs[path], inputs=state.inputs, identity=state.identity)
         print("Saved " + LOCAL)
         return True
     except (ValueError, OSError, lint.Limit):
-        print("Cannot safely edit .docker-kit.yaml. Review changes and edit lint.waivers manually "
+        print("Cannot safely edit .docker-kit/config.yaml. Review changes and edit lint.waivers manually "
               "using a two-space block mapping.", file=sys.stderr)
         raise SystemExit(2) from None

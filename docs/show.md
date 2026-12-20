@@ -2,12 +2,13 @@
 
 Read a trusted Compose recipe with its deployment values in place. From a stack directory, run `docker-kit show`. The preview preserves comments, ordering, paths, short syntax and inactive profiles. It never starts services or writes to the stack. Use [lint](lint.md) for diagnostics and `docker compose config` for Docker's normalized model. Always deploy from the original files.
 
-**Output can contain credentials, even through a pipe or redirection.** The notice goes to stderr. Use `--redact` before sharing and review the result. Masking is best effort. It hides likely credentials, sensitive defaults, ambiguous commands and multiline bodies. A recognizable database URL may retain its user, host and path. Unusual secrets, identifiers and comments may escape detection. Treat the preview and any saved copy as private.
+**Only declared secrets and recognized references are masked.** A reference can conceal an entire scalar, including a connection string. Mark deployment variables in [environment metadata](../standards/setup.md#disclosure). A password-like name alone provides no protection. Unclassified literals, comments, commands and unrelated copies can be visible in full. Review the result before sharing. Use `--show-secrets` only in a private session. Pipes and files follow the same policy. The notice goes to stderr.
 
 ```bash
 cd /opt/nextcloud
 docker-kit show
-docker-kit show nextcloud --verbose --redact
+docker-kit show nextcloud --verbose
+docker-kit show --config -v
 docker-kit show ./compose.yaml --override compose.test.yaml --env-file .env.test
 docker-kit show --expand --no-runtime
 docker-kit show --color=always | less -R
@@ -15,9 +16,9 @@ docker-kit show --color=always | less -R
 
 ## Inspect Docker Kit settings
 
-Run `docker-kit show --settings` to see authored effective [stack preferences](../standards/settings.md) in YAML. Origin comments identify the winning source. Withdrawn selectors can appear as comments alone. With no preferences the result is `{}`. Add `-v` for built-ins on stdout and the declaration history on stderr. Use `--plain` for undecorated YAML, `--redact` to mask explanation text throughout, or `lint --json` for a structured assessment. No Engine comparison runs in this view. `--expand` belongs only to Compose preview.
+Run `docker-kit show --config` to see authored effective [stack preferences](../standards/settings.md) in YAML. Origin comments identify the winning source. Withdrawn selectors can appear as comments alone. With no preferences the result is `{}`. Add `-v` for built-ins on stdout and the declaration history on stderr. Use `--plain` for undecorated YAML or `docker-kit lint --json` for a structured assessment. No Engine comparison runs in this view. `--expand` belongs only to Compose preview.
 
-Use the same file selection and deployment environment as preview. An invalid setting returns 1, an inspection failure 2 and incomplete inputs 3. Correct bad selectors reported alongside partial output. A missing value cannot be replaced by a guessed waiver. Ordinary Compose preview remains independent of local preferences.
+Use the same file selection and deployment environment as preview. An invalid setting returns 1, an inspection failure 2 and incomplete inputs 3. Correct bad selectors reported alongside partial output. A missing value cannot be replaced by a guessed waiver. The ordinary preview consults preferences for disclosure. When it cannot trust the classification, it can withhold the preview. Setup declarations in the configuration view describe policy. Use `docker-kit setup --check` to see actual requirements and resolved targets.
 
 ## Selection and inputs
 
@@ -33,7 +34,7 @@ Service `env_file` entries normally remain visible. `--expand` asks Compose to c
 
 ## Reading the result
 
-Stdout contains the preview alone. `-v` or `--verbose` sends inputs, variable use sites and available assignment lines to stderr. A repeated scalar override names its final source once. Verbose output lists superseded interpolation uses separately when consolidation succeeds. Compose still needs required inputs even for replaced values. Use `--plain` for undecorated YAML. Terminals highlight keys in cyan, supplied values in green, defaults in yellow, unresolved expressions in bold red and provenance and masking in magenta. Pipes, files, dumb terminals and `NO_COLOR` disable automatic highlighting. `--color=always` forces it. Neither color nor verbosity changes disclosure. `--unredacted` selects the default explicitly.
+Stdout contains the preview alone. `-v` or `--verbose` sends inputs, variable use sites and available assignment lines to stderr. A repeated scalar override names its final source once. Verbose output lists superseded interpolation uses separately when consolidation succeeds. Compose still needs required inputs even for replaced values. Use `--plain` for undecorated YAML. Terminals highlight keys in cyan, supplied values in green, defaults in yellow, unresolved expressions in bold red and provenance and masking in magenta. Pipes, files, dumb terminals and `NO_COLOR` disable automatic highlighting. `--color=always` forces it. Neither color nor verbosity changes disclosure.
 
 For a running conventional stack directly under the configured root, a brief local check can warn about confirmed drift. It uses matching project labels, active services and the shared runtime comparisons. It skips alternate inputs, inaccessible Engines, slow checks and incomplete previews. Silence proves nothing about deployment state. Drift never changes the YAML or exit status. Use `--no-runtime` to skip Engine access and `docker-kit lint --runtime` for a full assessment.
 

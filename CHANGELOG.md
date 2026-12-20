@@ -2,6 +2,14 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r17 · 2026-12-20
+
+- Add [docker-kit setup](docs/setup.md) for guided or unattended preparation of one Compose stack. Inspect plans with `--check`, resume accepted answers, reconcile resources and leave application deployment to Compose.
+- Define [recipe variables, system accounts and storage](standards/setup.md). Check declared links, mount identities and canaries independently during inspection, cold backup, recovery, restore and monitoring. Include the Miniflux and Ledger recipes.
+- Move local settings to `.docker-kit/config.yaml`, store wizard progress separately in `.docker-kit/state.json` and inspect configuration with `docker-kit show --config`. No automatic migration.
+- Mask declared secrets and their recognized references by default. Use `--show-secrets` for explicit disclosure. Name heuristics now only suggest lint classifications.
+- Install Debian `python3-prompt-toolkit` for interactive setup. When using the r16 updater, [complete the dependency refresh](docs/host.md#migrate-earlier-installations).
+
 ## r16 · 2026-12-20
 
 - Allow waivers for missing or disabled optional health checks. Count only active health warnings in the host indicator. Keep runtime failures, dependency requirements and operational evidence independent.

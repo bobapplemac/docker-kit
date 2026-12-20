@@ -24,6 +24,13 @@ class Lint(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "compose.yaml"
 
+    def declare(self, *names):
+        folder = self.path.parent/".docker-kit"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder/"config.yaml").write_text("environment:\n" + "".join(
+            f"  {name}: {{secret: true}}\n" for name in names))
+        (folder/"config.yaml").chmod(0o600)
+
     def run_cli(self, source, *args, status=0, tty=False, color=False, term="xterm"):
         if source is not None:
             self.path.write_bytes(source if isinstance(source, bytes) else source.encode())
@@ -90,7 +97,7 @@ class C1(Lint):
             self.assertIn("limit", self.checks(src, status=2))
 
     def test_usage_and_read(self):
-        for args in [("--json", "--verbose"), ("--json", "--format", "text"), ("--redact", "--unredacted"),
+        for args in [("--json", "--verbose"), ("--json", "--format", "text"), ("--redact",), ("--unredacted",),
                      ("--strict", "--strict"), ("one", "two"), ("--bad",)]:
             self.assertEqual(self.run_cli(None, *args, status=2), "")
         self.assertEqual(self.checks(None, status=2), ["read"])
@@ -103,16 +110,16 @@ class C1(Lint):
     def test_modes(self):
         src = BASE + "private_image # private_comment\n"
         self.assertNotIn("private_", self.run_cli(src))
-        self.assertIn("private_comment", self.run_cli(src, "--verbose"))
-        self.assertNotIn("private_comment", self.run_cli(src, "--verbose", "--redact", tty=True))
-        verbose = self.run_cli(src, "--verbose", tty=True)
-        self.assertIn("UNREDACTED", verbose)
+        self.assertIn("private_comment", self.run_cli(src, "--verbose", "--show-secrets"))
+        self.assertNotIn("private_comment", self.run_cli(src, "--verbose", tty=True))
+        verbose = self.run_cli(src, "--verbose", "--show-secrets", tty=True)
+        self.assertIn("Showing secrets", verbose)
         self.assertIn("private_comment", verbose)
         self.assertIn("│            ^^^^^^^^^^^^^", verbose)
         self.assertNotIn("\033", verbose)
         self.assertIn("\033[33m", self.run_cli(src, tty=True, color=True))
         self.assertNotIn("\033", self.run_cli(src, color=True))
-        raw = self.report(src, "--unredacted")
+        raw = self.report(src, "--show-secrets")
         self.assertIn("private_image", raw["findings"][0].pop("snippet"))
         hidden = self.report(src)
         self.assertNotIn("private_comment", json.dumps(hidden))
@@ -121,7 +128,7 @@ class C1(Lint):
         self.assertEqual(raw["findings"], hidden["findings"])
         self.assertEqual(self.run_cli(src, "--json"), self.run_cli(src, "--format", "json"))
         self.assertNotIn("private_comment", self.run_cli(src, "--json", tty=True))
-        hostile = self.run_cli(BASE + "app # \u202eBAD\n", "--verbose", "--unredacted")
+        hostile = self.run_cli(BASE + "app # \u202eBAD\n", "--verbose", "--show-secrets")
         self.assertNotIn("\u202e", hostile)
 
     def test_no_mutation(self):
@@ -241,15 +248,16 @@ class C3(Lint):
         self.assertEqual(self.checks(src.replace("ports:", "expose:")+'      - "123"\n'), ["explicit-protocol"])
 
     def test_secrets(self):
+        self.declare("TOKEN")
         hidden = "fixture_password_731"
-        src = BASE + 'nginx\n    command: ["echo", "'+hidden+'"]\n\n    environment:\n      TOKEN: '+hidden+'\n'
-        for args in [(), ("--json",), ("--verbose", "--redact")]:
+        src = BASE + 'nginx\n    command: ["echo", "${TOKEN:-'+hidden+'}"]\n\n    environment:\n      TOKEN: '+hidden+'\n'
+        for args in [(), ("--json",), ("--verbose",)]:
             self.assertNotIn(hidden, self.run_cli(src, *args))
             self.assertNotIn(hidden, self.run_cli(src+'      X: ['+hidden, *args, status=1))
-        self.assertIn(hidden, self.run_cli(src, "--unredacted", "--verbose"))
-        self.assertIn(hidden, self.run_cli(src, "--unredacted", "--json"))
-        self.assertNotIn(hidden, self.run_cli(src, "--unredacted"))
-        self.assertNotIn("\x1b", self.run_cli(src+"\x1b]2;boom", "--unredacted", "--verbose", status=1))
+        self.assertIn(hidden, self.run_cli(src, "--show-secrets", "--verbose"))
+        self.assertIn(hidden, self.run_cli(src, "--show-secrets", "--json"))
+        self.assertNotIn(hidden, self.run_cli(src, "--show-secrets"))
+        self.assertNotIn("\x1b", self.run_cli(src+"\x1b]2;boom", "--show-secrets", "--verbose", status=1))
 
     def test_mixed(self):
         src = BASE+'${IMAGE}\n\n    environment: [PUID=1]\n'
@@ -260,7 +268,7 @@ class C3(Lint):
         self.assertEqual(self.checks(BASE+"app:1\n\n    ports: [80, 80]\n"), ["explicit-protocol"]*2)
 
     def test_fixtures(self):
-        for case, status, count in [("beacon",0,0), ("seed",0,0), ("gateway",0,10), ("partial",3,1), ("invalid",1,1)]:
+        for case, status, count in [("beacon",0,0), ("seed",0,0), ("gateway",0,11), ("partial",3,2), ("invalid",1,1)]:
             source = (FIXTURES/case/"compose.yaml").read_bytes()
             data = self.report(source, status=status)
             self.assertEqual(len(data["findings"]), count, case)
@@ -270,7 +278,7 @@ class C3(Lint):
                 self.assertEqual(self.run_cli(source), ((FIXTURES/"beacon.txt") if case=="beacon" else FIXTURES/case/"compact.txt").read_text())
             if case == "gateway":
                 self.assertEqual(data, json.loads((FIXTURES/case/"report.json").read_text()))
-                self.assertEqual(self.run_cli(source, "--verbose", "--unredacted"),
+                self.assertEqual(self.run_cli(source, "--verbose", "--show-secrets"),
                                  (FIXTURES/case/"verbose.txt").read_text())
 
     def test_catalog(self):
@@ -278,7 +286,7 @@ class C3(Lint):
         self.assertEqual(len(data["rules"]), 59)
         self.assertEqual(data["ruleset"], self.report(BASE+"app:1\n")["ruleset"])
         self.assertEqual({k for k,v in data["rules"].items() if v["coverage"] == "partial"},
-                         {"ID-02","IMG-01","FMT-01","FMT-05","CFG-01","NET-04"})
+                         {"ID-02","IMG-01","FMT-01","FMT-05","CFG-01","CFG-05","SET-01","SET-03","SET-06","NET-04"})
 
     def test_standards_references(self):
         catalog = json.loads((ROOT/"standards/rules.json").read_text())
@@ -317,15 +325,16 @@ class C3(Lint):
         source = BASE + '"nginx" # untrusted\u202e\n'
         line = self.report(source)["findings"][0]
         self.assertEqual((line["location"]["column"], line["location"]["endColumn"]), (12, 19))
-        self.assertNotIn("\u202e", self.run_cli(source, "--verbose", "--unredacted"))
+        self.assertNotIn("\u202e", self.run_cli(source, "--verbose", "--show-secrets"))
         # No assumed display width when a wide symbol precedes a marked token.
         src = BASE + 'app:1\n\n    environment:\n      文字: plain\n'
-        self.assertNotIn("^", self.run_cli(src, "--verbose", "--unredacted"))
-        self.assertIn("^", self.run_cli(source, "--verbose", "--redact"))
+        self.assertNotIn("^", self.run_cli(src, "--verbose", "--show-secrets"))
+        self.assertIn("^", self.run_cli(source, "--verbose"))
+        self.declare("TOKEN")
         payload = "sensitive-input-731"
-        src = BASE + "app\n    command: |\n      " + payload + "\n\n    environment:\n      TOKEN: " + payload + "\n"
-        self.assertNotIn(payload, self.run_cli(src, "--redact", "--strict", "--json", status=4))
-        self.assertNotIn(payload, self.run_cli(src, "--redact", "--verbose", tty=True))
+        src = BASE + "app\n    command: |\n      ${TOKEN:-" + payload + "}\n\n    environment:\n      TOKEN: " + payload + "\n"
+        self.assertNotIn(payload, self.run_cli(src, "--strict", "--json", status=4))
+        self.assertNotIn(payload, self.run_cli(src, "--verbose", tty=True))
 
     def test_boundaries(self):
         self.assertEqual(self.checks("name: demo\n\ninclude: [missing.yaml]\n", status=3),
@@ -403,8 +412,9 @@ class C4(Lint):
 
     def test_disclosure_independent_of_output(self):
         src = BASE+"web:1\n\n    environment:\n      API_KEY: synthetic-marker\n"
-        for args, visible in [(("-v",),True), (("-v","--redact"),False),
-                              (("-j",),False), (("-j","--unredacted"),True)]:
+        self.declare("API_KEY")
+        for args, visible in [(("-v","--show-secrets"),True), (("-v",),False),
+                              (("-j",),False), (("-j","--show-secrets"),True)]:
             piped = self.run_cli(src, *args)
             self.assertEqual("synthetic-marker" in piped, visible)
             self.assertEqual(self.run_cli(src, *args, tty=True), piped)
@@ -414,6 +424,7 @@ class C4(Lint):
                 self.assertEqual(sink.read().decode(), piped)
 
     def test_redacted_context(self):
+        self.declare("TOKEN", "KEY", "POSTGRES_PASSWORD", "API_KEY", "ENDPOINT", "KEY_MATERIAL", "URL")
         values = """      PUID: 1000
       PARAM: ${TOKEN-FAKE_SIX}
       KEY: FAKE_SEVEN
@@ -432,13 +443,13 @@ class C4(Lint):
       TZ: UTC
 """
         src = BASE + "nginx\n\n    environment:\n" + values
-        for args in [("-v","--redact"),("-j",)]:
+        for args in [("-v",),("-j",)]:
             out = self.run_cli(src, *args)
             self.assertNotIn("FAKE_", out)
             for visible in ["1000","POSTGRES_PASSWORD","API_KEY","${ACCESS_TOKEN}",
                             "db.example.invalid","192.0.2.15","/srv/data","nginx"]:
                 self.assertIn(visible, out)
-        raw, masked = self.report(src, "--unredacted"), self.report(src)
+        raw, masked = self.report(src, "--show-secrets"), self.report(src)
         for doc in [raw, masked]:
             doc.pop("redacted")
             for finding in doc["findings"]:
@@ -447,7 +458,7 @@ class C4(Lint):
         for syntax in ['[TOKEN=FAKE_ONE, "URL=https://user:FAKE_TWO@host/path"]',
                        '{TOKEN: FAKE_THREE, TZ: UTC}']:
             text = BASE+"app:1\n\n    environment: "+syntax+"\n"
-            self.assertNotIn("FAKE_", self.run_cli(text, "-v", "--redact"))
+            self.assertNotIn("FAKE_", self.run_cli(text, "-v"))
             self.assertNotIn("FAKE_", self.run_cli(text, "-j"))
 
     def test_layout(self):
@@ -469,7 +480,7 @@ class C4(Lint):
     def test_relations(self):
         lines = "    hostname: web\n    container_name: web\n    restart: always\n"
         src = BASE + "web:1\n" + lines
-        text = self.run_cli(src, "-v", "--redact")
+        text = self.run_cli(src, "-v")
         for expected in ["^^^^^^^", "~~~~~", "7 │     container_name:", "Expected order: image → container_name"]:
             self.assertIn(expected, text)
         distant = src.replace("    container_name:", "    # a\n"*18+"    container_name:")

@@ -15,7 +15,7 @@ if [[ $# != 1 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt
 fi
 
 tools=(docker-kit docker-cleanup docker-backup docker-restore docker-monitor)
-packages=(jq iproute2 util-linux curl ca-certificates python3 python3-yaml acl)
+packages=(jq iproute2 util-linux curl ca-certificates python3 python3-yaml python3-prompt-toolkit acl)
 destination=/usr/local/bin
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

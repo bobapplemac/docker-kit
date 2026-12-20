@@ -1,7 +1,7 @@
 {
   "schema": "docker-kit.lint/2",
   "standard": "0.3.0-draft",
-  "ruleset": "source-2",
+  "ruleset": "source-3",
   "scope": {
     "stage": "template",
     "files": [
@@ -394,11 +394,52 @@
         "anchor": "networks-dns-and-ports",
         "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/compose.md#networks-dns-and-ports"
       }
+    },
+    {
+      "domain": "standard",
+      "rule": "CFG-05",
+      "check": "secret-classification",
+      "result": "deviation",
+      "severity": "warning",
+      "evidence": "source",
+      "target": {
+        "service": "gateway-db"
+      },
+      "location": {
+        "file": "compose.yaml",
+        "line": 25,
+        "column": 26,
+        "endLine": 25,
+        "endColumn": 61
+      },
+      "message": "POSTGRES_PASSWORD may contain a secret.",
+      "action": "Declare secret: true to mask this variable, or false for an intentional public value.",
+      "observed": null,
+      "expected": null,
+      "why": null,
+      "snippet": "      POSTGRES_PASSWORD: \"${POSTGRES_PASSWORD:?set locally}\"",
+      "blocks": [],
+      "suggestion": {
+        "x-docker-kit": {
+          "environment": {
+            "POSTGRES_PASSWORD": {
+              "secret": true
+            }
+          }
+        }
+      },
+      "disposition": "active",
+      "reference": {
+        "title": "Disclosure",
+        "path": "standards/setup.md",
+        "anchor": "disclosure",
+        "url": "https://github.com/bobapplemac/docker-kit/blob/main/standards/setup.md#disclosure"
+      }
     }
   ],
   "summary": {
     "errors": 0,
-    "warnings": 10,
+    "warnings": 11,
     "unknown": 0,
     "info": 0,
     "waived": 0

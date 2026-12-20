@@ -38,7 +38,7 @@ docker inspect miniflux miniflux-db miniflux-caddy | jq -e '
     (.[2].NetworkSettings.Networks["docker-internal"].Aliases | index("miniflux.docker.internal") != null)'
 "$kit/docker-kit" lint --runtime --strict .
 "$kit/docker-kit" lint --runtime --json . | jq -e '
-    all(.readiness[]; . == "ready") and .runtime.containers == 3 and .runtime.health == ["healthy"]'
+    .readiness.setup=="verified" and all(.readiness|del(.setup)[]; . == "ready") and .runtime.containers == 3 and .runtime.health == ["healthy"]'
 sql() { docker compose exec -T miniflux-db psql -U postgres -d miniflux -Atc "$1"; }
 probe() {
     curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:18080/healthcheck

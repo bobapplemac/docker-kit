@@ -4,13 +4,22 @@ This [feed reader](https://miniflux.app/docs/docker.html) keeps subscriptions an
 
 ## Before starting
 
-Use a regular rootful Docker host with Compose, OpenSSL, curl and an existing trusted `docker-internal` bridge. Reserve loopback port 18080. On an isolated test host without that network you can create it with `docker network create docker-internal`. Check for name collisions on shared hosts.
+Use a regular rootful Docker host with Compose, curl, OpenSSL for manual preparation and an existing trusted `docker-internal` bridge. Reserve loopback port 18080. On an isolated test host without that network you can create it with `docker network create docker-internal`. Check for name collisions on shared hosts.
 
 Only Caddy joins the shared network. Its peers **can** reach plain HTTP at `http://miniflux.docker.internal` despite the loopback host binding. Caddy also demonstrates host-gateway resolution. The reader uses a project bridge for proxy access and outbound feed retrieval. PostgreSQL shares only an internal network with the reader. For sensitive deployments restrict peers and configure TLS before sending credentials.
 
 ## Start an empty deployment
 
 Copy this directory to `/opt/miniflux`. Run as root there, with no conflicting shell variables. Set a short DNS-safe host identifier. The example uses hex passwords so they can appear safely in a database URL. Keep .env and backups private. Rendered Compose output and container inspection can reveal passwords.
+
+For guided preparation, run the following in a fresh clone. Accept the hostname or supply a DNS-safe name. Keep the inherited HTTP port or choose another. Accept two independent generated passwords. Inspect `database/data` with UID 70 and mode 0700 for this PostgreSQL Alpine image. Its existing group is intentionally left alone. Review the plan before applying it. No service starts during preparation.
+
+```bash
+docker-kit setup
+docker-kit setup --check
+```
+
+For manual preparation instead, use the following once. An administrator can run this recipe without Docker Kit.
 
 ```bash
 (
@@ -21,6 +30,8 @@ Copy this directory to `/opt/miniflux`. Run as root there, with no conflicting s
   printf 'DOCKER_HOSTNAME=reader\nPOSTGRES_PASSWORD=%s\nMINIFLUX_PASSWORD=%s\n' "$owner" "$app" > .env
   mkdir database/data caddy/data caddy/config
   chmod 0644 database/init.sql
+  chown 70 database/data
+  chmod 0700 database/data
 )
 ```
 

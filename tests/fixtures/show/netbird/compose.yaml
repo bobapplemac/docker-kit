@@ -1,5 +1,10 @@
 name: netbird
 
+x-docker-kit:
+  environment:
+    ACCESS_TOKEN: {secret: true}
+    NB_TOKEN: {secret: true}
+
 services:
   netbird:
     image: netbirdio/netbird:${TAG}

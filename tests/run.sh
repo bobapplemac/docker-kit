@@ -13,7 +13,7 @@ usage() {
     echo 'Usage: tests/run.sh [--offline | --native]'
     echo '       tests/run.sh --integration|--all --disposable-vm SCENARIO'
     echo 'Native includes offline. Integration runs one isolated scenario. All combines both.'
-    echo 'Scenarios: bootstrap settings validate consistency drift backup backup-scope cleanup monitor monitor-updates monitor-notify miniflux'
+    echo 'Scenarios: bootstrap setup settings validate consistency drift backup backup-scope cleanup monitor monitor-updates monitor-notify miniflux'
 }
 fail() { echo "FAIL: $*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null || fail "Missing prerequisite: $1"; }
@@ -27,7 +27,7 @@ case $tier in
         [[ $# == 2 && $1 == --disposable-vm ]] || fail 'Specify --disposable-vm SCENARIO. See --help.'
         scenario=$2
         case $scenario in
-            bootstrap|settings|validate|consistency|drift|backup|backup-scope|cleanup|monitor|monitor-updates|monitor-notify|miniflux) ;;
+            bootstrap|setup|settings|validate|consistency|drift|backup|backup-scope|cleanup|monitor|monitor-updates|monitor-notify|miniflux) ;;
             *) fail 'Unknown guest scenario. See --help.' ;;
         esac
         [[ $EUID == 0 ]] || fail 'Root required inside the disposable VM.'

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sys
 
+import disclosure
 import native
 from native import BASES, OVERRIDES, conventional
 OPERATIONS = ("backup", "restore", "monitor")
@@ -125,6 +126,17 @@ def readiness_text(data, verbose):
     states = {"unknown": "? Unknown", "blocked": "✗ Blocked", "ready": "✓ Ready",
               "ready_with_limitations": "! Ready with limitations", "not_applicable": "– Not applicable"}
     lines = ["", "  Operational readiness"]
+    if setup := data.get("setup"):
+        status = setup["status"]
+        icon = {"complete":"✓", "verified":"✓", "not_started":"○", "unknown":"?"}.get(status, "!")
+        lines.append(f"    {'Setup':22} {icon} {status.replace('_',' ').capitalize()}")
+        if verbose:
+            for row in setup["outstanding"]:
+                lines.append("      " + row["key"] + " · " + (row["detail"] or row["status"]))
+            for key in setup.get("descendantsNotInspected", ()):
+                lines.append("      " + key + " · descendants not inspected")
+        if status not in ("complete", "verified"):
+            lines.append("      Run docker-kit setup --check to review outstanding requirements.")
     for op, label in zip(OPERATIONS, labels):
         count = sum(op in r.get("blocks", []) and r["result"] == "deviation" for r in data["findings"])
         reason = f" ({count} blocker{'s' if count != 1 else ''})" if count else ""
@@ -150,6 +162,8 @@ PREFIX = "com.docker.compose."
 def deployed(review, data, full, active, inventory):
     import runtime
     result = runtime.evaluate(full, active, inventory)
+    if hasattr(review, "preferences") and review.args.redact:
+        disclosure.protect_runtime(result, review.preferences.private_fields)
     material = [d for d in result["differences"] if d["material"]]
     installed = data["scope"].get("stage") == "installed" and data["scope"]["files"][0] == "compose.yaml"
     data["limitations"] = []
@@ -252,6 +266,10 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
         coverage.update(native="skipped", runtime="skipped")
         note(data, "trust", "Source only. Use --resolved for a trusted checkout.", result="info")
         return
+    import settings
+    reviews[0].preferences = settings.resolve(reviews, args)
+    if not reviews[0].preferences.valid:
+        reviews[0].preferences.private_fields.add("*")
     need_inventory = (args.stage == "runtime" or args.operation == "backup" or
                       (args.stage is None and installed and (args.host or not args.operation)))
     if need_inventory:
@@ -283,7 +301,10 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
         note(data, "execution", "Cannot inspect the selected inputs. Check Docker CLI and file access.", result="failed")
         return
     coverage["native"] = "complete"
-    scope.update(effectiveProject=identifier(full["name"]), activeServices=sorted(map(identifier, (active or {}).get("services", {}))),
+    reviews[0].models = full, active
+    hidden = args.redact and {"*", "name"} & reviews[0].preferences.private_fields
+    scope.update(effectiveProject=disclosure.MASK if hidden else identifier(full["name"]),
+                 activeServices=sorted(map(identifier, (active or {}).get("services", {}))),
                  environment="explicit" if args.env_file else "local" if has_env else "none")
     for code, message in notices:
         note(data, code, message, result="info" if code in ("ambient-unknown", "template-unused") else "deviation")
@@ -301,7 +322,7 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
             networkless = None
             note(data, "profile", "Host network profile is unavailable.", result="unknown")
     facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless,
-                           files=[r.args.file for r in reviews])
+                           files=[r.args.file for r in reviews], preferences=reviews[0].preferences)
     data["readiness"] = checks.readiness(facts)
     if active is None:
         coverage["native"] = "partial"
@@ -337,6 +358,50 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
              result="info")
     if args.operation and data["readiness"][args.operation] in ("unknown", "not_applicable"):
         note(data, "scope", "The selected inputs cannot establish readiness for this operation.", result="unknown")
+
+
+def setup_inspection(review, reviews, data, state):
+    """Source authoring must not probe deployment paths, native inputs or state."""
+    if (not state.trusted or data["coverage"]["native"] not in ("complete", "partial")):
+        return
+    import environment
+    import setup
+
+    full, active = getattr(review, "models", (None, None))
+    try:
+        env = environment.Environment(reviews, state, review.args)
+        progress = setup.Progress(env.base)
+        plan = setup.Inspection(env, progress, full, active, check_network="runtime" in data)
+        if not active and data["coverage"]["native"] == "partial":
+            import filesystem
+            plan.rows.append(filesystem.Item("model", "Compose", "unknown", "Resolve the missing deployment inputs."))
+        if plan.rows or any(v.required for v in env.variables.values()) or progress.started:
+            data["setup"] = plan.report()
+            data["readiness"]["setup"] = plan.status
+            if any(i.status == "invalid" for i in plan.rows):
+                note(data, "declarations", "Resolve conflicting setup declarations.", stage="settings", result="invalid")
+            # Declared but outstanding paths are one readiness discrepancy. Keep the
+            # independent operation blockers without manufacturing a strict warning.
+            if not review.args.operation and not progress.complete and not data.get("runtime", {}).get("containers"):
+                declared = plan.fs.markers() | {i.resource.path for i in plan.issues if i.resource}
+                pending = set()
+                for service, spec in (full or {}).get("services", {}).items():
+                    missing = {Path(m["source"]) for m in spec.get("volumes", [])
+                               if m.get("type") == "bind" and not Path(m["source"]).exists()}
+                    if missing and missing <= declared:
+                        pending.add(service)
+                for row in data["findings"]:
+                    if row["result"] == "deviation" and (row["check"] == "declared-storage"
+                            or row["check"] == "bind-available" and row["target"].get("service") in pending):
+                        row.update(result="info", severity="info")
+        return plan
+    except (OSError, ValueError, native.Failure, KeyError, TypeError):
+        if state.values.get("setup") or state.values.get("environment"):
+            data["setup"] = dict(status="unknown", outstanding=[
+                dict(group="inputs", key="Setup inputs", status="unknown", detail="Review state and deployment input access.")])
+            data["readiness"]["setup"] = "unknown"
+            note(data, "setup", "Cannot verify setup inputs. Review configuration and state.", stage="settings",
+                 result="unknown")
 
 
 def stack_report(review, data, root, path, source_report, terminal, identifier,
@@ -386,7 +451,17 @@ def stack_report(review, data, root, path, source_report, terminal, identifier,
         preferences = args
         if data["coverage"]["native"] in ("skipped", "blocked", "failed"):
             preferences = argparse.Namespace(**dict(vars(args), stage="skipped"))
-        state = settings.resolve(reviews, preferences)
+        state = getattr(review, "preferences", None) or settings.resolve(reviews, preferences)
+        if state.valid:
+            from lint import setup_advice
+            plan = setup_inspection(review, reviews, data, state)
+            setup_advice(reviews, data, state, plan)
+        if args.format == "json" or args.verbose:
+            from lint import context
+            for doc in reviews:
+                safe = state.valid and not any(f["check"] == "override" for f in data["findings"])
+                names = state.classified if state.trusted else state.historical
+                context(doc, data["findings"], names if safe else None, state.historical)
         waivers.apply(data, state, args)
         summarize(data, args)
         if args.waivers and state.clean:
@@ -447,12 +522,14 @@ def host_report(root, args, source_report, terminal, identifier):
     mapping = {"ready_with_limitations": "!", "unknown": "?", "ready": "✓", "blocked": "✗", "not_applicable": "-"}
     import settings
     ignored = []
+    private_projects = set()
     if args.no_waivers:
         lines.insert(3, "  Saved waivers disabled for this inspection.")
     for project, path in projects.items():
         exclusion = settings.discovery(path, args.stage == "source")
         if exclusion:
-            members = [identifier(c["Name"].lstrip("/")) for c in inventory or []
+            members = [disclosure.MASK if args.redact else identifier(c["Name"].lstrip("/"))
+                       for c in inventory or []
                        if labels(c).get(PREFIX+"project") == project]
             ignored.append(dict(stack=project, origin=exclusion,
                                 containers=members if inventory is not None else None))
@@ -460,6 +537,8 @@ def host_report(root, args, source_report, terminal, identifier):
         options = argparse.Namespace(**dict(vars(args), file=str(path)))
         review, data = source_report(options)
         data, text = stack_report(review, data, root, path, source_report, terminal, identifier, inventory, failure)
+        if data["scope"].get("effectiveProject") == disclosure.MASK:
+            private_projects.add(review.models[0]["name"])
         data["stack"] = project
         reports.append(data)
         rt = data.get("runtime", {})
@@ -480,6 +559,8 @@ def host_report(root, args, source_report, terminal, identifier):
             lines.extend([f"  {project}", f"    {health} · {status} · {drift} · {ready}"])
         else:
             lines.append(f"  {project:22} {health:12} {status:13} {drift:7} {ready}")
+        if "setup" in data:
+            lines.append("    Setup · " + data["setup"]["status"].replace("_", " ").capitalize())
         if args.verbose:
             details.append(text)
         else:
@@ -509,7 +590,9 @@ def host_report(root, args, source_report, terminal, identifier):
         reason = ("Project comparison unavailable" if project in projects else
                   "Project outside discovery or missing definition" if project else "Standalone container")
         persistent = item["HostConfig"]["RestartPolicy"]["Name"] in ("always", "unless-stopped")
-        other.append(dict(name=identifier(item["Name"].lstrip("/")), project=identifier(project) if project else None,
+        withhold = args.redact and (project in projects or project in private_projects)
+        other.append(dict(name=disclosure.MASK if withhold else identifier(item["Name"].lstrip("/")),
+                          project=disclosure.MASK if project in private_projects else identifier(project) if project else None,
                           severity="warning" if project or persistent else "info", message=reason))
     if other:
         lines += ["", "  Unmanaged workloads"]

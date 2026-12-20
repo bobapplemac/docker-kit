@@ -16,11 +16,11 @@ Related rules · ID-01, ID-02, FMT-01
 
 ## Recipes in Git
 
-Commit ordinary constants, application topology, supporting files and instructions. Exclude `.env`, private credentials, optional `.docker-kit.yaml` and application data. Provide a safe `.env.example` for meaningful installation choices. Document required paths, ownership, mounts, profile selection, credentials, upgrades and recovery. Avoid turning every scalar into a template. A recipe may be customized by hand.
+Commit ordinary constants, application topology, supporting files and instructions. Exclude `.env`, private credentials, `.docker-kit/` and application data. See the [recipe layout](setup.md#recipe-layout). An optional `.env.example` may illustrate installation choices. Document required paths, ownership, mounts, profile selection, credentials, upgrades and recovery. Avoid turning every scalar into a template. A recipe may be customized by hand.
 
 ## File organization and comments
 
-Start with the first key or an optional comment header followed by one blank line. Omit obsolete `version` and the leading document marker. Top-level order is name, x-docker-kit, x-*, networks, volumes, configs, secrets, include, services. Use only populated sections. A namespace position does not require metadata.
+Start with the first key or an optional comment header followed by one blank line. Omit obsolete `version` and the leading document marker. Top-level order is name, x-docker-kit, x-*, networks, volumes, configs, secrets, include, services. Use only populated sections. The optional x-docker-kit section may also appear last after services.
 
 Use LF, exactly one terminating newline, two spaces per block level and no trailing whitespace. Put one empty line between top-level sections and exactly two between services. Prefer the primary application first. An initializer may come before its dependent. Document surprising choices next to the property. Preserve significant whitespace in scalar bodies.
 
@@ -72,7 +72,9 @@ environment:
 
 An empty string, a missing variable and a bare key are different. Prefer bare keys for deliberate pass-through. Preserve supported null equivalents and check duplicate definitions and YAML typing before converting a list. Keep interpolation inputs in one stack .env where practical. Use service env_file for separate settings when useful. Use application-supported file secrets when available. Process environments, rendered models, logs and backups may reveal credentials. Restrict local file access.
 
-Related rules · CFG-01
+Declare sensitive deployment variables explicitly in [environment metadata](setup.md#disclosure). A generator defaults to secret. A literal secret: false is a deliberate public classification. Only declared secrets and their references are masked.
+
+Related rules · CFG-01, CFG-05
 
 ## Networks, DNS and ports
 
@@ -114,11 +116,15 @@ Use stack-relative bind mounts for persistent infrastructure data. Backup and re
 
 Direct host resources such as `/etc/localtime` and required devices need deliberate review. Docker socket access is privileged even through a read-only mount.
 
+Use [declarative setup](setup.md) for host preparation. Prefer readable stack-relative host paths or equivalent service-key and container-target references. Restrict recursive permissions to appropriate seed content. Let applications manage their own data after initialization.
+
+Related rules · SET-01, SET-03
+
 ## External data and backups
 
 Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns without requesting or recording acknowledgement of that exclusion. Arrange separate protection. Required storage evidence still applies. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
 
-Verify storage identity before startup. A directory can remain after its filesystem disappears. Declare required mounts to backup and restore. Consider an existing canary file on the expected filesystem, mounted alongside the application data.
+Verify storage identity before startup. A directory can remain after its filesystem disappears. Declare [required mounts and canaries](setup.md#external-storage) for independent verification during preparation, backup, recovery, restore-start and monitoring. Consider an existing canary file on the expected filesystem, mounted alongside the application data.
 
 ```yaml
 volumes:
@@ -130,13 +136,17 @@ volumes:
       create_host_path: false
 ```
 
-The file helps detect an absent source at creation. It cannot guarantee continued availability, correct identity or safe daemon restarts. Arrange host mount ordering and restore prerequisites separately.
+In tests with Engine 29.10.2 and Compose v5.8.1, a missing source prevented initial startup and restart of a stopped container. It cannot guarantee continued availability, correct identity or safe daemon restarts. Arrange host mount ordering and restore prerequisites separately.
 
-Related rules · STOR-01, STOR-02, STOR-03, STOR-04, BAK-01
+Related rules · STOR-01, STOR-02, STOR-03, STOR-04, SET-06, BAK-01
 
 ## Initialization and dependencies
 
 Use a one-shot service with `restart: "no"` and `condition: service_completed_successfully` when a dependent needs completed initialization. Make the task safe to repeat. Use `service_healthy` only with an effective health check. Startup order alone cannot prove database readiness. Review optional profiles with and without activation.
+
+Give an initializer access to the original seed files. Binding a data directory over the image path can hide them. Copy only when appropriate and write a successful-completion marker **after** initialization succeeds. Keep this logic in the application recipe. A one-shot task may need no independent network, hostname, alias or health probe.
+
+Native [pre_start](https://docs.docker.com/reference/compose-file/services/#pre_start) is useful when seed files remain visible at another path. Test actual mounts on the target versions first. With Compose v5.8.1 and Engine 29.10.2, the initialization container retained an inherited bind even when the configuration preview showed only an override. Prefer a separate one-shot service when the bind would hide the only seed copy.
 
 ## Lifecycle and health
 
@@ -167,6 +177,6 @@ Related rules · LOG-01
 
 Review source first, then local inputs and native `docker compose config --quiet` in a trusted deployment. After deployment inspect `docker compose ps --all` and verify the application. Preserve the original working definition while investigating differences. A change to intended configuration can affect recoverability even when old containers remain healthy. Resolve or explain exceptions. Acknowledging drift never authorizes unsafe storage. No waiver can establish a missing operational prerequisite.
 
-Put optional [stack preferences](settings.md) at the top level under `x-docker-kit`. Use `.docker-kit.yaml` beside the primary file for deployment-specific exceptions. Run `docker-kit lint --no-waivers` to review the full set of applicable warnings.
+Put optional [stack preferences](settings.md) at the top level under `x-docker-kit`. Use `.docker-kit/config.yaml` beside the primary file for deployment-specific exceptions. Run `docker-kit lint --no-waivers` to review the full set of applicable warnings.
 
 The [catalog](rules.json) distinguishes implementation coverage from editorial guidance. See [tested recipes](README.md) for complete examples.

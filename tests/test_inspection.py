@@ -167,7 +167,7 @@ class Selection(unittest.TestCase):
         text = lint.terminal(review, data)
         self.assertIn("Expected   always", text)
         self.assertIn("Observed   no", text)
-        self.assertNotIn("ghp_", text + json.dumps(data))
+        self.assertIn("ghp_", text + json.dumps(data))  # Undeclared image tag, no guessing.
         self.assertEqual(data["readiness"]["backup"], "blocked")
         self.assertEqual(data["runtime"]["differenceCount"], 2)
 
@@ -176,7 +176,8 @@ class Selection(unittest.TestCase):
         directory = root/"demo"
         directory.mkdir()
         path = directory/"compose.yaml"
-        local = directory/".docker-kit.yaml"
+        local = directory/".docker-kit/config.yaml"
+        local.parent.mkdir(mode=0o700)
         self.write(BASE, path)
         args = argparse.Namespace(file=None, host=True, stage="runtime", format="text", operation=None,
                                   override=[], profile=[], env_file=None, project=None,

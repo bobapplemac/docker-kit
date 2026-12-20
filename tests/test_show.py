@@ -58,7 +58,7 @@ class Preview(unittest.TestCase):
         return out.decode(), err
 
     def equivalent(self, *args, files=("compose.yaml",), env=".env"):
-        rendered, _ = self.cli("--plain", "--no-runtime", *args)
+        rendered, _ = self.cli("--plain", "--no-runtime", "--show-secrets", *args)
         if NATIVE:
             # Equivalent project directory, profiles, environment and ordered sources.
             def model(names):
@@ -78,7 +78,7 @@ class Preview(unittest.TestCase):
         for arg in ((), (".",), ("compose.yaml",), (str(self.root),), (str(self.root/"compose.yaml"),)):
             out, err = self.cli(*arg)
             self.assertEqual(out, source)
-            self.assertIn("Unredacted", err)
+            self.assertIn("Only declared", err)
         self.assertEqual(os.listdir(self.root), ["compose.yaml"])
         self.equivalent()
 
@@ -132,7 +132,7 @@ class Preview(unittest.TestCase):
         plain, err = self.cli()
         self.assertIn("sample-canary", plain)
         self.assertNotIn("\033", plain)
-        self.assertIn("Unredacted", err)
+        self.assertIn("Only declared", err)
         self.assertEqual(self.cli("--verbose")[0], plain)
         self.assertEqual(self.cli("--plain", tty=True)[0], plain)
         self.assertEqual(self.cli(tty=True, env=dict(ENV, NO_COLOR=""))[0], plain)
@@ -145,21 +145,23 @@ class Preview(unittest.TestCase):
             self.cli(file=f)
             f.seek(0)
             self.assertEqual(f.read().decode(), plain)
+        self.write("x-docker-kit: {environment: {TOKEN: {secret: true}}}\n" + plain)
         for tty in (True, False):
-            out, err = self.cli("--redact", tty=tty)
+            out, err = self.cli(tty=tty)
             self.assertNotIn("sample-canary", out+err)
             self.assertIn("visible", out)
-            self.assertIn("Best-effort", err)
+            self.assertIn("declared", err)
+            self.assertIn("sample-canary", self.cli("--show-secrets", tty=tty)[0])
 
     def test_sanitization(self):
-        self.write(BASE + r'''    environment:
+        self.write("x-docker-kit: {environment: {URL: {secret: true}, TOKEN: {generate: uuid}, PASSWORD: {secret: true}}}\n" + BASE + r'''    environment:
       Z: "\u202E${SAFE:-text}\u009b"
       URL: https://host/?auth=canary
       URL_PATH: "https://user:pass@host/${TOKEN:-canary}"
       DATABASE_URL: "postgres://${PASSWORD:-canary}:hidden@db:5432/app"
-    command: ["--token", "canary"] # secret canary
+    command: ["--token", "${TOKEN:-canary}"] # ${TOKEN:-canary}
 ''')
-        out, err = self.cli("--redact", "-v")
+        out, err = self.cli("-v")
         self.assertNotIn("canary", out+err)
         self.assertNotRegex(out+err, r"[\u202e\u009b]")
 
@@ -181,7 +183,7 @@ class Preview(unittest.TestCase):
         self.write(BASE+"    env_file:\n      - path: ./missing.env\n        required: false\n")
         self.assertNotIn("env_file:", self.equivalent("--expand"))
         self.write(BASE+"    env_file: /etc/passwd\n")
-        self.assertIn("env_file:", self.cli("--expand", "--redact", status=3)[0])
+        self.assertIn("env_file:", self.cli("--expand", status=3)[0])
 
     @unittest.skipUnless(NATIVE, "isolated native CLI")
     def test_canonical(self):
@@ -212,12 +214,13 @@ class Preview(unittest.TestCase):
                     self.assertIn("# From ./proxy.env", out)
                     self.assertEqual(out.count("TZ:"), 1)
                     self.assertNotIn("env_file:", out)
-                    out, err = self.cli("--expand", "--redact", "--verbose")
+                    out, err = self.cli("--expand", "--verbose")
                     self.assertNotIn("synthetic", out+err)
                     self.assertNotIn("sample-only", out+err)
                 if name == "litellm":
-                    out, err = self.cli("--redact", "--verbose")
-                    self.assertIn("postgresql://litellm:<redacted>@postgres", out)
+                    out, err = self.cli("--verbose")
+                    self.assertNotIn("postgresql://", out)
+                    self.assertIn('DATABASE_URL: "<redacted>"', out)
                     self.assertNotIn("example-only", out+err)
                     self.assertNotIn("demo-only", out+err)
 
@@ -258,7 +261,7 @@ x-extra:
     machine local login x password canary
   args: ["PASSWORD=canary"]
 """ + BASE + "    command: *run\n")
-        self.assertNotIn("canary", "".join(self.cli("--redact")))
+        self.assertIn("canary", "".join(self.cli()))  # Unclassified literal is visible.
         self.assertNotIn("canary", "".join(self.cli("--color=canary", status=2)))
 
     def test_ambiguous(self):
@@ -333,7 +336,7 @@ x-extra:
     def test_limits(self):
         self.write("BIG=" + "x"*16384 + "\n", ".env")
         self.write(BASE+'    hostname: "'+"${BIG}"*600+'"\n')
-        self.assertEqual(self.cli("--redact", status=2)[0], "")
+        self.assertEqual(self.cli(status=2)[0], "")
 
     @unittest.skipUnless(NATIVE, "isolated native CLI")
     def test_operators(self):

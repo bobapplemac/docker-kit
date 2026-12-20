@@ -58,12 +58,11 @@ def arguments():
     parser.add_argument("--project", action="append", metavar="NAME", help="Expected explicit project name")
     parser.add_argument("--format", action="append", choices=["text", "json"])
     parser.add_argument("-j", "--json", action="append_const", dest="format", const="json", help="Alias for --format json")
-    parser.add_argument("-v", "--verbose", action="count", default=0, help="Explain findings. Shows unredacted source even in pipes.")
+    parser.add_argument("-v", "--verbose", action="count", default=0, help="Explain findings with annotated source.")
     parser.add_argument("-s", "--strict", action="count", default=0, help="Exit 4 for active warnings on complete runs")
     parser.add_argument("--plain", action="store_true", help="Disable terminal color without changing disclosure")
-    parser.add_argument("--redact", dest="redact", action="append_const", const=True, help="Conceal likely credentials (best effort)")
-    parser.add_argument("--unredacted", dest="redact", action="append_const", const=False,
-                        help="Include actual source excerpts. May disclose secrets even in JSON or pipes.")
+    parser.add_argument("--show-secrets", dest="redact", action="store_false",
+                        help="Include declared secrets in source excerpts and settings")
     management = parser.add_mutually_exclusive_group()
     for flag, description in (("waive", "Select warnings to waive locally"),
                               ("unwaive", "Restore local enforcement interactively"),
@@ -71,7 +70,7 @@ def arguments():
                               ("no-waivers", "Temporarily disable saved waivers")):
         management.add_argument("--" + flag, action="store_true", help=description)
     args = parser.parse_args()
-    for key in ("project", "format", "redact"):
+    for key in ("project", "format"):
         values = getattr(args, key) or [None]
         if len(values) != 1:
             parser.error("repeated option")
@@ -92,8 +91,6 @@ def arguments():
         args.file = args.file or "."
     if args.stage is None and (args.env_file or args.profile or args.override):
         args.stage = "resolved"
-    if args.redact is None:
-        args.redact = not args.verbose and (not args.waivers or args.format == "json")
     return args
 
 
@@ -290,8 +287,6 @@ class Review:
         rule = "DRIFT-01" if diff["material"] or diff["check"] == "coverage" else "HEALTH-01"
         if diff["check"] not in POLICY["diagnostics"][rule]:
             raise ValueError("Unregistered runtime diagnostic")
-        for key in ("expected", "observed"):
-            diff[key] = conceal(diff[key]) or diff[key]
         return rule
 
     def location(self, node):
@@ -640,6 +635,8 @@ class Review:
                 if name.startswith("x-") and name != "x-docker-kit":
                     name = "x-*"
                 rank = SECTIONS.get(name)
+                if name == "x-docker-kit" and index == len(node.children)//2 - 1 and "services" in node.fields():
+                    rank = (len(SECTIONS), 0)
             else:
                 rank = RANK.get(name)
             if rank is not None and not key.opaque:
@@ -839,86 +836,118 @@ def report(review):
                 redacted=review.args.redact, findings=rows, summary=counts, exitCode=code)
 
 
-# Disclosure policy is applied to source spans after evaluation. Keep it
-# separate from escaping terminal controls and from the identity of a finding.
-CREDENTIAL = re.compile(
-    r"pass(?:word|wd|phrase)?|secret|token|credential|api[-_.]?key|access[-_.]?key|"
-    r"private[-_.]?key|client[-_.]?key|signing[-_.]?key|auth(?:orization)?|"
-    r"(?:^|[_.-])key$|cookie|session[-_.]?id|bearer|webhook|(?:^|_)pwd(?:_|$)", re.I)
-REFERENCE = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
-MATERIAL = re.compile(
-    r"-----BEGIN .*KEY|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}|AKIA[A-Z0-9]{16}|"
-    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|(?:^|\s)bearer\s+\S+|://[^/\s]*@|"
-    r"(?:password|passwd|secret|token|key|authorization|signature)\s*[:=]", re.I)
+# Spelling is an authoring hint only. Disclosure never depends on this pattern.
+LIKELY = re.compile(r"(?:^|_)(?:PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|CLIENT_SECRET|SECRET_KEY)$", re.I)
 
 
-def conceal(value, key="", opaque=False):
-    """Return display substitution for sensitive scalar content, or None."""
-    if not value or REFERENCE.fullmatch(value):
-        return None
-    if (opaque or CREDENTIAL.search(key) or MATERIAL.search(value)
-            or ("$" in value and CREDENTIAL.search(value) and re.search(r"\$\{\w+:?[-+?]", value))
-            or re.fullmatch(r"[A-Za-z0-9+/=_-]{40,}", value)):
-        return "<redacted>"
-    return None
+def setup_advice(reviews, data, state, plan):
+    import disclosure
+    import show
+    from projects import note
+
+    seen = set()
+
+    def suggest(rule, check, message, action, patch, service=None, location=None, info=False):
+        if len(data["findings"]) >= MAX_FINDINGS or (check, message) in seen:
+            return
+        seen.add((check, message))
+        note(data, check, message, result="info" if info else "deviation",
+             stage="source" if location or check == "recursive-mode" else "resolved",
+             rule=rule, service=service_key(service) if service else None, action=action)
+        data["findings"][-1].update(location=location, suggestion={"x-docker-kit":patch})
+
+    specs = state.values.get("environment", {})
+    for doc in reviews:
+        for node, path, key in show.walk(doc.root):
+            if key or not path or path[0] == "x-docker-kit":
+                continue
+            names = disclosure.references(node.value)
+            service = path[1] if path[0] == "services" and len(path) > 1 else None
+            if service and len(path) >= 3 and path[2] == "environment":
+                if len(path) == 4:
+                    names.add(path[-1])
+                elif "=" in node.value:
+                    names.add(node.value.partition("=")[0])
+            for name in sorted(names):
+                spec = specs.get(name, {})
+                if (LIKELY.search(name) and re.fullmatch(r"[a-zA-Z_]\w{0,127}", name, re.ASCII)
+                        and "secret" not in spec and "generate" not in spec and not names & state.classified):
+                    suggest("CFG-05", "secret-classification", name + " may contain a secret.",
+                            "Declare secret: true to mask this variable, or false for an intentional public value.",
+                            {"environment": {name: {"secret":True}}}, service, doc.location(node))
+
+    for name, spec in state.values.get("setup", {}).get("directories", {}).items():
+        for prop in ("file_mode", "directory_mode"):
+            if prop in spec and int(spec[prop],8) & 2:
+                suggest("SET-03", "recursive-mode", f"Review world-writable {prop} on {name}.",
+                        "Limit descendant access to the application identities that need it.",
+                        {"setup":{"directories":{name:{prop:format(int(spec[prop], 8) & ~2, "04o")}}}})
+    if not plan or not plan.full or {"*", "volumes"} & plan.env.private_fields:
+        return
+    base = plan.env.base
+    declared = {i.resource.path:i.resource for i in plan.fs.items if i.resource}
+    markers = plan.fs.markers()
+    for service, spec in plan.full["services"].items():
+        for mount in spec.get("volumes", []):
+            if mount.get("type") != "bind":
+                continue
+            path = Path(mount["source"])
+            if (path in markers or str(path) in ("/etc/localtime","/etc/timezone","/var/run/docker.sock")
+                    or any(path.is_relative_to(p) for p in ("/dev","/proc","/run","/sys"))):
+                continue
+            try:
+                local = path.is_relative_to(base)
+                name = "./"+str(path.relative_to(base)) if local else str(path)
+                if not name.isprintable() or len(name) > 512:
+                    continue
+                obj = declared.get(path)
+                if not obj and path in plan.fs.by_path:
+                    continue  # Unresolved metadata already explains this pending resource.
+                link = path.is_symlink() or obj and obj.link
+                target = obj.target if obj else path.resolve()
+                external = not target.is_relative_to(base)
+                section = "files" if target.is_file() else "directories"
+                if external and not (obj and (obj.mount or obj.canary)):
+                    patch = {section:{obj.key if obj else name:{"require_mount":"<mounted filesystem>"}}}
+                    suggest("SET-01","external-verification", f"Verify external storage for {name}.",
+                            "Declare the actual mount where applicable. Ordinary root-filesystem data may need no mount.",
+                            {"setup":patch}, service)
+                if external and section == "directories" and not (obj and obj.canary):
+                    suggest("SET-01","canary", f"Consider a storage canary for {name}.",
+                            "Select a regular file on the intended storage.",
+                            {"setup":{"directories":{obj.key if obj else name:{"canary":".online"}}}}, service, info=True)
+                if obj or not local:
+                    continue
+                if link:
+                    suggest("SET-01", "symlink", f"Link {name} lacks preparation instructions.",
+                            "Confirm the intended target before declaring it.",
+                            {"setup":{section:{name:{"symlink":"<verified target>"}}}}, service, info=True)
+                elif not path.exists():
+                    suggest("SET-01", "missing-source", f"Missing undeclared bind source {name}.",
+                            "Confirm file or directory type first. Distribute nonempty configuration with the recipe.",
+                            {"setup":{"directories":{name:{}}}}, service)
+                elif path.is_dir():
+                    suggest("SET-01", "directory", f"Directory {name} lacks preparation instructions.",
+                            "Specify ownership and permissions if required.",
+                            {"setup":{"directories":{name:{}}}}, service, info=True)
+            except (ValueError, OSError, RuntimeError):
+                continue
 
 
-def redacted_lines(review):
-    # Work on scalar spans rather than splitting arbitrary YAML on colons.
-    # Mask ambiguous scripts, multiline bodies and comments. Do not invent
-    # spans for a file that could not be parsed.
-    if review.root is None:
-        return ["<source withheld>"] * len(review.lines)
-    masks = {}
-    ends = {}
-
-    def visit(node, key="", opaque=False, sequence=False):
-        event = node.event
-        if node.mapping:
-            for k, v in node.pairs():
-                visit(k, opaque=k.opaque)
-                name = k.value or ""
-                sensitive = key != "services" and (
-                    CREDENTIAL.search(name) or name in ("waivers", "command", "entrypoint", "test", "script", "content")
-                )
-                visit(v, name, opaque or k.opaque or sensitive)
-        elif node.children:
-            for child in node.children:
-                visit(child, key, opaque, True)
-        elif node.value is not None:
-            start, end = event.start_mark, event.end_mark
-            ends[end.line] = max(ends.get(end.line, 0), end.column)
-            if start.line != end.line:
-                for i in range(start.line, end.line + bool(end.column)):
-                    left = start.column if i == start.line else 0
-                    right = end.column if i == end.line else len(review.lines[i])
-                    masks.setdefault(i, []).append((left, right, "<redacted>"))
-                return
-            value = node.value
-            name, eq, tail = value.partition("=")
-            if sequence and key in ("environment", "labels") and eq and re.fullmatch(r"[\w.-]+", name):
-                replacement = conceal(tail, name, opaque)
-                if replacement:
-                    replacement = name + "=" + replacement
-            else:
-                replacement = conceal(value, key, opaque or event.anchor)
-            if replacement:
-                masks.setdefault(start.line, []).append((start.column, end.column, replacement))
-
-    visit(review.root)
-    lines = review.lines.copy()
-    for i, raw in enumerate(lines):
-        comment = raw.find("#", ends.get(i, 0))
-        if comment >= 0:
-            raw = raw[:comment] + "# …"
-        if i in masks:
-            parts, pos = [], 0
-            for left, right, replacement in masks[i]:
-                parts.extend((raw[pos:left], replacement))
-                pos = right
-            raw = "".join(parts) + raw[pos:]
-        lines[i] = raw
-    return lines
+def context(review, rows, names=None, historical=()):
+    import disclosure
+    review.display = disclosure.source_lines(review, names, historical) if review.args.redact else review.lines
+    if names is None and review.args.redact:
+        for row in rows:
+            if row["check"] == "duplicate-key":
+                for mark in [row["location"], *row["related"]]:
+                    i = mark["line"] - 1
+                    if i < len(review.lines) and re.fullmatch(r" *[a-z_]+", review.lines[i][:mark["endColumn"]-1]):
+                        review.display[i] = review.lines[i][:mark["endColumn"]-1] + ": <source withheld>"
+    for row in rows:
+        loc = row["location"]
+        if loc and loc["file"] == review.file and row["domain"] != "settings" and loc["line"] <= len(review.display):
+            row["snippet"] = excerpt(review.display[loc["line"]-1])
 
 
 def annotation(review, row):
@@ -981,6 +1010,8 @@ def section(row):
         return "Configuration and inspection errors"
     if row["result"] == "unknown" or row["check"] == "coverage":
         return "Inspection limitations"
+    if "suggestion" in row:
+        return "Setup recommendations"
     if row["rule"] == "HEALTH-01":
         return "Health"
     if row["rule"] == "DRIFT-01":
@@ -1000,7 +1031,7 @@ def terminal(review, data):
     verbose = review.args.verbose
     title = paint("Docker Kit · Compose Linter", 1)
     if verbose:
-        title += " · REDACTED" if review.args.redact else " · UNREDACTED"
+        title += " · Declared secrets masked" if review.args.redact else " · Showing secrets"
     names = {"native": "Resolved", "runtime": "Runtime"}
     layers = ["Source"] + [names[stage] for stage in ("native", "runtime") if data["coverage"][stage] in ("complete", "partial")]
     header = ([paint(review.project, 1)] if review.project else []) + [review.file, " + ".join(layers)]
@@ -1013,7 +1044,7 @@ def terminal(review, data):
         lines.append("  " + paint("✓ No active findings", 32) + paint(f" · {waived} waived", 2))
     elif not data["findings"]:
         lines.append("  " + paint("✓ No findings." if layers == ["Source"] else "✓ No findings", 32))
-    groups = {title: [] for title in ("Configuration and inspection errors", "Standards", "Health",
+    groups = {title: [] for title in ("Configuration and inspection errors", "Standards", "Setup recommendations", "Health",
                                       "Configuration drift", "Operational restrictions", "Inspection limitations",
                                       "Inspection notes")}
     widths = [0] * 4
@@ -1073,6 +1104,10 @@ def terminal(review, data):
                 lines.append("      Protect the dataset separately or explicitly include a reviewed symlink target.")
             elif row["action"] and row["action"] != "Review the selected project and local deployment inputs.":
                 lines.append("      " + row["action"])
+            if "suggestion" in row:
+                lines.append("      Suggested declaration")
+                lines.extend("        " + line for line in yaml.safe_dump(
+                    row["suggestion"], sort_keys=False, allow_unicode=True).splitlines())
             if ref := reference(row):
                 lines.append("      Docker Kit Compose Standards · " + ref["title"])
             lines.append("")
@@ -1163,11 +1198,7 @@ def source_report(args, *, fragment=False, failure=None):
         review.fail("limit", "Report limit reached.", "Inspect a smaller source file.")
         data = report(review)
     if data["findings"] and (args.verbose or args.format == "json"):
-        review.display = redacted_lines(review) if args.redact else review.lines
-        for row in data["findings"]:
-            loc = row["location"]
-            if loc and loc["line"] <= len(review.display):
-                row["snippet"] = excerpt(review.display[loc["line"]-1])
+        context(review, data["findings"])
     return review, data
 
 

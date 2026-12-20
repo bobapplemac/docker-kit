@@ -18,11 +18,57 @@ if __name__ == "__main__":
 
 import yaml
 import config
+import disclosure
 import lint
 import native
 import show
 
-LOCAL = ".docker-kit.yaml"
+from localfiles import LOCAL, private_directory
+
+ENV_FIELDS = ("description", "required", "secret", "generate", "default")
+COMMON = ("owner", "mode", "symlink", "require_mount")
+DIRECTORY = COMMON + ("recursive_owner", "directory_mode", "file_mode", "canary")
+ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,30}")
+VARIABLE = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]{0,127}")
+MOUNT_REF = re.compile(r"([a-zA-Z0-9_][a-zA-Z0-9_.-]*):(/.*)")
+GENERATOR = re.compile(r"(hex|base64|base64url):([1-9][0-9]{0,2})")
+
+
+def valid_path(text, *, relative=False):
+    return (bool(text) and text.isprintable() and len(text) <= 4096 and ".." not in Path(text).parts
+            and text not in (".", "./", "/") and (not relative or not text.startswith("/")))
+
+
+def fields(path):
+    if not path:
+        return ("ignore", "lint", "environment", "setup")
+    if path == ("lint",):
+        return ("waivers",)
+    if path == ("setup",):
+        return ("directories", "files", "accounts")
+    if path in (("environment",), ("lint", "waivers")) or path[0] == "setup" and len(path) == 2:
+        return ()  # User-defined keys
+    if len(path) == 2 and path[0] == "environment":
+        return ENV_FIELDS
+    if len(path) == 3 and path[0] == "setup":
+        return {"accounts": ("uid", "gid"), "directories": DIRECTORY, "files": COMMON}[path[1]]
+    return None
+
+
+def resource_key(key):
+    match = MOUNT_REF.fullmatch(key)
+    if match:
+        return "$" not in key and valid_path(match[2])
+    return key.startswith(("./", "/")) and "$" not in key and valid_path(key)
+
+
+def owner_syntax(text):
+    parts = text.split(":")
+    return (len(parts) <= 2 and any(parts) and all(not x or ACCOUNT.fullmatch(x)
+            or re.fullmatch(r"[0-9]{1,10}", x) and int(x) < 4294967295 for x in parts))
+
+
+
 BUILTIN = {"ignore": False, "lint": {"waivers": {}}}
 LAYERS = ("builtin", "host", "recipe", "local", "cli")
 SELECTOR = re.compile(r"([A-Z]+-\d+)(?:/([a-z0-9-]+))?(?:@([a-zA-Z0-9_.-]+))?")
@@ -71,7 +117,13 @@ class Settings:
         self.local = None
         self.env = None
         self.variables = {}
+        self.probed = set()
         self.trusted = True
+        self.ambiguous = False
+        self.historical = set()
+        self.private_fields = set()
+        self.classified = set()
+        self.sensitive_paths = set()
 
     def problem(self, message, node=None, result="invalid"):
         mark = node.event.start_mark if node else None
@@ -135,8 +187,8 @@ class Settings:
                     self.problem("Use inherit alone with a lower layer (builtin, host or recipe).", node)
                     return
                 return {"inherit": target.value}
-            choices = {(): ("ignore", "lint"), ("lint",): ("waivers",)}.get(path)
-            if choices is None and path != ("lint", "waivers"):
+            choices = fields(path)
+            if choices is None:
                 self.problem("Expected a scalar or a single inheritance directive.", node)
                 return
             result = {}
@@ -156,8 +208,20 @@ class Settings:
                         self.problem("Unknown setting. " + ("Did you mean " + hint[0] + "?" if hint
                                      else "Use " + " or ".join(choices) + "."), k)
                         continue
-                elif error := selector_error(key):
-                    self.problem(error, k, "deviation")
+                elif path == ("lint", "waivers"):
+                    if error := selector_error(key):
+                        self.problem(error, k, "deviation")
+                        continue
+                elif path == ("environment",):
+                    if not VARIABLE.fullmatch(key) or key in native.CONTROLS | {"PWD", "LC_ALL"}:
+                        self.problem("Use an application variable name without process controls.", k)
+                        continue
+                elif path == ("setup", "accounts"):
+                    if not ACCOUNT.fullmatch(key) or key in ("root", "nobody"):
+                        self.problem("Use a nonprivileged system account name.", k)
+                        continue
+                elif not resource_key(key):
+                    self.problem("Use ./path, an absolute host path or service:/target without traversal.", k)
                     continue
                 here = (*path, key)
                 mark = k.event.start_mark
@@ -170,14 +234,25 @@ class Settings:
         plain = not getattr(node.event, "style", None)
         if value is None or plain and value.lower() in ("null", "", "~"):
             self.problem("Supply a value. Lists and null cannot reset settings.", node)
-        elif path == ("ignore",) or len(path) == 3:
-            if plain and value in ("true", "false", "True", "False", "TRUE", "FALSE"):
+        elif fields(path) is not None:
+            self.problem("Expected a settings mapping. Use {} for an empty declaration.", node)
+        else:
+            prop = path[-1]
+            waiver = path[:2] == ("lint", "waivers")
+            boolean = plain and value in ("true", "false", "True", "False", "TRUE", "FALSE")
+            number = plain and re.fullmatch(r"[-+]?(?:[0-9_.]+(?:[eE][-+]?\d+)?|0[xob][\da-fA-F_]+|\.(?:inf|nan))", value, re.I)
+            if boolean and (waiver or prop in ("ignore", "required", "secret", "recursive_owner")
+                            or prop == "require_mount" and value.lower() == "true"):
                 return value.lower() == "true"
-            if path == ("ignore",):
-                self.problem("Use a literal boolean true or false for ignore.", node)
-            elif plain and re.fullmatch(r"[-+]?(?:[0-9_.]+(?:[eE][-+]?\d+)?|0[xob][\da-fA-F_]+|\.(?:inf|nan))", value, re.I):
-                self.problem("Quote numeric waiver explanations.", node)
-            else:
+            if prop in ("uid", "gid"):
+                if plain and re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) < 4294967295:
+                    return int(value)
+                self.problem("Use a positive decimal account ID.", node)
+            elif prop in ("ignore", "required", "secret", "recursive_owner"):
+                self.problem("Use a literal boolean true or false.", node)
+            elif boolean or number or len(value) > 2048 or (prop != "default" and not value.strip()):
+                self.problem("Use a quoted string of up to 2048 characters.", node)
+            elif waiver:
                 if "$" in value and self.layer != "host":
                     value = self.interpolate(node, path)
                     if value is None:
@@ -186,13 +261,40 @@ class Settings:
                     self.problem("Use true, false or a nonempty explanation up to 2048 characters.", node)
                 else:
                     return value
-        else:
-            self.problem("Expected a settings mapping.", node)
+            elif prop == "generate" and value != "uuid" and not (
+                    (match := GENERATOR.fullmatch(value)) and int(match[2]) <= 256):
+                self.problem("Use uuid or hex, base64 or base64url with 1–256 source bytes.", node)
+            elif prop in ("mode", "file_mode", "directory_mode") and (
+                    node.event.style not in ("'", '"') or not re.fullmatch(r"0[0-7]{3}", value)):
+                self.problem("Use a quoted four-digit octal mode such as 0755.", node)
+            elif prop in ("canary", "symlink", "require_mount") and (
+                    not value.isprintable() or "$" not in value and prop != "symlink"
+                    and not valid_path(value, relative=prop == "canary")):
+                self.problem("Use a valid storage path. Canaries must stay inside the directory.", node)
+            elif prop == "owner" and "$" not in value and not owner_syntax(value):
+                self.problem("Use a quoted UID, UID:GID, user or user:group.", node)
+            else:
+                return value
+
+    def validate(self):
+        for name, spec in self.values.get("environment", {}).items():
+            if "generate" in spec and "default" in spec:
+                self.file = self.winner(("environment", name, "generate"))["file"]
+                self.problem(f"{name} cannot have both generate and default.")
+        setup = self.values.get("setup", {})
+        for account, spec in setup.get("accounts", {}).items():
+            if "uid" not in spec:
+                self.file = self.winner(("setup", "accounts", account))["file"]
+                self.problem(f"Specify a uid for {account}.")
+        for key, spec in setup.get("directories", {}).items():
+            if spec.get("recursive_owner") and "owner" not in spec:
+                self.file = self.winner(("setup", "directories", key, "recursive_owner"))["file"]
+                self.problem(f"Specify owner before recursive_owner for {key}.")
 
     def interpolate(self, node, path):
         if len(node.value) > 4096 or node.value.count("$") > 64:
             raise lint.Limit
-        names = set(filter(None, re.findall(r"\$\$|\$\{?([a-zA-Z_]\w*)", node.value, re.ASCII)))
+        names = disclosure.references(node.value)
         if names and self.env is None:
             self.problem("Deployment inputs unavailable. Inspect trusted settings with Compose.", node, "unknown")
             return
@@ -219,6 +321,7 @@ class Settings:
         patch = self.decode(node)
         if patch:
             self.merge(layer, patch, self.locations)
+            self.historical.update(disclosure.declared(self.values))
 
     @property
     def valid(self):
@@ -248,13 +351,16 @@ class Settings:
                                     origins=[dict(path=list(k), **v) for k, v in self.origins.items()],
                                     valid=self.valid))
         if redact:
-            def mask(value):
+            def mask(value, path, names):
                 if isinstance(value, dict):
-                    return {k: mask(v) for k, v in value.items()}
-                return "<redacted>" if isinstance(value, str) else value
-            report["effective"] = mask(report["effective"])
+                    return {k: mask(v, (*path, k), names) for k, v in value.items()}
+                if isinstance(value, str) and (not self.valid or not self.trusted or path in self.sensitive_paths
+                                                or disclosure.sensitive(path, value, names)):
+                    return disclosure.MASK
+                return value
+            report["effective"] = mask(report["effective"], (), self.classified)
             for row in report["history"]:
-                row["value"] = mask(row["value"])
+                row["value"] = mask(row["value"], tuple(row["path"]), self.historical)
         return report
 
 
@@ -303,10 +409,12 @@ def resolve(docs, args, *, replacement=None):
             if not doc.root or not doc.root.mapping or doc.root.opaque:
                 state.trusted = False
                 if doc.root and doc.root.opaque:
+                    state.ambiguous = True
                     state.problem("Cannot identify the top-level settings mapping.", result="unknown")
                 continue
             fields = doc.root.fields()
             if "<<" in fields or any(k.opaque for k, _ in doc.root.pairs()):
+                state.ambiguous = True
                 state.problem("Cannot establish inherited top-level settings. Declare x-docker-kit explicitly.",
                               doc.root, "unknown")
             if "x-docker-kit" in fields:
@@ -322,6 +430,7 @@ def resolve(docs, args, *, replacement=None):
                         if key == "x-docker-kit":
                             state.problem("Move x-docker-kit to the document root.", value)
         state.file = LOCAL
+        private_directory(base)
         if replacement is not None or show.present(local):
             if replacement is None and (not native.trusted(local) or local.lstat().st_nlink != 1):
                 raise OSError
@@ -346,9 +455,11 @@ def resolve(docs, args, *, replacement=None):
     for layer, file, root in layers:
         state.file = file
         try:
-            for node, _, key in show.walk(root):
-                if not key and layer != "host":
-                    names.update(filter(None, re.findall(r"\$\$|\$\{?([a-zA-Z_]\w*)", node.value or "", re.ASCII)))
+            for node, path, key in show.walk(root):
+                if key or args.stage == "discovery" and path[:1] != ("lint",):
+                    continue
+                if layer != "host" or path[:1] in (("setup",), ("environment",)):
+                    names.update(disclosure.references(node.value or ""))
         except show.Invalid:
             state.problem("Use simple configuration keys and valid Unicode strings.", root)
             return state
@@ -367,6 +478,7 @@ def resolve(docs, args, *, replacement=None):
                 raise show.Partial
             if raw or names.intersection({"COMPOSE_PROJECT_NAME", "PWD"}):
                 state.variables, _ = native.preview_values(base, name, raw, names, {})
+                state.probed = names
             state.env = lint.safe(env.name)
             conflicts = sorted(k for k in names if k in os.environ and
                                os.environ[k].replace("$", "$$") != state.variables.get(k))
@@ -381,6 +493,23 @@ def resolve(docs, args, *, replacement=None):
         except lint.Limit:
             state.problem("Settings limit reached. Reduce entries or expression size.", root, "failed")
             break
+    state.validate()
+    environment = state.values.get("environment", {})
+    env = Path(args.env_file).absolute() if getattr(args, "env_file", None) else base/".env"
+    try:
+        if state.historical and env not in state.inputs and state.trusted and args.stage not in ("source", "skipped"):
+            native.selected_environment(base, args, state.inputs)
+        raw = [state.inputs.get(env)]
+        state.classified = disclosure.dependencies(disclosure.declared(state.values), raw, environment)
+        state.historical = disclosure.dependencies(state.historical, raw, environment)
+        state.classified.update(state.historical - environment.keys())
+        state.private_fields = disclosure.properties(docs, state.classified)
+    except (ValueError, OSError, native.Failure, show.Invalid):
+        state.ambiguous = True
+        state.problem("Cannot establish classified references. Review local input syntax.", result="unknown")
+    for entry in state.history:
+        if any(v["name"] in state.historical for v in entry.get("variables", [])):
+            state.sensitive_paths.add(tuple(entry["path"]))
     return state
 
 
@@ -398,8 +527,7 @@ def history(state, redact):
 def display(docs, args):
     args.stage = "settings"
     state = resolve(docs, args)
-    print("⚠ Best-effort redaction. Review before sharing." if args.redact else
-          "⚠ Unredacted output. Use --redact before sharing.", file=sys.stderr)
+    print(disclosure.NOTICE if args.redact else disclosure.REVEAL, file=sys.stderr)
     if args.verbose:
         print("Docker Kit · Configuration History", *history(state, args.redact), sep="\n", file=sys.stderr)
     results = set()
@@ -428,7 +556,9 @@ def display(docs, args):
                 label += " → " + entry["inherit"]
                 if not isinstance(value, dict):
                     label += " (" + origin(entry["selected"]) + ")"
-            prefix = "  "*len(path) + paint(key, "36") + ":"
+            label_key = key if re.fullmatch(r"[a-zA-Z_][\w.@/:-]*", key) and key.lower() not in (
+                "null", "true", "false", "yes", "no", "on", "off") else describe(key)
+            prefix = "  "*len(path) + paint(label_key, "36") + ":"
             if isinstance(value, dict) and value and (args.verbose or any(
                     tuple(h["path"][:len(here)]) == here and len(h["path"]) > len(here)
                     for h in state.history)):

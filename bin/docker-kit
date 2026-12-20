@@ -72,8 +72,9 @@ Usage:
   docker-kit install [--tools-only | --with-engine | --engine-only] [--replace-modified] [ENGINE OPTIONS]
   ./install.sh --uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
   docker-kit update [--check [--json] | --yes] [--replace-modified]
-  docker-kit show [STACK | PATH] [--plain] [--redact] [--expand | --settings] [--no-runtime] [--verbose]
-  docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json]
+  docker-kit setup [STACK | PATH] [--check | --yes | --reconfigure | --reset]
+  docker-kit show [STACK | PATH] [--plain] [--show-secrets] [--expand | --config] [--no-runtime] [--verbose]
+  docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json] [--show-secrets]
                   [--waive | --unwaive | --waivers | --no-waivers]
   docker-kit doctor [--check | --json | --repair [--yes] [--replace-modified]]
   docker-kit uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
@@ -85,7 +86,11 @@ Usage:
   docker-kit help
   docker-kit COMMAND --help
 
+Setup prepares one stack without starting it. Review the plan with setup --check.
+Lint and show hide declared secrets by default. Review output before sharing.
+
 Options:
+  --show-secrets                 Display declared secrets in show or lint output.
   --tools-only                   Install the toolkit without offering Engine setup.
   --with-engine                  Install or adopt Docker Engine after installing the toolkit.
   --engine-only                  Install just Docker Engine on a clean host.
@@ -214,7 +219,7 @@ case $operation in
     --help|-h|help) usage; exit 0 ;;
     update|doctor|uninstall) shift; maintenance "$operation" "$@"; exit ;;
     install) shift; install_kit "$@"; exit ;;
-    lint|show)
+    lint|show|setup)
         shift
         if [[ $source_script == "$entry" ]]; then
             exec {read_lock}</var/lib

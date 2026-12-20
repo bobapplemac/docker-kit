@@ -15,6 +15,7 @@ sed -n '/^check_mounts() {/,/^trap cleanup EXIT$/{ /^trap cleanup EXIT$/!p; }' b
 # shellcheck source=/dev/null
 source "$fixture/functions"
 declare -F cleanup resume check_storage >/dev/null
+verify_inputs() { [[ ${scenario:-} != lost-canary ]]; }
 
 # Augment the real table in a private copy, leaving actual fd mount IDs intact.
 work=$fixture
@@ -101,7 +102,7 @@ JSON
     resume || exit 1
 )
 
-for scenario in normal partial tar-failure redirected replaced-source missing missing-mount storage-timeout replacement timeout start-failure between; do
+for scenario in normal partial tar-failure lost-canary redirected replaced-source missing missing-mount storage-timeout replacement timeout start-failure between; do
     : > "$fixture/starts"
     expected=1
     calls=''

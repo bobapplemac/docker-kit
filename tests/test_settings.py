@@ -38,6 +38,7 @@ class Preferences(unittest.TestCase):
         self.root = Path(tmp.name)
         self.file = self.root/"compose.yaml"
         self.local = self.root/settings.LOCAL
+        self.local.parent.mkdir(mode=0o700)
         self.file.write_text(BASE)
 
     def recipe(self, text):
@@ -56,13 +57,13 @@ class Preferences(unittest.TestCase):
         for text in (None, "", "# comment\n", "lint: {}", "lint: {waivers: {}}", "ignore: false"):
             if text is not None:
                 self.local.write_text(text)
-            out, err = self.cli("show", "--settings")
+            out, err = self.cli("show", "--config")
             self.assertEqual(yaml.safe_load(out), yaml.safe_load(text or "") or {})
             if not yaml.safe_load(text or ""):
                 self.assertIn("Built-in", err)
             self.assertEqual(self.local.read_text() if self.local.exists() else None, text)
-            self.assertEqual(yaml.safe_load(self.cli("show", "--settings", "-v")[0]), settings.BUILTIN)
-        self.cli("show", "--settings", "--json", code=2)
+            self.assertEqual(yaml.safe_load(self.cli("show", "--config", "-v")[0]), settings.BUILTIN)
+        self.cli("show", "--config", "--json", code=2)
 
     def test_synthetic(self):
         state = settings.Settings({"foo": {"a": 1, "b": [1]}})
@@ -115,7 +116,7 @@ class Preferences(unittest.TestCase):
             data = self.report("-s", code=code)
             self.assertEqual(data["summary"]["waived"], int(code == 0))
             if "inherit: builtin}" in value:
-                self.assertIn("withdrawn", self.cli("show", "--settings")[0])
+                self.assertIn("withdrawn", self.cli("show", "--config")[0])
 
     def test_catalog_and_keys(self):
         for key in ("_db", ".db", "a"*81, "on"):
@@ -133,14 +134,14 @@ class Preferences(unittest.TestCase):
         data = self.report("-s")
         self.assertEqual(data, self.report("-s"))
         self.assertEqual(data["findings"][0]["disposition"], "waived")
-        self.assertNotIn("Synthetic", json.dumps(data))
+        self.assertIn("Synthetic", json.dumps(data))
         self.assertIn("Synthetic", self.cli("lint", "--source", "-v")[0])
         self.assertIn("Recipe", self.cli("lint", "--source", "--waivers")[0])
-        for args in (["show", "--settings", "-v"], ["show", "--no-runtime"], ["lint", "--source", "-v"]):
-            output = "".join(self.cli(*args, "--redact"))
-            self.assertNotIn("Synthetic", output)
+        for args in (["show", "--config", "-v"], ["show", "--no-runtime"], ["lint", "--source", "-v"]):
+            output = "".join(self.cli(*args))
+            self.assertIn("Synthetic", output)
             self.assertNotIn("\033", output)
-        self.assertIn("\033", self.cli("show", "--settings", "--color=always")[0])
+        self.assertIn("\033", self.cli("show", "--config", "--color=always")[0])
         self.assertTrue(self.report("-s", "--no-waivers", code=4)["waiversDisabled"])
         self.assertFalse(self.local.exists())
 
@@ -182,17 +183,17 @@ class Preferences(unittest.TestCase):
     def test_missing_input(self):
         self.local.write_text("lint: {waivers: {IMG-01: '${WHY}'}}")
         self.assertEqual(self.report(code=3)["summary"]["waived"], 0)
-        self.cli("show", "--settings", code=3)
+        self.cli("show", "--config", code=3)
         self.local.write_text("lint: {waivers: {IMG-01: '${WHY:-fallback}'}}")
-        self.assertIn("fallback", self.cli("show", "--settings")[0])
+        self.assertIn("fallback", self.cli("show", "--config")[0])
         self.cli("lint", "-j", code=3)
 
     @unittest.skipUnless(os.environ.get("KIT_NATIVE_TESTS") == "1", "Compose required")
     def test_native(self):
-        self.recipe("{lint: {waivers: {IMG-01: '${WHY}'}}}")
+        self.recipe("{environment: {WHY: {secret: true}}, lint: {waivers: {IMG-01: '${WHY}'}}}")
         (self.root/"compose.override.yaml").write_text("x-docker-kit: {lint: {waivers: {NET-04: true}}}\n")
         (self.root/"custom.env").write_text("WHY=private\nUNUSED=$(touch bad)\n")
-        out, err = self.cli("show", "--settings", "--env-file", "custom.env", "-v", env=dict(ENV, WHY="other"))
+        out, err = self.cli("show", "--config", "--env-file", "custom.env", "--show-secrets", "-v", env=dict(ENV, WHY="other"))
         self.assertEqual(yaml.safe_load(out)["lint"]["waivers"], {"IMG-01": "private", "NET-04": True})
         self.assertIn("ignored: WHY", err)
         self.assertNotIn("other", err)
@@ -201,7 +202,7 @@ class Preferences(unittest.TestCase):
         self.assertNotIn("private", out)
         self.assertEqual(json.loads(out)["summary"]["waived"], 1)
         (self.root/"custom.env").write_text("WHY=\n")
-        self.cli("show", "--settings", "--env-file", "custom.env", code=1)
+        self.cli("show", "--config", "--env-file", "custom.env", code=1)
 
     @unittest.skipUnless(os.environ.get("KIT_NATIVE_TESTS") == "1", "Compose required")
     def test_optional_health_interaction(self):

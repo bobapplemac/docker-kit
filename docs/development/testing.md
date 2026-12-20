@@ -1,6 +1,6 @@
 # Testing and publication
 
-Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
+Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml, python3-prompt-toolkit and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
 
 ```bash
 ./tests/run.sh
@@ -22,6 +22,8 @@ Expect successful exits. Investigate skipped tests separately. Recovery fixtures
 
 Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_show.py -v` with a local Compose plugin and usable isolated network namespaces. Compare native models under the same directory, interpolation file and all profiles for both the original sources and a plain preview. Use synthetic inputs only. Test redirected, terminal and redacted output separately. In a disposable VM verify that removed overrides warn on stderr without changing the saved preview, then repeat with `--no-runtime`.
 
+Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_terminal.py -v` with the Debian terminal library. Actual pseudo-terminals exercise paste masking, deferred questions, interruption and resumption, range selection, resize, maintenance and reset. Check unchanged terminal attributes and inspect real screens in a disposable guest. The native fixture driver refuses deployment or privileged execution. Compare default disclosure with `--show-secrets` using only synthetic inputs.
+
 ## Integration
 
 Use disposable Debian 13 systemd guests with snapshots. The VM scripts can install packages, change host networking, stop services and remove resources. Run only in the intended isolated guest. Do not use a live host or share its Docker socket. Start each independent scenario from the specified baseline. Check script preconditions, image tags and registry access before the run.
@@ -42,6 +44,7 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 | Compose plugin and working namespace isolation | `KIT_NATIVE_TESTS=1 python3 -B -m unittest discover -s tests` | Real interpolation and controlled input selection |
 | Idle regular Engine without running containers or monitor history, installed host file, local busybox:1.37 and unused /srv/kit-settings-proof | `sudo tests/settings-vm.sh --disposable-vm` | Custom discovery root, ignored inventory, explicit archive, blocked storage, drift and monitoring |
 | Regular Engine and local test images | `sudo tests/validate-vm.sh --disposable-vm` | Inventory, coverage and phase decisions |
+| Idle regular Engine, BusyBox 1.37 and unused /opt/kit-setup-proof | `sudo tests/setup-vm.sh --disposable-vm` | Same-filesystem bind and nested mount refusal, established canary loss, native startup, backup inclusion, guarded recovery, stopped restore and verified restore startup |
 | Regular Engine, docker-internal and local busybox:1.37 | `sudo tests/consistency-vm.sh --disposable-vm` | Overrides across consumers, drift refusal and consent, external storage exclusion, original IDs and restored settings |
 | Regular Engine, local busybox:1.37 and unused /opt/kit-drift-test | `sudo tests/drift-vm.sh --disposable-vm` | Deleted command and entrypoint, default refusal, consent and original container identity |
 | Regular Engine, docker-internal, OpenSSL, jq, curl, available port 18080 and unused /opt/miniflux | `sudo tests/miniflux-vm.sh --disposable-vm` | Native deployment, HTTP, database, network boundaries, restart, backup and restore |
@@ -49,6 +52,16 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 Also follow the acceptance sections for [backup and restore](../backup-restore.md), [cleanup](../cleanup.md) and [monitoring](../monitor.md). Remote backup needs separate disposable sender and receiver guests. For each canonical example, prepare documented inputs, run `docker compose config --quiet` in its directory and check representative applications through native Compose. Record image retrieval failures separately from configuration and runtime results.
 
 For networkless installations compare bridges, routes, forwarding and firewall rules before and after daemon activation and reboot. For adoption compare storage roots, images, mounts, container identities and running states. Test native workload operation after toolkit removal. On failure save reviewed evidence outside the repository, diagnose the first failed check and revert the guest before a fresh attempt.
+
+## Preparation acceptance
+
+Repeat the [Miniflux example](../../standards/examples/miniflux/README.md) from a fresh clone. Compare manual and guided setup. Verify no containers exist before native deployment. Inspect private permissions and a clean Git status. Verify HTTP, database identity, native restart, backup, restore, state and continued operation after toolkit removal. In an isolated guest compare root, a passwordless sudo administrator and a user without escalation. Test a new dedicated system user, pre-existing matching group, UID collision, partial work on refusal and retained identities. Repeat the public bootstrap and upgrade path on clean guests, including terminal dependency checks and receipt comparison.
+
+### Native initialization evidence
+
+On Debian 13.8 with Engine 29.10.2 and Compose v5.8.1, a local fixture image held seed files at `/factory`. Mounting `./data` there hid the original files during [pre_start](https://docs.docker.com/reference/compose-file/services/#pre_start). An initializer failure prevented application startup. A retry attempted initialization again. A `volumes: !override` entry exposed a second path in the resolved configuration, but the created container retained the obstructing bind too.
+
+With seed content also available outside the bind, initialization succeeded before the main process. An unchanged running service did not repeat the hook. Forced recreation repeated it, preserving operator changes through an explicit completion check. A dedicated one-shot service mounting only `/target` could copy from the original `/factory` and release a dependent via `service_completed_successfully`. Prefer the latter when the image contains a single obscured seed path. Check actual mounts and lifecycle on every supported target. Keep copying and success markers in the recipe.
 
 ## Publish a coherent installation
 

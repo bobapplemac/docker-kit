@@ -713,7 +713,7 @@ while IFS= read -r stack; do
         "$work/compose.json" "$work/counts.json" >> "$work/validation"; then
         cat "$work/counts.json" >> "$work/models"
     else
-        issue "$stack" 'invalid Compose project name or service definitions'
+        issue "$stack" 'invalid Compose identity, service definitions or storage prerequisites'
     fi
 done < "$work/unique"
 

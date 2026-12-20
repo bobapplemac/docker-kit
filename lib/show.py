@@ -16,6 +16,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import native
+import disclosure
 from projects import BASES, OVERRIDES, choose, host_root, labels, present, select
 
 
@@ -322,7 +323,7 @@ def bounded(parts):
         yield text, style
 
 
-def interpolate(value, values, observe, level=0):
+def interpolate(value, values, observe, level=0, *, usage=None):
     """Split substitutions for display. Preserve the literal of each missing expression."""
     if level > 16:
         raise Partial
@@ -360,6 +361,8 @@ def interpolate(value, values, observe, level=0):
                     raise Partial
                 op, body = operator[0], tail[operator.end():]
         literal = value[start:cursor]
+        if usage:
+            usage(key, op, body)
         present = values is not None and key in values
         available = present and (values[key] != "" or not op.startswith(":"))
         if values is None or not available and (not op or op.endswith("?")):
@@ -368,7 +371,7 @@ def interpolate(value, values, observe, level=0):
         elif op.endswith("+") or (not available and op.endswith("-")):
             observe(key, DEFAULT)
             if available or not op.endswith("+"):
-                nested = list(bounded(interpolate(body, values, observe, level+1)))
+                nested = list(bounded(interpolate(body, values, observe, level+1, usage=usage)))
                 if any(style == MISSING for _, style in nested):
                     yield literal, MISSING
                 else:
@@ -380,33 +383,6 @@ def interpolate(value, values, observe, level=0):
             yield values[key], SUPPLIED
     if cursor < len(value):
         yield value[cursor:], None
-
-
-def mask_scalar(path, original, value):
-    import lint
-    fields = path[2:] if path[:1] == ("services",) else path
-    if path[:3] == ("x-docker-kit", "lint", "waivers") and value not in ("false", "true"):
-        return "<redacted>"
-    sensitive = any(lint.CREDENTIAL.search(k) or k in ("command", "entrypoint", "test", "script", "content")
-                    for k in fields)
-    if sensitive or "\n" in value or re.search(r"(?i)[?&](auth\w*|pwd|sig|key|token)=", value):
-        return "<redacted>" if value else None
-    # Preserve the user and host only for unambiguous user:password URLs.
-    url = re.fullmatch(r"([A-Za-z][\w+.-]*://[\w.-]+:)([^@/\s?#]+)(@[\w.:\[\]-]+(?:/[\w./-]*)?)", value)
-    if url and re.match(r"^[\w+.-]+://(?:[\w.-]+|\$\{?\w+\}?):", original):
-        user = original.split("://", 1)[1].split(":", 1)[0]
-        suffix = original.rsplit("@", 1)[-1]
-        if (not lint.CREDENTIAL.search(user) and not lint.CREDENTIAL.search(suffix)
-                and not lint.MATERIAL.search(url[1]) and not lint.MATERIAL.search(url[3]) and not lint.CREDENTIAL.search(url[3])):
-            return url[1] + "<redacted>" + url[3]
-    if path and path[-1] in ("environment", "labels") and "=" in value:
-        key, raw = value.split("=", 1)
-        if lint.conceal(raw, key) or lint.CREDENTIAL.search(original):
-            return key + "=<redacted>" if VARIABLE.fullmatch(key) else "<redacted>"
-    if (lint.conceal(value, path[-1] if path else "") or
-            lint.CREDENTIAL.search(original) and "$" in original or "://" in value and "@" in value):
-        return "<redacted>" if value else None
-    return None
 
 
 def colorize(text, style, color):
@@ -452,7 +428,7 @@ def display(doc, values, args, occurrences, issues):
     def comment(match):
         text = match[0]
         provenance = text.removeprefix("# ") in args.layers or text.startswith("# From ")
-        if args.redact and (lint.CREDENTIAL.search(text) or lint.MATERIAL.search(text) or re.search(r"(?i)[?&](pwd|sig)=", text)):
+        if args.redact and disclosure.references(text) & args.secrets:
             return colorize("# <redacted>", "35", args.color)
         return colorize(safe_source(text), "35" if provenance else "2;37", args.color)
 
@@ -463,7 +439,7 @@ def display(doc, values, args, occurrences, issues):
     output = []
     cursor = 0
     size = 0
-    for node, path, key in walk(doc.root, masking=args.redact):
+    for node, path, key in walk(doc.root, masking=bool(args.secrets)):
         event = node.event
         start, end = event.start_mark.index, node.end.index
         output.append(gap(doc.text[cursor:start]))
@@ -494,9 +470,8 @@ def display(doc, values, args, occurrences, issues):
                re.match("[A-Za-z_0-9]", nonempty[i+1][0]) for i, (text, style) in enumerate(nonempty[:-1])):
             parts = [(value, MISSING)]
         rendered = "".join(text for text, _ in parts)
-        masked = mask_scalar(path, value, rendered) if args.redact else None
-        if args.redact and (event.anchor or event.style in ("|", ">")):
-            masked = "<redacted>"
+        classified = args.historical if path[:1] == ("x-docker-kit",) else args.secrets
+        masked = disclosure.replacement(path, value, classified) if raw else None
         if masked:
             prefix = f"&{event.anchor} " if event.anchor else ""
             result = prefix + quote_parts([(masked, "35")], event.style, args.color)
@@ -546,6 +521,7 @@ def runtime_preview(docs, args):
         if any(native.read_local(p, optional=True) != raw for p, raw in inputs.items()):
             return
         report = runtime.evaluate(model, model, rows)
+        disclosure.protect_runtime(report, disclosure.properties(docs, args.secrets))
         changes = [d for d in report["differences"] if d["material"]]
         if changes:
             count = len(changes)
@@ -574,20 +550,19 @@ def show_args():
                     description="Preview a trusted Compose recipe. Output may contain credentials.")
     parser.add_argument("file", nargs="?", metavar="STACK|PATH")
     parser.add_argument("--verbose", "-v", action="store_true", help="Explain inputs on stderr")
-    parser.add_argument("--settings", action="store_true", help="Show effective Docker Kit settings and origins")
+    parser.add_argument("--config", action="store_true", help="Show effective Docker Kit settings and origins")
     parser.add_argument("--expand", action="store_true", help="Include reviewed service environment files")
     parser.add_argument("--no-runtime", action="store_true", help="Skip local Engine comparison")
     parser.add_argument("--env-file", help="Select an interpolation file instead of local .env")
     parser.add_argument("--override", action="append", default=[], help="Supply an ordered override (repeatable)")
-    disclosure = parser.add_mutually_exclusive_group()
-    disclosure.add_argument("--redact", action="store_true", help="Conceal likely credentials")
-    disclosure.add_argument("--unredacted", dest="redact", action="store_false", help="Show actual values (default)")
+    parser.add_argument("--show-secrets", dest="redact", action="store_false",
+                        help="Include declared secrets, even in pipes and files")
     colors = parser.add_mutually_exclusive_group()
     colors.add_argument("--plain", dest="color", action="store_const", const="never")
     colors.add_argument("--color", choices=("auto", "always", "never"), default="auto")
-    parser.set_defaults(stage="source", format="text", host=False, color="auto", redact=False)
+    parser.set_defaults(stage="source", format="text", host=False, color="auto", redact=True)
     args = parser.parse_args()
-    if args.settings and args.expand:
+    if args.config and args.expand:
         parser.error("conflicting views")
     args.color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
         and os.getenv("TERM", "dumb") not in ("", "dumb") and "NO_COLOR" not in os.environ)
@@ -623,9 +598,25 @@ def show():
     for index, doc in enumerate(docs):
         if doc.file == "<withheld>":
             doc.file = f"<source {index+1}>"
-    if args.settings:
-        import settings
+    import settings
+    if args.config:
         return settings.display(docs, args)
+    # Do not evaluate the project, run a second native probe or silently
+    # fall back to disclosure when configuration cannot be read.
+    args.secrets = set()
+    args.historical = set()
+    metadata = {}
+    if args.redact:
+        prefs = settings.resolve(docs, args)
+        if any(p["result"] in ("failed", "invalid") for p in prefs.problems):
+            print("Cannot establish secret declarations. Review docker-kit show --config.", file=sys.stderr)
+            return 2 if any(p["result"] == "failed" for p in prefs.problems) else 1
+        if prefs.ambiguous or not prefs.trusted and prefs.history:
+            print("Cannot verify secret declarations. Check explicit metadata and file ownership.", file=sys.stderr)
+            return 3
+        args.historical = prefs.historical
+        args.secrets = prefs.classified
+        metadata = prefs.values.get("environment", {})
     args.layers = [doc.file for doc in docs[1:]]
     issues = set()
     # Sequence items can share a path. Only scalar replacements in the
@@ -702,6 +693,13 @@ def show():
         except Partial:
             expanded = {}
             issues.add("Cannot safely expand service files. Keeping env_file declarations.")
+    try:
+        args.secrets = disclosure.dependencies(args.secrets, [inputs.get(env), *(
+            raw for sources in files.values() for raw in sources)], metadata)
+    except ValueError:
+        print("Cannot verify classified references. Check environment syntax.", file=sys.stderr)
+        return 3
+    args.historical.update(args.secrets)
     occurrences = []
     replacements = {}
     # Compose interpolates before merging. Check even replaced values and
@@ -743,8 +741,7 @@ def show():
     def notice(message):
         print(message, file=sys.stderr)
 
-    notice("⚠ Best-effort redaction. Review before sharing." if args.redact else
-           "⚠ Unredacted output. Use --redact before sharing.")
+    notice(disclosure.NOTICE if args.redact else disclosure.REVEAL)
     unresolved = sorted({key for key, kind, *_ in occurrences if kind == MISSING})
     if unresolved:
         issues.add("Unresolved: " + ", ".join(unresolved))

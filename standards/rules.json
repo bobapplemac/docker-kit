@@ -1,6 +1,6 @@
 {
   "standard": "0.3.0-draft",
-  "ruleset": "source-2",
+  "ruleset": "source-3",
   "sections": [
     "name",
     "x-docker-kit",
@@ -186,13 +186,25 @@
       "section": "compose.md#external-data-and-backups"
     },
     "SET-01": {
-      "coverage": "outside"
+      "coverage": "partial",
+      "section": "compose.md#storage-and-permissions",
+      "checks": [
+        "missing-source",
+        "directory",
+        "symlink",
+        "external-verification",
+        "canary"
+      ]
     },
     "SET-02": {
       "coverage": "outside"
     },
     "SET-03": {
-      "coverage": "outside"
+      "coverage": "partial",
+      "section": "compose.md#storage-and-permissions",
+      "checks": [
+        "recursive-mode"
+      ]
     },
     "SET-04": {
       "coverage": "outside"
@@ -201,7 +213,11 @@
       "coverage": "outside"
     },
     "SET-06": {
-      "coverage": "outside"
+      "coverage": "partial",
+      "section": "compose.md#external-data-and-backups",
+      "checks": [
+        "declared-storage"
+      ]
     },
     "CFG-01": {
       "coverage": "partial",
@@ -223,7 +239,11 @@
       "coverage": "outside"
     },
     "CFG-05": {
-      "coverage": "outside"
+      "coverage": "partial",
+      "section": "compose.md#configuration-and-secrets",
+      "checks": [
+        "secret-classification"
+      ]
     },
     "CFG-06": {
       "coverage": "outside"
@@ -527,6 +547,16 @@
       "required_by": [
         "backup"
       ]
+    },
+    "declared-storage": {
+      "rule": "SET-06",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup",
+        "restore-start",
+        "monitor"
+      ]
     }
   },
   "diagnostics": {
@@ -581,7 +611,13 @@
     "DRIFT-01/ports": "compose.md#networks-dns-and-ports",
     "DRIFT-01/restart": "compose.md#lifecycle-and-health",
     "DRIFT-01/replicas": "compose.md#lifecycle-and-health",
-    "DRIFT-01/limits": "compose.md#resources-and-logging"
+    "DRIFT-01/limits": "compose.md#resources-and-logging",
+    "CFG-05/secret-classification": "setup.md#disclosure",
+    "SET-01/external-verification": "setup.md#external-storage",
+    "SET-01/canary": "setup.md#external-storage",
+    "SET-01/symlink": "setup.md#external-storage",
+    "SET-06/declared-storage": "setup.md#external-storage",
+    "SET-03/recursive-mode": "setup.md#directories-and-files"
   },
   "referenceTitles": {
     "compose.md#project-identity-and-layout": "Project identity and layout",
@@ -596,6 +632,9 @@
     "compose.md#initialization-and-dependencies": "Initialization and dependencies",
     "compose.md#lifecycle-and-health": "Lifecycle and health",
     "compose.md#resources-and-logging": "Resources and logging",
-    "compose.md#validation-and-deliberate-exceptions": "Validation and deliberate exceptions"
+    "compose.md#validation-and-deliberate-exceptions": "Validation and deliberate exceptions",
+    "setup.md#disclosure": "Disclosure",
+    "setup.md#external-storage": "External storage",
+    "setup.md#directories-and-files": "Directories and files"
   }
 }

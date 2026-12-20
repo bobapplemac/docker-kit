@@ -16,6 +16,8 @@ Health and status use the shared Compose model checks in [checks.py](checks.md).
 
 ## Expected services
 
+Health inspection includes [declared storage prerequisites](checks.md). Check mounts, links and canaries before investigating a missing storage observation. Monitoring never creates markers or uses saved setup progress or lint waivers as evidence of availability.
+
 - The monitor renders each canonical `/opt/<stack>/compose.yaml` and its conventional override through Compose in an isolated network namespace. The project name must match its stack directory. It matches containers by project, service, working directory, and Compose file labels, including stopped containers.
 - Services in active Compose profiles are expected. An inactive service is checked when matching containers exist. An undeployed inactive profile is optional. Set `COMPOSE_PROFILES` in the stack's `.env` when the host normally enables profiles. Declare persistent replica counts with `scale` or `deploy.replicas`. An unexpected replica count is DOWN. Declare zero replicas or use a monitor exclusion for deliberately disabled services. [Compose profiles](https://docs.docker.com/compose/how-tos/profiles)
 - A healthy running container is UP. Running without a healthcheck counts as process liveness. A running container in Docker's `starting` health state counts as UP during the configured grace period, measured from its start time. Set `startup_grace_seconds` from 0 to 900. The default is 120. Unhealthy, restarting, paused, dead, stopped, and missing expected containers are DOWN.

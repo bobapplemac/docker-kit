@@ -1,1 +1,3 @@
+.env
+.docker-kit/
 /database/

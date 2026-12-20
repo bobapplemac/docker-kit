@@ -2,9 +2,11 @@
 
 Each step needs separate authorization. The command examples and policy sketches here describe future interfaces. For current behavior see the [operator guides](../../README.md) and [architecture](architecture.md).
 
-## Delivered through E
+## Current foundation
 
-[Stack preferences](../../standards/settings.md), effective settings preview, discovery exclusions and local waiver management shipped in r15. Extend the shared schema only when its consumer is approved. Keep the same three YAML locations, provenance and typed inheritance. Use service keys for future service references.
+[Stack preferences](../../standards/settings.md), effective settings preview, discovery exclusions and local waiver management shipped in r15. Extend the shared schema only when its consumer is approved. Preserve provenance and typed inheritance across host defaults, recipe and `.docker-kit/config.yaml`. Optional health checks can be waived. Runtime failures and operational requirements cannot.
+
+**J** shipped ahead of the other planned work in r17. [Setup](../setup.md) prepares local values, system identities, files and storage from the [recipe schema](../../standards/setup.md). Keep manual preparation valid. Mask classified inputs by default across consumers. Use native Compose for initialization and deployment. Neither prior setup nor storage availability determines what a backup includes.
 
 ## F · Runtime evidence
 
@@ -38,7 +40,7 @@ Cold remains the default. Stop and resume only the originally running containers
 
 ### Optional setup
 
-Plan `docker-backup setup` and `docker-backup setup nextcloud`. Discover deployments and storage, show existing choices and recommend a mode. Ask about inclusion, external dependencies, destinations and size limits. Offer to save decisions in local `.docker-kit.yaml` while preserving existing settings. On rerun reconcile new or changed storage. Keep simple self-contained stacks usable without setup.
+Plan `docker-backup setup` and `docker-backup setup nextcloud`. Discover deployments and storage, show existing choices and recommend a mode. Ask about inclusion, external dependencies, destinations and size limits. Offer to save decisions in local `.docker-kit/config.yaml` while preserving existing settings. On rerun reconcile new or changed storage. Keep simple self-contained stacks usable without setup.
 
 | Storage | Intended decision |
 |---|---|
@@ -64,8 +66,6 @@ Offer verified recovery to local, original external or alternative external loca
 
 Any subsequent upgrade tool needs separate approval. Start with mutable-tag pulls, then review pinned edits, custom builds and versioned Dockerfiles. Preserve variants and verify platforms, supported migration paths and actual application inputs. For Nextcloud, copy the versioned Dockerfile, update the new base and corresponding Compose references, preserve all previous files and refuse collisions. Require a reviewed diff, fresh inputs, cold backup and application verification. Retain the original image identity and prove recovery even after a tag moves. Rehearse recovery after data migrations. Reverting an image alone can corrupt migrated data. Keep cleanup separate and avoid automatic rollback or unattended upgrades.
 
-## Setup and reconciliation
+## Optional agent context
 
-**J** introduces explicit initial setup, local values, reviewed reconciliation and checks against actual stack state. Keep hand-authored stacks valid. Test native initialization behavior on disposable mounts before relying on it. Never automatically run unreviewed extension commands.
-
-**K** may add bounded sanitized export. Avoid a general configuration writer or embedded AI dependency.
+**K** may add bounded export with explicit scope and disclosure review. Avoid a general configuration writer or embedded AI dependency.

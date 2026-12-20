@@ -1,5 +1,19 @@
 name: miniflux
 
+x-docker-kit:
+  environment:
+    DOCKER_HOSTNAME: {}
+    HTTP_PORT: {description: "Local HTTP port for Caddy"}
+    POSTGRES_PASSWORD: {generate: "hex:32"}
+    MINIFLUX_PASSWORD: {generate: "hex:32"}
+  setup:
+    directories:
+      ./database/data: {owner: "70:", mode: "0700"}
+      ./caddy/data: {}
+      ./caddy/config: {}
+    files:
+      ./database/init.sql: {mode: "0644"}
+
 networks:
   docker-internal:
     external: true
