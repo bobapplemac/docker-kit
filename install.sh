@@ -40,8 +40,8 @@ main() (
         fi
     fi
     if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-        printf '%s\n' 'Usage: bash install.sh [--tools-only | --with-engine | --engine-only] [ENGINE OPTIONS]' \
-            '       bash install.sh [--uninstall [--purge] [--dry-run] [--yes]]' \
+        printf '%s\n' 'Usage: bash install.sh [--tools-only | --with-engine | --engine-only] [--replace-modified] [ENGINE OPTIONS]' \
+            '       bash install.sh --uninstall [--purge] [--dry-run] [--yes] [--replace-modified]' \
             'Install Docker Kit. With a terminal, offer Engine setup or adoption.' \
             'Use --with-engine to request Engine setup explicitly. Without a terminal, the default installs the toolkit only.'
         return

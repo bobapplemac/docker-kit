@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install
 
 A fresh host offers Docker Engine and Docker Kit together. With Docker already present, the default is toolkit only. Without an interactive terminal, Engine changes require explicit authorization. For an independent Engine choose Engine only. For a development checkout use `./bin/docker-kit lint --source .` with Debian python3 and python3-yaml.
 
-Upgrading from the older per-script installation? Run the bootstrap once with `bash -s -- --tools-only` on the right of the pipe. Existing settings stay in place.
+**Upgrading from r13?** Rerun the bootstrap above once and select Update Docker Kit. The r13 updater will reject the new component layout before writing files. See [migration and unattended options](docs/host.md#migrate-earlier-installations).
 
 ## Everyday commands
 

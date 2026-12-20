@@ -274,6 +274,34 @@ x-extra:
         self.write("services: !override\n  web:\n    image: busybox\n", "compose.override.yaml")
         self.assertIn("!override", self.cli(status=3)[0])
 
+    def test_winning_layer(self):
+        self.write(BASE.replace("busybox:1.37", "caddy:${TAG:-1}") +
+                   '    environment:\n      FLAG: "old"  # layer2.yaml\n')
+        for layer in ("2", "3", "4"):
+            self.write("services:\n  web:\n    image: caddy:" + layer +
+                       "\n    hostname: edge" + layer + '\n    environment:\n      FLAG: "v' +
+                       layer + '"\n', "layer"+layer+".yaml")
+        names = ["layer2.yaml", "layer3.yaml", "layer4.yaml"]
+        args = [arg for name in names for arg in ("--override", name)]
+        out = self.equivalent(*args, files=["compose.yaml", *names])
+        self.assertIn("image: caddy:4  # layer4.yaml", out)
+        self.assertIn("hostname: edge4  # layer4.yaml", out)
+        self.assertIn('# From layer4.yaml\n      FLAG: "v4"  # layer2.yaml', out)
+        self.assertEqual(out.count("layer2.yaml"), 1)
+        self.assertNotIn("layer3.yaml", out)
+        _, err = self.cli(*args, "-v", env=dict(ENV, TAG="ambient"))
+        self.assertIn("Different shell inputs ignored: TAG", err)
+        self.assertIn("Superseded · 1", err)
+        self.assertIn("overridden by layer4.yaml:3", err)
+        self.assertNotIn("Defaults", err)
+
+    def test_withheld_names(self):
+        for index in (2, 3):
+            self.write(f"services:\n  web:\n    image: caddy:{index}\n", f"layer {index}.yaml")
+        out, _ = self.cli("--override", "layer 2.yaml", "--override", "layer 3.yaml")
+        self.assertIn("image: caddy:3  # <source 3>", out)
+        self.assertNotIn("# From", out)
+
     def test_overlay_lines(self):
         self.write("services:\n  web:\n    image: busybox:${VERSION:-latest}\n", "compose.override.yaml")
         out, err = self.cli("-v")

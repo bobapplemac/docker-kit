@@ -1,6 +1,14 @@
 # Testing and publication
 
-Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml and ShellCheck. Run the following as an ordinary user from the repository root.
+Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
+
+```bash
+./tests/run.sh
+./tests/run.sh --offline
+./tests/run.sh --native
+```
+
+Default and offline are identical. They run Bash syntax, ShellCheck, unittest discovery and recovery injection without Docker. Native includes the offline checks with native test cases enabled. It requires /usr/bin/docker, the Compose plugin and isolated network namespaces. No running daemon is needed. Explicit native requests fail if the plugin or required isolation is unavailable. The runner stops at a failed suite and returns nonzero. Individual suites remain runnable as follows.
 
 ```bash
 for script in install.sh bin/docker-* tests/*.sh; do bash -n "$script" || exit 1; done
@@ -17,6 +25,15 @@ Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_show.py -v` with a local Compose p
 ## Integration
 
 Use disposable Debian 13 systemd guests with snapshots. The VM scripts can install packages, change host networking, stop services and remove resources. Run only in the intended isolated guest. Do not use a live host or share its Docker socket. Start each independent scenario from the specified baseline. Check script preconditions, image tags and registry access before the run.
+
+Select one scenario per guest. `--integration` runs that scenario alone. `--all` combines the native tier and that scenario on compatible images. Neither switch grants permission to change the current machine. Supply the explicit disposable VM designation only as root inside a dedicated guest. A VM check cannot establish that a production VM is safe. Use a local default Docker context, no endpoint overrides and no forwarded sockets.
+
+```bash
+sudo ./tests/run.sh --integration --disposable-vm bootstrap
+sudo ./tests/run.sh --all --disposable-vm drift
+```
+
+Use `--help` for the scenario list. Bootstrap requires a clean machine without Docker and cannot be combined with the native tier. Run monitoring on an empty stack root with no previous monitor state. Registry scenarios require docker-registry, apache2-utils, BusyBox static and Buildx. Use fresh snapshots between scenarios. For remote backup use [the separate two-VM script](../../tests/backup-remote-vm.sh), matching sender and receiver hostnames, dedicated key authentication, pinned SSH host keys, rsync and an empty receiver vault. Run host provisioning separately with the specific profile and baseline below.
 
 | Baseline | Test inside the guest | What to verify |
 |---|---|---|

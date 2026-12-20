@@ -6,12 +6,12 @@
 """Docker Kit snapshot inspection and publication. Run with Debian python3 -I -B."""
 
 import argparse
-import difflib
 import fcntl
 import gzip
 import hashlib
 import io
 import json
+import keyword
 import os
 import platform
 from pathlib import Path
@@ -32,14 +32,14 @@ LEDGER = TOOLS / 'integrity.json'
 MARKER = STATE / 'in-progress.json'
 CONFIG = Path('/etc/docker-kit.yaml')
 COMMANDS = ('docker-kit', 'docker-backup', 'docker-cleanup', 'docker-monitor', 'docker-restore')
-MODULES = ('checks', 'config', 'inspection', 'install', 'lint', 'native', 'runtime')
-FILES = {
+LIB = Path('/usr/local/lib/docker-kit')
+FIXED = {
     **{f'bin/{name}': Path('/usr/local/bin') / name for name in COMMANDS},
-    **{f'lib/{name}.py': Path('/usr/local/lib/docker-kit') / f'{name}.py' for name in MODULES},
     'REVISION': Path('/usr/local/share/docker-kit/REVISION'),
     'standards/rules.json': Path('/usr/local/share/docker-kit/rules.json'),
 }
-PREVIOUS = FILES.keys() - {'REVISION', 'lib/runtime.py'}
+# Minimum command dependencies, not an enumeration of distributed modules.
+CORE = {'lib/' + name + '.py' for name in 'install checks config lint native projects runtime show'.split()}
 ENGINE_PACKAGES = 'jq iproute2 util-linux curl ca-certificates'.split()
 PACKAGES = ENGINE_PACKAGES + ['python3', 'python3-yaml', 'acl']
 MAIN = 'https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main'
@@ -49,6 +49,37 @@ MAX_SIZE = 4 * 1024 * 1024
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def module(name):
+    return (re.fullmatch(r'lib/[a-z][a-z0-9_]{0,63}\.py', name)
+            and not name.startswith('lib/test_') and not name.endswith('_test.py')
+            and name not in ('lib/yaml.py', 'lib/test.py', 'lib/conftest.py')
+            and not keyword.iskeyword(name[4:-3]) and name[4:-3] not in sys.stdlib_module_names)
+
+
+def destination(name):
+    if name in FIXED:
+        return FIXED[name]
+    require(module(name), f'Invalid private component {name!a}.')
+    return LIB / name[4:]
+
+
+def eligible(name):
+    if name in FIXED:
+        return True
+    if not name.startswith('lib/') or '/' in name[4:] or not name.endswith('.py'):
+        return False
+    if name in ('lib/test.py', 'lib/conftest.py') or name.startswith(('lib/.', 'lib/test_')) or name.endswith('_test.py'):
+        return False
+    destination(name)
+    return True
+
+
+def validate_inventory(names):
+    require(FIXED.keys() <= names and len(names) <= 256, 'Incomplete or oversized inventory.')
+    for name in names:
+        destination(name)
 
 
 def digest(content):
@@ -70,6 +101,8 @@ def manifest_digest(hashes):
 
 
 def provenance(files, commit):
+    validate_inventory(files.keys())
+    require(CORE <= files.keys(), "Missing required private module.")
     hashes = {name: digest(files[name]) for name in sorted(files)}
     version = files['REVISION'].decode('ascii').removesuffix('\n')
     require(files['REVISION'].endswith(b'\n') and revision({'revision': version}), 'Invalid REVISION file.')
@@ -96,17 +129,25 @@ def archive(path, ref=None):
         data = stream.read(64 * 1024 * 1024 + 1)
     require(len(data) <= 64 * 1024 * 1024, 'Oversized installation archive.')
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as source:
+        seen = set()
         for member in source:
             if not member.name.startswith(prefix):
                 continue
             name = member.name.removeprefix(prefix)
-            if name not in FILES:
+            require(not any(part in ('', '.', '..') for part in name.split('/')) and '\\' not in name,
+                    f'Ambiguous archive path {name!a}.')
+            require(name not in seen, f'Duplicate archive member {name!a}.')
+            seen.add(name)
+            if name in ('lib', 'bin', 'standards'):
+                require(member.isdir(), f'Expected directory {name}.')
+            if name.startswith('lib/'):
+                require(member.isdir() or member.isreg(), f'Unsafe private archive member {name!a}.')
+            if not eligible(name):
                 continue
             require(name not in files and member.isfile() and not member.issparse()
                     and 0 < member.size <= MAX_SIZE, f'Invalid or duplicate archive member {name}.')
             files[name] = source.extractfile(member).read()
         commit = source.pax_headers.get('comment', '')
-    require(files.keys() == FILES.keys(), 'Incomplete installation archive. Check the source or rerun install.sh.')
     require(not ref or ref == commit, 'Unexpected commit in repair archive.')
     return files, commit if re.fullmatch('[a-f0-9]{40}', commit) else None
 
@@ -114,7 +155,16 @@ def archive(path, ref=None):
 def snapshot(args, ref=None):
     if args.checkout and not ref:
         files = {}
-        for name in FILES:
+        for directory_name in ('bin', 'lib', 'standards'):
+            require(stat.S_ISDIR((args.checkout / directory_name).lstat().st_mode),
+                    f'Invalid source directory {directory_name}.')
+        names = list(FIXED)
+        for entry in sorted((args.checkout / 'lib').iterdir()):
+            require(not entry.is_symlink() and (entry.is_dir() or entry.is_file()), f'Unsafe private source {entry.name!a}.')
+            name = 'lib/' + entry.name
+            if eligible(name):
+                names.append(name)
+        for name in names:
             path = args.checkout / name
             require(stat.S_ISREG(path.lstat().st_mode) and path.stat().st_size <= MAX_SIZE,
                     f'Check source {name}.')
@@ -137,11 +187,13 @@ def snapshot(args, ref=None):
 def repair_source(args, current, ledger, pending):
     # Prefer a verified local copy. A bootstrap may also supply the exact bytes.
     # An interrupted update rolls back to the last successful installation.
-    wanted = ledger.get('components') or {key: values[-1] for key, values in pending.items()}
-    commit = ledger.get('commit')
-    if wanted.keys() == FILES.keys():
-        if {key: digest(data) for key, data in current.items()} == wanted:
-            return current, provenance(current, commit)
+    original = ledger or pending['target']
+    wanted = original['components']
+    commit = original.get('commit')
+    if CORE <= wanted.keys():
+        local = {key: current[key] for key in wanted if key in current}
+        if {key: digest(data) for key, data in local.items()} == wanted:
+            return local, provenance(local, commit)
         sources = []
         if args.checkout or args.archive or not commit:
             sources.append(lambda: snapshot(args))
@@ -205,22 +257,50 @@ def atomic(path, content, permissions):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'Duplicate installation record key.')
+    return result
+
+
+def validate_record(record, *, pending=False):
+    require(isinstance(record, dict) and revision(record), 'Invalid installation record.')
+    require('commit' in record and isinstance(record.get('ruleset'), str)
+            and re.fullmatch(r'[\w.-]+', record['ruleset']), 'Invalid installation provenance.')
+    if not pending:
+        require(isinstance(record.get('installed_at'), str)
+                and datetime.fromisoformat(record['installed_at']).tzinfo, 'Invalid installation time.')
+    hashes = record.get('components')
+    require(isinstance(hashes, dict), 'Missing component inventory.')
+    validate_inventory(hashes.keys())
+    require(all(isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) for value in hashes.values())
+            and manifest_digest(hashes) == record.get('digest')
+            and hashes['REVISION'] == digest((record['revision'] + '\n').encode())
+            and (record.get('commit') is None or re.fullmatch('[a-f0-9]{40}', record['commit'])),
+            'Review the damaged integrity record before retrying.')
+    if record['revision'] == 'r13':
+        require((CORE - {'lib/projects.py', 'lib/show.py'}) | {'lib/inspection.py'} <= hashes.keys(),
+                'Incomplete earlier installation.')
+    else:
+        require(CORE <= hashes.keys(), 'Missing required private module.')
+    return record
+
+
 def records():
-    # The readable receipt is intentionally absent from this authority chain.
-    ledger = json.loads(read(LEDGER, 0o600) or b'{}')
-    pending = json.loads(read(MARKER, 0o600) or b'{}')
-    require(isinstance(ledger, dict) and isinstance(pending, dict), 'Invalid installation records.')
-    hashes = ledger.get('components', {})
-    if info(LEDGER):
-        require(isinstance(hashes, dict) and hashes.keys() in (FILES.keys(), PREVIOUS)
-                and all(re.fullmatch('[a-f0-9]{64}', value) for value in hashes.values())
-                and manifest_digest(hashes) == ledger.get('digest'),
-                'Review the damaged integrity record before retrying.')
-    if info(MARKER):
-        require(pending.keys() in (FILES.keys(), PREVIOUS) and all(
-            isinstance(values, list) and 1 <= len(values) <= 2
-            and all(re.fullmatch('[a-f0-9]{64}', value) for value in values)
-            for values in pending.values()), 'Review the damaged interruption marker.')
+    # Only root-protected evidence establishes ownership.
+    raw = read(LEDGER, 0o600)
+    ledger = validate_record(json.loads(raw, object_pairs_hook=unique)) if raw is not None else {}
+    raw = read(MARKER, 0o600)
+    if raw is None:
+        return ledger, {}
+    pending = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(pending, dict) and set(pending) == {'target', 'retiring'},
+            'Review the damaged interruption marker.')
+    target = validate_record(pending['target'], pending=True)
+    retiring = pending['retiring']
+    require(isinstance(retiring, dict) and len(retiring) <= 256 and all(
+        module(name) and name not in target['components'] and re.fullmatch('[a-f0-9]{64}', value)
+        for name, value in retiring.items()), 'Invalid retirement evidence.')
     return ledger, pending
 
 
@@ -231,18 +311,14 @@ def legacy():
     for tool in COMMANDS:
         path = Path('/usr/local/sbin') / tool
         record = TOOLS / (tool + '.sha256')
+        # The Engine entry checksum covers bin/docker-kit, never sbin.
+        data = read(record, 0o600)
         hashes = []
-        for source in [record] + ([HOST / 'entry.sha256'] if tool == 'docker-kit' else []):
-            data = read(source, 0o600)
-            if data is None:
-                continue
-            values = data.decode().splitlines()
-            require(1 <= len(values) <= 2 and all(re.fullmatch('[a-f0-9]{64}', x) for x in values)
-                    and (not hashes or values[0] in hashes), f'Conflicting evidence at {source}.')
-            if not hashes:
-                hashes = values
-            if source == record:
-                tracking.append(record)
+        if data is not None:
+            hashes = data.decode().splitlines()
+            require(1 <= len(hashes) <= 2 and all(re.fullmatch('[a-f0-9]{64}', x) for x in hashes),
+                    f'Invalid ownership evidence at {record}.')
+            tracking.append(record)
         if info(path):
             require(hashes, f'Unrecognized executable at {path}. Review before migration.')
             old[path] = (read(path), hashes)
@@ -288,31 +364,25 @@ def ask(prompt, default=''):
     return input(prompt).strip().lower() or default
 
 
-def preserve(modified, files):
-    print('Local modifications detected:', *(str(p) for p in modified), sep='\n  ')
-    while True:
-        choice = ask('  [1] View differences\n  [2] Preserve local modifications and replace\n'
-                     '  [3] Cancel\nSelection [3]: ')
-        if choice == '2':
-            break
-        require(choice == '1', 'Cancelled. Review local edits interactively.')
-        for path, (name, content) in modified.items():
-            diff = difflib.unified_diff(content.decode(errors='replace').splitlines(),
-                                        files[name].decode().splitlines(), str(path), name, lineterm='')
-            for line in diff:
-                print(''.join(ch if ch.isprintable() else '?' for ch in line))
-    saved = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime('saved-%Y%m%dT%H%M%SZ-'),
-                                 dir=TOOLS))
-    for path, (_, content) in modified.items():
-        atomic(saved / (path.parent.name + '-' + path.name), content, 0o600)
-    print('Preserved local changes in', saved)
+def authorize(args, modified, removing):
+    if not modified:
+        return
+    print('Modified or unmanaged installation files detected')
+    for path in sorted(modified):
+        print('  Remove ' if path in removing else '  Replace', path)
+    require(args.replace_modified or (not args.yes and ask(
+        'Replace or remove the listed local files? [y/N] ') in ('y', 'yes')),
+        'Cancelled. Save local changes first or authorize with --replace-modified.')
 
 
 def compare(installed, candidate, current, missing):
-    changed = [name for name, value in candidate['components'].items()
-               if current.get(name) != value]
-    return dict(installed=installed, available=candidate, update_available=bool(changed),
-                changed_components=changed, missing_packages=missing)
+    previous = installed.get('components', {}) if installed else {}
+    incoming = candidate['components']
+    retired = sorted(previous.keys() - incoming.keys())
+    changed = sorted(name for name, value in incoming.items()
+                     if current.get(name) != value or previous.get(name) != value)
+    return dict(installed=installed, available=candidate, update_available=bool(changed or retired),
+                changed_components=changed, retired_components=retired, missing_packages=missing)
 
 
 def preview(report, current):
@@ -323,23 +393,41 @@ def preview(report, current):
     if installed:
         for name in report['changed_components']:
             print('  Replace' if name in current else '  Add    ', name)
+        for name in report['retired_components']:
+            print('  Retire ', name)
     if report['missing_packages']:
         print('  Install packages   ', *report['missing_packages'])
 
 
-def publish(files, candidate, current, old, tracking):
-    # Only observed and approved bytes plus this candidate can survive a retry.
-    approved = {name: [digest(current[name]), digest(data)] if name in current else [digest(data)]
-                for name, data in files.items()}
-    atomic(MARKER, json.dumps(approved).encode(), 0o600)
-    for name, path in FILES.items():
+def publish(files, candidate, current, old, tracking, retired):
+    # Keep the previous ledger intact until replacements and retirement verify.
+    marker = dict(target=candidate, retiring=retired)
+    atomic(MARKER, json.dumps(marker).encode(), 0o600)
+    for name in sorted(files):
+        path = destination(name)
+        directory(path.parent)
         require(read(path) == current.get(name), f'Concurrent change at {path}.')
         if current.get(name) != files[name] or stat.S_IMODE(path.stat().st_mode) != mode(name):
             atomic(path, files[name], mode(name))
             if name.startswith('bin/'):
                 print('  Installed', path.name)
-    for name, path in FILES.items():
+    for name in files:
+        path = destination(name)
         require(read(path, mode(name)) == files[name], f'Verification failed at {path}.')
+    for name in sorted(retired):
+        path = destination(name)
+        directory(path.parent)
+        require(read(path) == current.get(name), f'Concurrent change at {path}.')
+        if name in current:
+            path.unlink()
+            print('  Retired', path)
+        require(not info(path), f'Retirement failed at {path}.')
+    if retired:
+        fd = os.open(LIB, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     for path, (data, _) in old.items():
         require(read(path) == data, f'Concurrent change at {path}.')
         path.unlink()
@@ -358,19 +446,18 @@ def publish(files, candidate, current, old, tracking):
 
 def uninstall(args, current, modified, ledger, pending, old, public):
     require(ledger and not pending and not old, 'Complete installation with install.sh before removal.')
-    require(not modified, 'Review modified components before removal. Rerun install.sh to preserve them.')
-    targets = {FILES[name]: value for name, value in current.items()}
+    targets = {destination(name): value for name, value in current.items()}
     targets[RECEIPT] = public
     targets[LEDGER] = read(LEDGER, 0o600)
     require(json.loads(targets[LEDGER]) == ledger, 'Concurrent change to installation records.')
     settings = read(CONFIG) if args.purge else None
     if settings is not None:
-        require('lib/config.py' in current, 'Repair the configuration reader before purging.')
+        require('lib/config.py' in current and LIB / 'config.py' not in modified, 'Repair the configuration reader before purging.')
         configure(current['lib/config.py'], False)
         targets[CONFIG] = settings
     for path in targets:
         print('Remove', path)
-    print('Keep Docker, host management records, workloads, schedules and preserved edits.')
+    print('Keep Docker, host management records, workloads, schedules and historical saved edits.')
     for path in [Path('/etc/crontab'), *Path('/etc/cron.d').glob('*'),
                  *Path('/var/spool/cron/crontabs').glob('*')]:
         if info(path) and stat.S_ISREG(path.lstat().st_mode) and re.search(
@@ -378,6 +465,7 @@ def uninstall(args, current, modified, ledger, pending, old, public):
             print('Review operator schedules in', ascii(str(path)))
     if args.dry_run:
         return
+    authorize(args, modified, targets)
     require(args.yes or ask('Type uninstall to proceed: ') == 'uninstall', 'Uninstall cancelled.')
     # Recheck the entire approved set after the prompt, before the first deletion.
     for path, expected in targets.items():
@@ -386,7 +474,7 @@ def uninstall(args, current, modified, ledger, pending, old, public):
     for path, expected in targets.items():
         if expected is not None:
             path.unlink()
-    for path in (FILES['lib/lint.py'].parent, FILES['standards/rules.json'].parent, TOOLS, STATE):
+    for path in (LIB, FIXED['standards/rules.json'].parent, TOOLS, STATE):
         try:
             path.rmdir()
         except OSError:
@@ -416,7 +504,7 @@ def doctor(args, issues, current, modified, missing, pending):
     host = 'managed' if managed else 'unmanaged' if engine_present() else 'absent'
     detail = ''
     config = 'passed'
-    if pending or FILES['lib/config.py'] in modified or 'lib/config.py' not in current:
+    if pending or (LIB / 'config.py') in modified or 'lib/config.py' not in current:
         config = 'unchecked'
         issues.append('Host configuration unchecked. Repair installer files first.')
     else:
@@ -428,11 +516,11 @@ def doctor(args, issues, current, modified, missing, pending):
     status = 'absent'
     if host != 'absent':
         status = 'unchecked'
-        if pending or FILES['bin/docker-kit'] in modified or 'bin/docker-kit' not in current:
+        if pending or FIXED['bin/docker-kit'] in modified or 'bin/docker-kit' not in current:
             detail = 'Engine checks unavailable. Repair Docker Kit first.'
         else:
             try:
-                check = subprocess.run(['/bin/bash', FILES['bin/docker-kit'], 'engine', 'doctor'],
+                check = subprocess.run(['/bin/bash', FIXED['bin/docker-kit'], 'engine', 'doctor'],
                                        text=True, errors='replace', stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, timeout=180)
                 status = 'healthy' if not check.returncode else 'review'
@@ -454,7 +542,7 @@ def doctor(args, issues, current, modified, missing, pending):
         return int(not healthy)
     if not issues:
         if managed and not args.yes and ask('Preview Engine repair? [y/N] ') in ('y', 'yes'):
-            subprocess.run([FILES['bin/docker-kit'], 'engine', 'repair', '--dry-run'], check=True)
+            subprocess.run([FIXED['bin/docker-kit'], 'engine', 'repair', '--dry-run'], check=True)
         return 1
     if not args.repair and ask('Repair Docker Kit? [y/N] ') not in ('y', 'yes'):
         return 1
@@ -485,7 +573,8 @@ def menu(existing, issues, ledger):
             print(issue)
         print('\n  [1] Update Docker Kit\n  [2] Verify installation\n  [3] Repair installation'
               '\n  [4] Review Docker Engine configuration\n  [5] Uninstall Docker Kit\n  [6] Cancel')
-        default = '3' if issues and revision(ledger) else '1' if issues else '2'
+        repairable = ledger and CORE <= ledger['components'].keys()
+        default = '3' if issues and repairable else '1' if issues else '2'
         choices = {'1': 'tools', '2': 'verify', '3': 'repair', '4': 'review', '5': 'uninstall'}
     else:
         print('\n  [1] Docker Engine and Docker Kit\n  [2] Docker Engine only'
@@ -500,7 +589,7 @@ def menu(existing, issues, ledger):
 def engine_only(args, lock):
     prerequisites(missing_packages(ENGINE_PACKAGES))
     # Both streamed and checkout installers already run from the selected source.
-    entry = FILES['bin/docker-kit'] if Path(__file__) == FILES['lib/install.py'] else (
+    entry = FIXED['bin/docker-kit'] if Path(__file__) == LIB / 'install.py' else (
         Path(__file__).resolve().parents[1] / 'bin/docker-kit')
     fcntl.flock(lock, fcntl.LOCK_UN)
     return subprocess.call(['/bin/bash', entry, 'engine', 'install', '--engine-only', *args.engine_options])
@@ -517,27 +606,20 @@ def run(args, lock):
             print('  Source        Local checkout', flush=True)
         if args.engine_only:
             return engine_only(args, lock)
-    for path in {STATE, Path('/usr/local/sbin'), *(p.parent for p in FILES.values())}:
+    for path in {STATE, LIB, Path('/usr/local/sbin'), *(p.parent for p in FIXED.values())}:
         directory(path)
-    current = {}
-    issues = []
-    for name, path in FILES.items():
-        value = read(path)
-        if value is None:
-            issues.append(f'Missing toolkit component {path}.')
-        else:
-            current[name] = value
-            if stat.S_IMODE(path.stat().st_mode) != mode(name):
-                issues.append(f'Incorrect permissions at {path}.')
-    hashes = {name: digest(data) for name, data in current.items()}
     public = read(RECEIPT)
     if checking:
+        require(not info(MARKER), 'Interrupted installation detected. Run doctor or the bootstrap.')
+        installed = validate_record(json.loads(public, object_pairs_hook=unique)) if public is not None else {}
         _, candidate = snapshot(args)
-        report = compare(json.loads(public) if public else None, candidate, hashes, missing_packages())
+        names = installed.get('components', {}).keys() | candidate['components'].keys()
+        hashes = {name: digest(value) for name in names if (value := read(destination(name))) is not None}
+        report = compare(installed or None, candidate, hashes, missing_packages())
         if args.json:
             print(json.dumps(report, sort_keys=True))
         else:
-            preview(report, current)
+            preview(report, hashes)
             if not report['update_available']:
                 print('Docker Kit is up to date.')
         return 0
@@ -547,23 +629,45 @@ def run(args, lock):
     ledger, pending = records()
     require(public is None or ledger or pending, 'Orphaned public receipt. Review ownership before installing.')
     old, tracking = legacy()
-    modified = {}
-    for name, value in hashes.items():
-        expected = ledger.get('components', {}).get(name)
-        require(expected or name in pending, f'Unrecognized file at {FILES[name]}. Move it aside before installing.')
-        if value != expected and value not in pending.get(name, []):
-            modified[FILES[name]] = (name, current[name])
+    owned = ledger.get('components', {})
+    started = {**pending.get('retiring', {}), **pending.get('target', {}).get('components', {})}
+    current, modified, issues = {}, set(), []
+    for name in sorted(owned.keys() | started.keys()):
+        path = destination(name)
+        value = read(path)
+        if value is None:
+            issues.append(f'Missing toolkit component {path}.')
+            continue
+        current[name] = value
+        if stat.S_IMODE(path.stat().st_mode) != mode(name):
+            issues.append(f'Incorrect permissions at {path}.')
+        if digest(value) not in (owned.get(name), started.get(name)):
+            modified.add(path)
     for path, (data, allowed) in old.items():
         if digest(data) not in allowed:
-            modified[path] = ('bin/' + path.name, data)
-    issues.extend(f'Local modifications at {path}.' for path in modified)
+            modified.add(path)
+    issues.extend(f'Local modifications at {path}.' for path in sorted(modified))
+    known = {destination(name) for name in current}
+    for folder in (LIB, FIXED['REVISION'].parent):
+        if not info(folder):
+            continue
+        for path in sorted(folder.iterdir()):
+            if path in known:
+                continue
+            require(stat.S_ISREG(path.lstat().st_mode), f'Review unexpected object at {str(path)!a}.')
+            if folder == LIB:
+                require(path.suffix not in ('.pyc', '.pyo', '.so') and
+                        (path.suffix != '.py' or (path.stem not in sys.stdlib_module_names
+                         and path.name != 'yaml.py' and read(path) is not None)),
+                        f'Review unsafe import shadow at {str(path)!a}.')
+            print(f'Warning: unmanaged file {str(path)!a}.', file=sys.stderr)
     if args.action == 'uninstall':
         uninstall(args, current, modified, ledger, pending, old, public)
         return 0
 
     if info(STATE) and stat.S_IMODE(STATE.stat().st_mode) != 0o755:
         issues.append('Public receipt directory needs mode 0755.')
-    if ledger and ledger['components'].keys() == PREVIOUS:
+    if ledger and not CORE <= owned.keys():
         issues.append('Earlier Docker Kit installation. Update with the current bootstrap.')
     if ledger and info(HOST / 'identity'):
         expected_entry = (ledger['components']['bin/docker-kit'] + '\n').encode()
@@ -581,6 +685,8 @@ def run(args, lock):
     if missing:
         issues.append('Missing prerequisites: ' + ', '.join(missing))
     operation = 'tools'
+    if args.action == 'doctor' and not ledger and not pending:
+        raise ValueError('Missing integrity record. Review ownership before installing.')
     if args.action == 'doctor' and not args.checking_again:
         result = doctor(args, issues, current, modified, missing, pending)
         if result is not None:
@@ -608,8 +714,6 @@ def run(args, lock):
                 fcntl.flock(lock, fcntl.LOCK_SH)
                 args.check = True
                 return doctor(args, issues, current, modified, missing, pending)
-    if modified and args.yes:
-        raise ValueError('Local changes require interactive review without --yes.')
     # A missing HTTPS client cannot fetch its own replacement.
     transport = [pkg for pkg in missing if pkg in ('curl', 'ca-certificates')]
     if transport and not (args.archive or args.checkout):
@@ -621,7 +725,19 @@ def run(args, lock):
         files, candidate = repair_source(args, current, ledger, pending)
     else:
         files, candidate = snapshot(args)
+    # Preserve only verified installation hashes across retries. Approval
+    # to retire an edit must not authorize a later rollback to overwrite it.
+    retired = {name: value for name, value in {**owned, **started}.items() if name not in files}
+    for name in files.keys() - owned.keys() - started.keys():
+        path = destination(name)
+        value = read(path)
+        if value is not None:
+            modified.add(path)
+            current[name] = value
+    hashes = {name: digest(data) for name, data in current.items()}
     report = compare(ledger, candidate, hashes, missing)
+    report['retired_components'] = sorted(retired)
+    authorize(args, modified, {destination(name) for name in retired} | old.keys())
     preview(report, current)
     for issue in issues:
         if not issue.startswith(('Missing toolkit component', 'No installation record')):
@@ -630,23 +746,20 @@ def run(args, lock):
     if (args.action != 'install' or interactive_refresh) and (issues or report['update_available']):
         require(args.yes or ask('Apply the proposed toolkit changes? [y/N] ') in ('y', 'yes'),
                 'Cancelled. Review changes or use --yes.')
-    if modified:
-        TOOLS.mkdir(parents=True, exist_ok=True, mode=0o700)
-        preserve(modified, files)
     prerequisites(missing)
     creating = not ledger and not info(CONFIG)
     configure(files['lib/config.py'], not ledger)
     if creating and info(CONFIG):
         print('Created', CONFIG)
     if issues or report['update_available']:
-        for path in {STATE, *(p.parent for p in FILES.values())}:
+        for path in {STATE, LIB, *(p.parent for p in FIXED.values())}:
             if not info(path):
                 path.mkdir(parents=True, exist_ok=True)
                 path.chmod(0o755)
         if stat.S_IMODE(STATE.stat().st_mode) != 0o755:
             STATE.chmod(0o755)
         TOOLS.mkdir(mode=0o700, exist_ok=True)
-        publish(files, candidate, current, old, tracking)
+        publish(files, candidate, current, old, tracking, retired)
     else:
         print('Docker Kit is up to date.')
     if args.action == 'doctor':
@@ -658,7 +771,7 @@ def run(args, lock):
 
 def engine_action(args, lock, operation):
     fcntl.flock(lock, fcntl.LOCK_UN)
-    entry = FILES['bin/docker-kit']
+    entry = FIXED['bin/docker-kit']
     if operation == 'review':
         if info(HOST / 'identity'):
             return subprocess.call([entry, 'engine', 'doctor'])
@@ -698,7 +811,13 @@ def main():
     remove.add_argument('--dry-run', action='store_true')
     remove.add_argument('--purge', action='store_true')
     remove.add_argument('--yes', action='store_true')
+    for cmd in commands.choices.values():
+        cmd.add_argument('--replace-modified', action='store_true')
     args = parser.parse_args()
+    if args.replace_modified and (args.check or args.json or args.dry_run or
+                                  args.action == 'doctor' and not args.repair or
+                                  args.action == 'install' and args.engine_only):
+        parser.error('Use --replace-modified only for explicit toolkit changes.')
     if args.action == 'install':
         args.engine_options = args.options
         if args.uninstall:

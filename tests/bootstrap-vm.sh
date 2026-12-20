@@ -218,7 +218,76 @@ cp "$work/baseline" "$work/main.tar.gz"
 docker-kit update --yes
 assert_tools_installed
 
-# Protected edits survive spoofing the public receipt, ordinary consent and purge.
+# Isolated future snapshot. Exercise additions, rename, edits and retirement
+# without touching the real publication channel.
+lib=/usr/local/lib/docker-kit
+source_lib=$work/docker-kit-main/lib
+for module in obsolete renamed missing edited; do echo 'value = 1' > "$source_lib/$module.py"; done
+snapshot
+docker-kit update --yes
+cp "$work/main.tar.gz" "$work/extended"
+printf 'unmanaged\n' > "$lib/operator.txt"
+printf '# local\n' >> "$lib/edited.py"
+printf '# local\n' >> "$lib/native.py"
+rm "$lib/missing.py"
+mv "$source_lib/renamed.py" "$source_lib/successor.py"
+rm "$source_lib"/{obsolete,edited,missing}.py
+printf 'value = 2\n' > "$source_lib/extra.py"
+printf '# future\n' >> "$source_lib/native.py"
+printf 'r15\n' > "$work/docker-kit-main/REVISION"
+snapshot
+docker-kit update --check --json | jq -e '
+    .retired_components == ["lib/edited.py","lib/missing.py","lib/obsolete.py","lib/renamed.py"]
+    and .changed_components == ["REVISION","lib/extra.py","lib/native.py","lib/successor.py"]'
+ln -s "$work/baseline" "$lib/extra.py"
+reject docker-kit update --yes --replace-modified
+unlink "$lib/extra.py"
+mkfifo "$lib/extra.py"
+reject docker-kit update --yes --replace-modified
+unlink "$lib/extra.py"
+printf '# collision\n' > "$lib/extra.py"
+cp "$state/tools/integrity.json" "$work/integrity"
+reject docker-kit update --yes
+reject script -qec 'docker-kit update' /dev/null <<< n
+cmp "$state/tools/integrity.json" "$work/integrity"
+grep -Fx '# collision' "$lib/extra.py"
+grep -Fx '# local' "$lib/edited.py"
+[[ ! -e $lib/successor.py ]]
+docker-kit update --yes --replace-modified
+for module in obsolete renamed missing edited; do [[ ! -e $lib/$module.py ]]; done
+for module in extra successor native; do cmp "$lib/$module.py" "$source_lib/$module.py"; done
+jq -e '.revision == "r15" and (.components | has("lib/successor.py") and has("lib/extra.py")
+    and (has("lib/renamed.py")|not) and (has("lib/edited.py")|not))' "$state/installed.json"
+cmp "$state/installed.json" "$state/tools/integrity.json"
+jq -r '.components | to_entries[] | select(.key | startswith("lib/")) |
+       .value + "  /usr/local/lib/docker-kit/" + (.key | split("/")[1])' "$state/installed.json" | sha256sum -c -
+docker-kit doctor --check
+docker-kit show --help >/dev/null
+docker-kit lint --source --help >/dev/null
+grep -Fx unmanaged "$lib/operator.txt"
+
+# Revert the fixture, then terminate a publisher after its first retirement.
+cp "$work/extended" "$work/main.tar.gz"
+docker-kit update --yes
+sed -i "/print('  Retired', path)/a\\            if Path(__file__).parent != LIB: os.kill(os.getpid(), 9)" "$source_lib/install.py"
+snapshot
+reject bash -s -- --tools-only < install.sh
+[[ -f $state/in-progress.json && ! -e $lib/edited.py ]]
+reject docker-kit show --help
+reject docker-kit update --check
+reject docker-kit doctor --check
+cp "$work/extended" "$work/main.tar.gz"
+docker-kit doctor --repair --yes
+[[ -f $lib/edited.py && ! -e $lib/successor.py && ! -e $lib/extra.py ]]
+cp "$work/baseline" "$work/main.tar.gz"
+docker-kit update --yes
+grep -Fx unmanaged "$lib/operator.txt"
+rm "$lib/operator.txt"
+tar -xzf "$work/baseline" -C "$work"
+rm "$source_lib"/{extra,successor}.py
+assert_tools_installed
+echo 'Future inventory, explicit replacement, interrupted retirement and rollback passed.'
+# A public receipt cannot authorize discarding local implementation edits.
 printf '\n# Local change\n' >> "$conflict"
 cp "$conflict" "$work/local-edit"
 digest=$(sha256sum < "$conflict" | cut -d ' ' -f1)
@@ -229,9 +298,9 @@ reject docker-kit uninstall --yes
 reject docker-kit doctor --repair --yes
 reject ./install.sh --tools-only </dev/null
 cmp "$conflict" "$work/local-edit"
-printf 'y\n1\n2\n' | script -qec 'cat install.sh | bash -s -- --tools-only' /dev/null
-saved=$(find "$state/tools" -name bin-docker-cleanup -printf '%T@ %p\n' | sort -nr | head -1 | cut -d ' ' -f 2-)
-cmp "$work/local-edit" "$saved"
+reject script -qec 'cat install.sh | bash -s -- --tools-only' /dev/null <<< ''
+cmp "$conflict" "$work/local-edit"
+printf 'y\ny\n' | script -qec 'cat install.sh | bash -s -- --tools-only' /dev/null
 assert_tools_installed
 dpkg --remove acl
 reject docker-kit doctor --check
@@ -263,8 +332,30 @@ reject ./install.sh --tools-only
 unlink "$conflict"
 mv "$work/owned" "$conflict"
 chown nobody "$conflict"
-reject docker-kit update --yes
+reject docker-kit update --yes --replace-modified
 chown root "$conflict"
+docker-kit doctor --check
+# Public receipts cannot confer ownership. Damaged protected evidence blocks changes.
+cp "$state/tools/integrity.json" "$work/original-ledger"
+echo '{}' > "$state/tools/integrity.json"
+reject docker-kit doctor --check
+reject docker-kit update --yes --replace-modified
+cat "$work/original-ledger" > "$state/tools/integrity.json"
+printf '# import shadow\\n' > "$lib/yaml.py"
+reject docker-kit doctor --check
+rm "$lib/yaml.py"
+touch "$lib/retired.pyc"
+reject docker-kit update --yes --replace-modified
+rm "$lib/retired.pyc"
+touch "$lib/untrusted.py"
+chown nobody "$lib/untrusted.py"
+reject docker-kit doctor --check
+rm "$lib/untrusted.py"
+echo '{}' > "$state/in-progress.json"
+chmod 600 "$state/in-progress.json"
+reject docker-kit doctor --check
+reject docker-kit update --check
+rm "$state/in-progress.json"
 docker-kit doctor --check
 # Simulate a settings edit between the purge preview and approval.
 cp /etc/docker-kit.yaml "$work/before-purge"
@@ -285,5 +376,5 @@ assert_tools_installed
 ./install.sh --uninstall --purge --yes
 assert_absent
 [[ ! -e /etc/docker-kit.yaml && -e $state/unknown ]]
-cmp "$work/local-edit" "$saved"
+[[ -z $(find "$state" -name "saved-*" -print -quit) ]]
 printf '%s\n' 'Streamed and checkout lifecycle, update, interruption, doctor and purge passed.'

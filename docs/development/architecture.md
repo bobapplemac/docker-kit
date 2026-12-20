@@ -13,7 +13,7 @@ Keep public commands in [bin](../../bin) and orchestration in Bash. Use packaged
 
 ## Read-only preview
 
-[Show](../show.md) uses the existing inspection module so the fixed component set in an r12 updater can publish the whole command. Reuse the linter's event spans without evaluating house rules. Read selected variables through an inert Compose project in a private temporary directory. Probe presence separately from value and let Compose read service files on request. Keep interpolation separate from coloring and masking. Splice only supported source ranges. Preserve uncertain inputs and signal partial results. Avoid a second model comparison on the ordinary render path. Check equivalent native JSON in tests. Local runtime comparison has a separate short budget and cannot change preview content.
+[Show](../show.md) lives in show.py. Both show and lint use projects.py for stack selection. Project inspection coordinates lint evidence and leaves authorization to operational consumers. Reuse the linter's event spans without evaluating house rules. Read selected variables through an inert Compose project in a private temporary directory. Probe presence separately from value and let Compose read service files on request. Keep interpolation separate from coloring and masking. Splice only supported source ranges. Preserve uncertain inputs and signal partial results. Avoid a second model comparison on the ordinary render path. Check equivalent native JSON in tests. Local runtime comparison has a separate short budget and cannot change preview content.
 
 ## Transaction boundaries
 
@@ -29,6 +29,10 @@ Distinguish Engine capability, Engine ownership and permission to manage a share
 
 Guard package-triggered daemon and socket startup before first networkless activation. Verify actual forwarding, bridge and firewall state. Preserve unrelated host policy and account for both Docker and containerd storage when reviewing a package transition.
 
-The [bootstrap](../../install.sh) and [installer](../../lib/install.py) publish a fixed component set. The repository [revision](../../REVISION) identifies the functional release. Component hashes and protected records govern replacement. A public receipt or Git commit alone cannot authorize overwriting files. Preserve interruption evidence across partial publication. Repair targets the intended installation, while update evaluates current main. See [installation and recovery](../host.md).
+The [bootstrap](../../install.sh) and [installer](../../lib/install.py) publish five explicit commands, the catalog, REVISION and discovered flat lib/*.py files. Use descriptive lowercase ASCII module stems beginning with a letter, then lowercase letters, digits or underscores, up to 64 characters. Avoid Python keywords, standard library names, yaml and test filenames. Keep development files outside lib/. Ordinary additions need no list edit. The installer checks a minimum set of essential command dependencies. Changing those entry points can require a bootstrap refresh. Check both checkout and archive discovery when changing that contract.
+
+Installation uses normalized logical names and fixed destination roots. The protected ledger records the successful inventory. During publication the marker identifies the candidate and verified retirement hashes. Replace and verify incoming components first, retire only known obsolete paths, then commit protected and public records and clear the marker. Exact repair can use matching local bytes even if an interrupted addition is still present. Keep check-only code free of candidate imports.
+
+The repository [revision](../../REVISION) identifies the functional release. Component hashes and protected records govern replacement. A public receipt or Git commit alone cannot authorize overwriting files. Preserve interruption evidence across partial publication. Repair targets the intended installation, while update evaluates current main. See [installation and recovery](../host.md).
 
 Read the [testing guide](testing.md) before publication. Keep proposals in the [roadmap](roadmap.md).

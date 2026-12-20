@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r14 · 2026-12-19
+
+- Discover flat private Python modules during installation and update. Reconcile retired modules using protected evidence and authorize local replacements separately with `--replace-modified`. Refresh r13 once through the [bootstrap](docs/host.md#migrate-earlier-installations).
+- Split preview rendering and project inspection into show.py and projects.py. Attribute repeated overrides to the winner, distinguish superseded substitutions and omit absent optional service files offline.
+- Add a [tiered test runner](docs/development/testing.md) and exercise future inventories, interrupted retirement, refusal and exact repair in isolated guests.
+
 ## r13 · 2026-12-19
 
 - Add `docker-kit show` for read-only source previews with deployment interpolation, limited override consolidation and optional service environment expansion.

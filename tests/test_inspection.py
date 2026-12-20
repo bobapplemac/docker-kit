@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"lib"))
 import config
 import checks
-import inspection
+import projects as inspection
 import lint
 import native
 

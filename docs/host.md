@@ -31,19 +31,25 @@ These are independent examples. Engine-only setup defaults to upstream settings.
 
 ### Migrate earlier installations
 
-Run the current bootstrap once with `--tools-only` to migrate a per-script installation to the global revision. The older updater expects individual script revisions and a different component list. Migration uses protected hashes, checks for edits and keeps existing YAML. Very early installations may have managed commands in `/usr/local/sbin`. The installer verifies replacements before removing these older commands. Change absolute paths in operator schedules to `/usr/local/bin` and clear shell command caches with `hash -r`. Unrecorded files, unexpected links, conflicting ownership or unsafe directory permissions need manual review.
+From r13, repeat the standard curl command above once. Choose **Update Docker Kit** on the existing installation. For a tools-only refresh without the menu, use the following command. With a terminal, review and confirm the plan.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash -s -- --tools-only
+```
+
+The r13 updater expects lib/inspection.py and cannot discover its successors. Both update and update checks report “Incomplete installation archive” before changing components. This refusal is intentional. The current bootstrap discovers projects.py and show.py and retires the old module. The tools refresh keeps operator settings, Engine ownership, networks and workloads. Afterward run `sudo docker-kit doctor --check` and use ordinary updates. Earlier development receipts may need manual review. Never delete ownership evidence to bypass a refusal.
 
 ### Files and settings
 
 | Path | Purpose |
 |---|---|
 | `/usr/local/bin/docker-*` | Five commands, mode 0755 |
-| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses inspection.py, native.py and the existing lint, config, runtime and checks modules. |
+| `/usr/local/lib/docker-kit/*.py` | Python modules, mode 0644. [Show](show.md) uses show.py, projects.py, native.py and the existing lint, config, runtime and checks modules. |
 | `/usr/local/share/docker-kit/rules.json` | Installed machine-readable catalog |
 | `/usr/local/share/docker-kit/REVISION` | Installed revision for help and version reporting |
 | `/etc/docker-kit.yaml` | Optional operator settings |
 | `/var/lib/docker-kit/installed.json` | Public receipt with no operator configuration |
-| `/var/lib/docker-kit/tools` | Protected integrity record and preserved edits |
+| `/var/lib/docker-kit/tools` | Protected integrity record and any historical saved edits |
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
 
@@ -58,11 +64,13 @@ sudo docker-kit update
 sudo docker-kit update --yes
 ```
 
-Checks work without root. They fetch one main archive, inspect the fixed component list without executing candidate code and compare actual installed bytes. A successful inspection exits zero even with changes. JSON includes `installed`, `available`, `changed_components`, `missing_packages` and `update_available`. The installed receipt describes the last successful publication. The changed list uses current disk contents, including missing files and edits under unchanged revisions.
+Checks work without root. They fetch one main archive, discover the private modules and inspect designated assets without executing candidate code and compare actual installed bytes. A successful inspection exits zero even with changes. JSON includes `installed`, `available`, `changed_components`, `retired_components`, `missing_packages` and `update_available`. The installed receipt describes the last successful publication. The changed list uses current disk contents, including missing files and edits under unchanged revisions.
 
 The receipt records one global `revision`, ruleset, UTC installation time and component SHA-256 hashes. Its digest hashes sorted logical paths, a tab, the corresponding lowercase SHA-256 and a newline per component. A 40-character lowercase hexadecimal Git commit in archive PAX metadata identifies the observed upstream source when available. Checkout installations use no commit claim. Documentation-only upstream changes leave installed files and receipt untouched. These measures detect differences and describe provenance. They cannot authenticate a compromised upstream. Installation trusts the selected source and HTTPS transport.
 
-Review the preview and confirm to apply. Ordinary `--yes` refuses local edits. Run interactively without it to inspect differences and preserve originals under `tools/saved-*` before replacement. The default cancels. Always protect terminal output when inspecting local code. Toolkit updates leave Docker Engine, Compose, workloads and network settings alone. The fixed list of components and dependencies belongs to the installer. Use the bootstrap if a future release changes that list.
+The protected receipt establishes ownership. Unchanged obsolete modules retire automatically. Missing retired files are harmless. Unknown regular files are reported and kept. Unexpected symlinks, unsafe ownership, unsupported objects and import shadows require manual review. Do not put local Python code or bytecode in the installed library.
+
+Review the plan before confirming. A separate default-No prompt lists local implementation edits and new destinations that already exist. Save any changes you want to keep yourself. Replacement and removal do not make automatic copies. Ordinary `--yes` refuses edits. For deliberate automation use `sudo docker-kit update --yes --replace-modified` or `sudo docker-kit doctor --repair --yes --replace-modified`. The bootstrap accepts `--tools-only --replace-modified`. The flag authorizes only the listed implementation replacements or removals. It never waives path safety or changes operator settings. Only explicit uninstall with `--purge` removes the recognized host configuration.
 
 ## Validate Compose stacks
 
@@ -89,14 +97,14 @@ Doctor inspects protected records, managed files, Debian dependencies and host c
 
 Missing prerequisites may be installed. If APT would upgrade installed packages, review that transaction separately. Toolkit repair never adopts an Engine, restarts a daemon or changes a stack. Use the separate [Engine repair preview](engine.md) before authorizing infrastructure changes.
 
-Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while local edits require review. `--purge` also removes the recognized host YAML after validation. Both retain Debian prerequisites, preserved edits, legacy settings, Engine and monitoring history, Docker, volumes, stacks and backups. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
+Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. `--purge` also removes the recognized host YAML after validation. Both retain Debian prerequisites, preserved edits, legacy settings, Engine and monitoring history, Docker, volumes, stacks and backups. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
 
 ## Recover from a failed run
 
-Toolkit maintenance coordinates with host operations through a nonblocking lock on the existing `/var/lib` directory. Retry after other operations finish. The installer records accepted hashes and the target hashes before replacing individual files atomically. The private marker blocks installed stack operations until verification and record publication succeed. Run `sudo docker-kit doctor --repair` or rerun the curl bootstrap if commands, Python or private modules are broken. Do not delete the marker. A changed file outside the accepted hashes still requires interactive preservation. If protected evidence is missing or contradictory, verify ownership and archive ambiguous files before retrying. Never reconstruct authority from the public receipt.
+Toolkit maintenance coordinates with host operations through a nonblocking lock on the existing `/var/lib` directory. Retry after other operations finish. The installer records verified retirement hashes and the target hashes before replacing individual files atomically. The private marker blocks installed stack operations until verification and record publication succeed. Run `sudo docker-kit doctor --repair` or rerun the curl bootstrap if commands, Python or private modules are broken. Do not delete the marker. Changes outside the accepted hashes require fresh authorization. Check mode refuses to report currency during interruption. If protected evidence is missing or contradictory, verify ownership and archive ambiguous files before retrying. Never reconstruct authority from the public receipt.
 
 After an interrupted update, repair targets the last successful installation. If the interruption occurred during first installation, supply the same original files. Use a trusted bootstrap if installed code may have changed. Review [Engine recovery](engine.md) separately for interrupted package or daemon configuration.
 
 ## Acceptance
 
-On a fresh disposable Debian 13 guest, run `sudo tests/bootstrap-vm.sh --disposable-vm`. It changes installed packages and toolkit files. It uses a local GitHub archive fixture to exercise streamed installation, checkout installation, read-only updates, exact repair, interrupted publication, preservation of edits and removal. It should finish with a successful lifecycle message and no installed toolkit commands.
+On a fresh disposable Debian 13 guest, run `sudo tests/bootstrap-vm.sh --disposable-vm`. It changes installed packages and toolkit files. It uses a local GitHub archive fixture to exercise streamed installation, checkout installation, read-only updates, exact repair, interrupted publication, modified-file decisions, simulated inventory changes and removal. It should finish with a successful lifecycle message and no installed toolkit commands.

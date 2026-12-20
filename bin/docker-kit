@@ -69,13 +69,13 @@ usage() {
     cat <<'HELP'
 Usage:
   ./install.sh [INSTALL OPTIONS]
-  docker-kit install [--tools-only | --with-engine | --engine-only] [ENGINE OPTIONS]
-  ./install.sh --uninstall [--dry-run] [--purge] [--yes]
-  docker-kit update [--check [--json] | --yes]
+  docker-kit install [--tools-only | --with-engine | --engine-only] [--replace-modified] [ENGINE OPTIONS]
+  ./install.sh --uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
+  docker-kit update [--check [--json] | --yes] [--replace-modified]
   docker-kit show [STACK | PATH] [--plain] [--redact] [--expand] [--no-runtime] [--verbose]
   docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json]
-  docker-kit doctor [--check | --json | --repair [--yes]]
-  docker-kit uninstall [--dry-run] [--purge] [--yes]
+  docker-kit doctor [--check | --json | --repair [--yes] [--replace-modified]]
+  docker-kit uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
   docker-kit engine install [ENGINE OPTIONS]
   docker-kit engine doctor
   docker-kit engine network [--dry-run] [--subnet IPv4/CIDR]
@@ -95,6 +95,7 @@ Options:
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --dry-run                      Preview install, repair, or uninstall without changes.
   --check                        Inspect without applying changes.
+  --replace-modified             Authorize replacing or removing listed local implementation edits.
   --json                         Emit machine-readable inspection results.
   --purge                        Also remove the host YAML on uninstall.
   --allow-restart                Approve replacement, restart, or recovery (install/repair).
@@ -148,6 +149,7 @@ install_kit() (
                 [[ $mode == offer ]] || die 'Choose a single installation or removal mode.'
                 mode=$1 ;;
             --yes|--purge) removal+=("$1") ;;
+            --replace-modified) options+=("$1") ;;
             --upstream|--recommended)
                 [[ -z $defaults ]] || die 'Choose either --upstream or --recommended.'
                 defaults=$1
@@ -177,7 +179,7 @@ install_kit() (
         (( ! ${#engine_options[@]} )) || die 'Engine options cannot be combined with --uninstall.'
         if (( dry_run )); then removal+=(--dry-run); fi
         [[ -x /usr/bin/python3 ]] || die 'Removal requires Python 3. Restore the Debian python3 package first.'
-        maintenance uninstall "${removal[@]}"
+        maintenance uninstall "${removal[@]}" "${options[@]}"
         return
     elif (( ${#removal[@]} )); then
         die '--yes and --purge require --uninstall.'
@@ -221,10 +223,8 @@ case $operation in
         else
             library=${source_script%/*}/../lib
         fi
-        module=lint
-        if [[ $operation == show ]]; then module=inspection; fi
-        [[ -f $library/$module.py && -x /usr/bin/python3 ]] || die 'Missing inspection prerequisites. Rerun install.sh.'
-        exec /usr/bin/python3 -I -B "$library/$module.py" "$@" ;;
+        [[ -f $library/$operation.py && -x /usr/bin/python3 ]] || die 'Missing inspection prerequisites. Rerun install.sh.'
+        exec /usr/bin/python3 -I -B "$library/$operation.py" "$@" ;;
     engine)
         shift
         operation=${1:-help}

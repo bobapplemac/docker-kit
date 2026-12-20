@@ -1056,12 +1056,12 @@ def terminal(review, data):
                 lines.append("      Docker Kit Compose Standards · " + ref["title"])
             lines.append("")
     if "runtime" in data:
-        from inspection import runtime_text
+        from projects import runtime_text
         if data["findings"] and lines[-1]:
             lines.append("")
         lines.extend(runtime_text(data, verbose))
     if "readiness" in data:
-        from inspection import readiness_text
+        from projects import readiness_text
         if not lines[-1]:
             lines.pop()
         lines.append(readiness_text(data, verbose))
@@ -1146,7 +1146,7 @@ def source_report(args, *, fragment=False, failure=None):
 
 
 def main():
-    from inspection import inspect_request
+    from projects import inspect_request
     args = arguments()
     data, output = inspect_request(args, source_report, terminal, identifier)
     if args.format == "json":
