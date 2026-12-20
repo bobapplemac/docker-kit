@@ -203,10 +203,20 @@ class Preferences(unittest.TestCase):
         (self.root/"custom.env").write_text("WHY=\n")
         self.cli("show", "--settings", "--env-file", "custom.env", code=1)
 
-    def interact(self, flag, steps, code=0):
+    @unittest.skipUnless(os.environ.get("KIT_NATIVE_TESTS") == "1", "Compose required")
+    def test_optional_health_interaction(self):
+        self.file.write_text(BASE.replace("busybox", "busybox:1.37") + "\n    healthcheck: {disable: true}\n")
+        self.interact("--waive", [("Selection", "1\n"), ("Process supervision", "\n"),
+                                  ("Save changes", "y\n")], stage="--resolved")
+        self.assertIn("HEALTH-01/healthcheck@db", self.local.read_text())
+        self.assertIn("1 waived", self.cli("lint", "--resolved", "-s")[0])
+        self.interact("--unwaive", [("Selection", "1\n"), ("Save changes", "y\n")], stage="--resolved")
+        self.assertIn("Health check explicitly disabled.", self.cli("lint", "--resolved", "-s", code=4)[0])
+
+    def interact(self, flag, steps, code=0, stage="--source"):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
-        proc = subprocess.Popen([KIT, "lint", "--source", flag], cwd=self.root, env=ENV,
+        proc = subprocess.Popen([KIT, "lint", stage, flag], cwd=self.root, env=ENV,
                                 stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         transcript = b""

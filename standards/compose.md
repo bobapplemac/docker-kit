@@ -151,6 +151,8 @@ healthcheck:
   start_period: 30s
 ```
 
+An administrator may waive the optional health-check convention when a check is unnecessary or impractical. A waiver cannot silence an unhealthy container, satisfy a service_healthy dependency or establish missing operational evidence.
+
 These are starting values for an image containing curl. Tune them to the startup time and service cost. Successful one-shot tasks need no ongoing probe.
 
 Related rules · LIFE-01, HEALTH-01

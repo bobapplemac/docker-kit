@@ -83,7 +83,8 @@ for opt in '' --no-waivers; do
     [[ $rc == 5 ]]
     jq -e '.readiness.backup=="blocked" and any(.findings[]; .check=="mount-type" and
            (.blocks|index("backup"))!=null and .disposition==(if $disabled then "active" else "waived" end))
-           and all(.findings[]; .rule!="HEALTH-01" or .disposition=="active")' \
+           and any(.findings[]; .rule=="HEALTH-01" and .check=="healthcheck" and
+               .disposition==(if $disabled then "active" else "waived" end))' \
            --argjson disabled "$([[ -n $opt ]] && echo true || echo false)" "$work/report$opt.json"
 done
 "$kit/docker-kit" lint visible | tee "$work/blocked"

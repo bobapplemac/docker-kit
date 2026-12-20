@@ -464,7 +464,8 @@ def host_report(root, args, source_report, terminal, identifier):
         reports.append(data)
         rt = data.get("runtime", {})
         health = ",".join(rt.get("health", ["?"])).capitalize()
-        if any(row["rule"] == "HEALTH-01" and row["severity"] == "warning" for row in data["findings"]):
+        if any(row["rule"] == "HEALTH-01" and row["severity"] == "warning"
+               and row.get("disposition") != "waived" for row in data["findings"]):
             health += " !"
         drift = drift_text(data)
         warnings = sum(row.get("disposition") != "waived" and row["severity"] == "warning" and row["rule"] not in ("DRIFT-01", "HEALTH-01")

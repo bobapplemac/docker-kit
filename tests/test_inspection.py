@@ -171,6 +171,75 @@ class Selection(unittest.TestCase):
         self.assertEqual(data["readiness"]["backup"], "blocked")
         self.assertEqual(data["runtime"]["differenceCount"], 2)
 
+    def test_optional_health_waivers(self):
+        root = self.stack
+        directory = root/"demo"
+        directory.mkdir()
+        path = directory/"compose.yaml"
+        local = directory/".docker-kit.yaml"
+        self.write(BASE, path)
+        args = argparse.Namespace(file=None, host=True, stage="runtime", format="text", operation=None,
+                                  override=[], profile=[], env_file=None, project=None,
+                                  waive=False, unwaive=False, waivers=False, no_waivers=False,
+                                  redact=True, strict=True, verbose=False, plain=True)
+        labels = {checks.PREFIX + k: v for k, v in {
+            "service": "demo", "project": "demo", "container-number": "1",
+            "project.working_dir": str(directory), "project.config_files": str(path)}.items()}
+        item = dict(Id="a"*64, Name="/demo-demo-1", State={"Status": "running"},
+                    Config=dict(Labels=labels, Image="nginx:1", Hostname="a"*12, Cmd=None, Entrypoint=None), ImageConfig={"Env": []},
+                    HostConfig=dict(NetworkMode="none", RestartPolicy={"Name": "no"}), Mounts=[])
+        spec = {"image": "nginx:1", "network_mode": "none"}
+        full = {"name": "demo", "services": {"demo": spec}}
+
+        def inspect(code, indicator, active=full):
+            with patch.object(native, "inventory", return_value=[item]), patch.object(
+                    native, "resolve", return_value=(full, active, [], False)), patch.object(
+                    checks, "host_profile", return_value="regular"):
+                host, text = inspection.host_report(root, args, lint.source_report, lint.terminal, lint.identifier)
+            data = host["stacks"][0]
+            self.assertEqual((host["exitCode"], data["exitCode"]), (code, code), text)
+            self.assertIn(indicator, text)
+            return data, text
+
+        baseline, _ = inspect(4, "Running !")
+        for selector in ("HEALTH-01", "HEALTH-01@demo", "HEALTH-01/healthcheck", "HEALTH-01/healthcheck@demo"):
+            self.write(f"lint: {{waivers: {{{selector}: true}}}}", local)
+            data, text = inspect(0, "1 waived")
+            self.assertNotIn("Running !", text)
+            self.assertEqual(data["summary"]["warnings"], 0)
+            self.assertEqual(data["summary"]["waived"], 1)
+            self.assertEqual(next(f["waiver"] for f in data["findings"] if f["check"] == "healthcheck")["selector"], selector)
+            for key in ("prerequisites", "readiness", "runtime"):
+                self.assertEqual(data[key], baseline[key])
+        args.no_waivers = True
+        inspect(4, "Running !")
+        args.no_waivers = False
+        self.write(BASE.replace("services:", "x-docker-kit: {lint: {waivers: {HEALTH-01: true}}}\n\nservices:"), path)
+        self.write("lint: {waivers: {HEALTH-01@demo: false}}", local)
+        inspect(4, "Running !")
+        local.unlink()
+        args.verbose = True
+        data, text = inspect(0, "Waived findings")
+        self.assertIn("HEALTH-01/healthcheck@demo", text)
+        incomplete, _ = inspect(3, "Active profile evidence is unavailable.", active=None)
+        self.assertEqual(incomplete["readiness"]["monitor"], "unknown")
+        self.assertEqual(incomplete["summary"]["waived"], 1)
+        self.assertEqual(next(f["waiver"] for f in data["findings"] if f["check"] == "healthcheck")["origin"]["source"], "recipe")
+        item["State"]["Health"] = {"Status": "unhealthy"}
+        inspect(4, "Unhealthy !")
+        item["State"] = {"Status": "exited", "ExitCode": 2}
+        failed, _ = inspect(4, "Failed !")
+        self.assertEqual([(f["check"], f["disposition"]) for f in failed["findings"] if f["rule"] == "HEALTH-01"],
+                         [("state", "active"), ("healthcheck", "waived")])
+        item["State"] = {"Status": "restarting"}
+        self.assertEqual(inspect(4, "Starting")[0]["readiness"]["backup"], "blocked")
+        spec["healthcheck"] = {"disable": True}
+        full["services"]["client"] = {"depends_on": {"demo": {"condition": "service_healthy"}}}
+        required, _ = inspect(1, "dependency-health")
+        self.assertTrue(any(f["check"] == "healthcheck" and f["result"] == "info"
+                            for f in required["findings"]))
+        self.assertTrue(all(f["disposition"] == "active" for f in required["findings"]))
+
     def test_readiness_matrix(self):
         root = self.stack
         directory = root/"demo"

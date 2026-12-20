@@ -2,6 +2,10 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r16 · 2026-12-20
+
+- Allow waivers for missing or disabled optional health checks. Count only active health warnings in the host indicator. Keep runtime failures, dependency requirements and operational evidence independent.
+
 ## r15 · 2026-12-20
 
 - Resolve [stack preferences](standards/settings.md) from host defaults, Compose extensions and optional local YAML. Explain origins with `docker-kit show --settings -v`.

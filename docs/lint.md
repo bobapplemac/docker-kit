@@ -62,6 +62,8 @@ A process without a health signal is **running**. Docker health signals distingu
 
 A successful task named by a `service_completed_successfully` dependency counts as completed and leaves its dependents' health visible. Other services are treated as persistent by default. HEALTH-01 warns about unhealthy services and confirmed absent or disabled checks, accepts inherited image checks and reports unknown image defaults as information. A confirmed missing check required by `service_healthy` is a configuration error. Ordinary health warnings alone do not block operations.
 
+For a process supervised without an optional probe, `HEALTH-01/healthcheck@app: true` in `lint.waivers` acknowledges a missing or explicitly disabled check on service `app`. The host row still says Running. Only active health warnings add the warning marker. Even a rule-wide waiver leaves actual failures, unknown image evidence and required dependency errors visible. Monitoring and readiness use the original evidence. Compare with `docker-kit lint --no-waivers`.
+
 The comparison counts existing replicas against explicit `scale` or `deploy.replicas`. A stopped replica still exists. Without an explicit target, additional replicas may reflect a command-line override and receive an informational finding. Docker cannot reliably recover historical scaling intent. Check the current model and any manual scaling before acting. Unselected profiles need no deployment. Existing containers in those profiles are compared against the all-profile definitions. One-off and unmatched containers remain visible in inventory with partial coverage.
 
 ### Differences and readiness

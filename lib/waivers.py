@@ -45,10 +45,13 @@ def remaining(selected, values):
 def eligible(row):
     # Some conventions also block operations. Their independent evidence and
     # practical consequences must remain visible, even when the warning is waived.
-    return (row["domain"] == "standard" and row["result"] == "deviation" and
-            (row["evidence"] == "source" or row["check"] in
-             ("shared-alias", "external-link", "external-bind", "mount-type", "volumes-from",
-              "networkless", "expectation")))
+    if row["domain"] != "standard" or row["result"] != "deviation":
+        return False
+    if row["rule"] == "HEALTH-01":
+        return row["check"] == "healthcheck"
+    return row["evidence"] == "source" or row["check"] in (
+        "shared-alias", "external-link", "external-bind", "mount-type", "volumes-from",
+        "networkless", "expectation")
 
 
 def matches(row):
@@ -136,6 +139,7 @@ def selection(count):
 
 def explain(selector):
     suggestion = {"NET-04/explicit-protocol": "Intentionally relying on the default TCP protocol.",
+                  "HEALTH-01/healthcheck": "Process supervision is sufficient for this service.",
                   "IMG-01/explicit-tag": "Intentionally using the implicit image tag.",
                   "FMT-05/property-order": "Preserve the authored property order."}.get(
                       selector.split("@")[0], "Keep this deliberate exception to " + selector.split("@")[0] + ".")

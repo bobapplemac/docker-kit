@@ -8,7 +8,7 @@ lint:
     IMG-01@caddy: true
 ```
 
-Use the exact service key. An alias, a hostname and a container name can all differ from that key. The exception affects every matching warning now and later. It never validates the deployment, silences health or drift, authorizes an operation or fixes missing evidence.
+Use the exact service key. An alias, a hostname and a container name can all differ from that key. The exception affects every matching warning now and later. It never validates the deployment, silences health failures or drift, authorizes an operation or fixes missing evidence.
 
 ## Where a preference belongs
 
