@@ -124,7 +124,7 @@ Use `require_mount: true` when the target itself is mounted. For `/mnt/library/m
 
 A canary such as `.online` can be an existing file created with `touch`. Its contents are irrelevant. Use a path without traversal or symlinks. On first preparation, verify the storage before accepting or creating it. An established marker going missing requires investigation and deliberate interactive recovery. Keep the private history across resets. A marker detects absence, not authenticity. Also consider a [read-only native file bind](compose.md#external-data-and-backups) with `create_host_path: false` to protect starts outside Docker Kit.
 
-Explicit external permissions or recursive changes need extra care. Run with writers idle and inspect the exact plan. A storage prerequisite never opts a dataset into backup. External data needs its own protection.
+Explicit external permissions or recursive changes need extra care. Run with writers idle and inspect the exact plan. A storage prerequisite never opts a dataset into backup. Declare [backup coverage](backup.md#shared-resources) on the same directory or file when appropriate. A preserved link or mountpoint expects an existing object of that type. Use `symlink` to specify an actual link target if setup should create a missing link. Set `require_mount` explicitly before materializing contents that depend on an external filesystem. A missing mount must be restored by the administrator.
 
 ## Dedicated accounts
 

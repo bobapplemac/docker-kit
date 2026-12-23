@@ -122,7 +122,7 @@ Related rules · SET-01, SET-03
 
 ## External data and backups
 
-Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns without requesting or recording acknowledgement of that exclusion. Arrange separate protection. Required storage evidence still applies. Explicit inclusion via reviewed symlink targets changes the archive contents. Never infer permission to archive a dataset from a bind declaration. Unclassified nested mounts inside the archive boundary block backup, including same-filesystem binds.
+Prefer a stack-local symlink for external application data. Ordinary archives preserve links and exclude their external targets. A direct external application bind is also supported and remains outside ordinary archive scope. Backup warns and records the excluded path without requiring acknowledgement. Arrange separate protection. Required storage evidence still applies. [Storage policy](backup.md#shared-resources) can select `contents` explicitly for a stack-local link or mount. That includes the entire selected target. Further symlinks and nested mounts remain separate decisions. Never infer permission to archive a dataset from a bind declaration. Classified direct mounts, including file mounts and same-filesystem binds, default to empty placeholders. Omit a placeholder if it could masquerade as a canary. Unknown boundaries block capture. Review significant default decisions before relying on them.
 
 Verify storage identity before startup. A directory can remain after its filesystem disappears. Declare [required mounts and canaries](setup.md#external-storage) for independent verification during preparation, backup, recovery, restore-start and monitoring. Consider an existing canary file on the expected filesystem, mounted alongside the application data.
 
@@ -175,7 +175,7 @@ Related rules · LOG-01
 
 ## Validation and deliberate exceptions
 
-Review source first, then local inputs and native `docker compose config --quiet` in a trusted deployment. After deployment inspect `docker compose ps --all` and verify the application. Preserve the original working definition while investigating differences. A change to intended configuration can affect recoverability even when old containers remain healthy. Resolve or explain exceptions. Acknowledging drift never authorizes unsafe storage. No waiver can establish a missing operational prerequisite.
+Review source first, then local inputs and native `docker compose config --quiet` in a trusted deployment. After deployment inspect `docker compose ps --all` and verify the application. Preserve the original working definition while investigating differences. A change to intended configuration can affect recoverability even when old containers remain healthy. Resolve or explain exceptions. Ordinary configuration drift warns during backup. It never authorizes unsafe storage. No waiver can establish a missing operational prerequisite.
 
 Put optional [stack preferences](settings.md) at the top level under `x-docker-kit`. Use `.docker-kit/config.yaml` beside the primary file for deployment-specific exceptions. Run `docker-kit lint --no-waivers` to review the full set of applicable warnings.
 

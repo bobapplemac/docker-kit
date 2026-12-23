@@ -76,7 +76,7 @@ On the tested Engine 29.10.2 with Compose v5.8.1, an omitted entrypoint inherits
 
 Coverage excludes image filesystem and registry changes, arbitrary engine defaults, deep network settings and other unlisted fields. Shared network namespaces, dynamic port ranges, unavailable image defaults and inactive service environment files can limit comparisons. A clean drift indicator covers the supported fields. A question mark indicates insufficient comparison evidence and a plus sign marks a lower bound. A warning marker beside health is independent of drift. Use the deployment profiles and review differences before deciding whether to reconcile the definition or the deployment.
 
-[Readiness](checks.md) covers inspected prerequisites. Project membership, deployment paths, bind sources, targets and access modes are checked independently. Ordinary configuration differences block unattended backup by default. Only the backup command can accept those differences with explicit approval or `--allow-drift`. Storage and identity failures remain blockers. A checkout or different input selection cannot establish installed readiness. Operations recheck their own inputs, mount identity, capacity, archive safety and approval as applicable.
+[Readiness](checks.md) covers inspected prerequisites. Project membership, deployment paths, bind sources, targets and access modes are checked independently. Ordinary differences produce a warning and a drift record during backup. Review them before relying on an identical future deployment. Storage and identity failures remain blockers. A checkout or different input selection cannot establish installed readiness. Operations recheck their own inputs, mount identity, capacity, archive safety and approval as applicable.
 
 | Readiness | Interpretation |
 |---|---|
@@ -87,6 +87,8 @@ Coverage excludes image filesystem and registry changes, arbitrary engine defaul
 | Not applicable | The selected inputs are outside the installed operation scope. |
 
 For example, a service using another container's network namespace can be healthy while its network comparison is unavailable. This alone leaves backup eligible. A missing source for a required bind still blocks backup. A pure source report omits operational readiness.
+
+`STOR-02/storage-policy` prompts review of significant links and nested mounts with safe default coverage. [Backup setup](backup-restore.md) records deliberate choices. An incomplete restore marker remains actionable even if no Compose filename has been published. Inspect the partial data before considering a retry.
 
 Human reports group findings by purpose, preserving source order within each group. Use compact output to find the first issue and `--verbose` to understand it. The rule ID, line and column refer to the authored file. A clean result means the selected **source** checks completed with no findings. An absent environment, bind source or Docker image is outside source-only scope. Review changes, rerun lint and use native Compose with trusted inputs before deployment. Ordinary lint is read-only. A lint report, success code or waiver cannot authorize backup, restoration, setup, cleanup, monitoring or repair.
 

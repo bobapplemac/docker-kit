@@ -15,7 +15,7 @@ import sys
 
 # Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
 # changes need no update. This detects mismatches, it does not authenticate code.
-REQUIREMENTS = "086979806f5ae56bc61bd9756c996a1b48496d271e05587ff1db635b3cde1160"
+REQUIREMENTS = "4450ffc6a2a4ba777965c951f68518e8e90c6a61edba23f0228ff638e60de4e4"
 PREFIX = "com.docker.compose."
 OPERATIONS = ("backup", "restore", "monitor")
 
@@ -116,7 +116,7 @@ def replicas(spec):
 
 
 def inspect(model, project, root, inventory=None, *, catalog=None, networkless=False,
-            active_model=None, destination=None, phase=None, files=None, storage=None, preferences=None):
+            active_model=None, destination=None, phase=None, files=None, storage=None, preferences=None, layouts=None):
     """Use all-profile definitions and raw inspect records. Never run Docker here."""
     rules = requirements(catalog)
     root = Path(root)
@@ -173,7 +173,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
             record(kind + "-available", state, "Check required path availability and permissions.", service)
             return
         if path.is_relative_to(final) and not resolved.is_relative_to(final):
-            record("external-link", "fail", "Verify the external mount and arrange separate backup coverage.", service)
+            record("external-link", "fail", "Verify external storage and review its archive policy.", service)
 
     def definitions():
         if model.get("name") != project or not project:
@@ -252,13 +252,26 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                         path_check(entry["file"], "input", None)
 
         if phase in (None, "backup"):
-            with open("/proc/self/mountinfo", "rb") as table:
-                for line in table:
-                    point = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), line.split()[4])
-                    if point.startswith(os.fsencode(root) + b"/"):
-                        record("nested-mount", "fail", f"Unclassified nested mount {ascii(os.fsdecode(point))}. "
-                               "Review archive boundaries before backup.")
-            completed.add("nested-mount")
+            import storage as archive_storage
+            try:
+                if preferences is None:
+                    raise filesystem.Incomplete("Missing storage policy.")
+                layout = archive_storage.Layout(root, model, preferences)
+                if layouts is not None:
+                    layouts.append(layout)
+                for path in sorted(layout.review):
+                    record("storage-policy", "fail", "Review default backup policy for "
+                           + ascii(archive_storage.relative(path, root)) + " with docker-backup setup.")
+                completed.update(("nested-mount", "storage-policy"))
+            except (FileNotFoundError, NotADirectoryError):
+                # A known missing bind already fails its own mandatory check.
+                missing = any(r["check"] == "bind-available" and r["status"] == "fail" for r in rows)
+                record("nested-mount", "unknown" if missing else "fail",
+                       "Required storage is missing. Review binds, links and mount points.")
+            except (filesystem.Incomplete, OSError):
+                record("nested-mount", "unknown", "Cannot confirm archive boundaries. Verify storage access.")
+            except ValueError:
+                record("nested-mount", "fail", "Check required resource types, mount identities and backup policy.")
         completed.update(("external-bind", "volumes-from", "mount-type", "input-location",
                           "input-available", "bind-location", "bind-available", "host-resource",
                           "external-link", "shared-alias", "networkless"))
@@ -275,6 +288,10 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
             service = labels.get(PREFIX + "service")
             if container["State"]["Status"] not in ("running", "exited", "created"):
                 record("runtime-state", "fail", "Resolve the unsupported container state before backup.", service)
+            if (container["State"]["Status"] == "running"
+                    and (labels.get(PREFIX+"oneoff", "").lower() == "true" or container.get("HostConfig", {}).get("AutoRemove"))
+                    and (preferences is None or preferences.values.get("backup",{}).get("mode") != "hot")):
+                record("runtime-state", "fail", "Wait for transient or auto-remove containers before cold backup.", service)
             if not canonical(labels, final, files):
                 record("runtime-path", "fail", "Container deployment path differs from the canonical compose.yaml.", service)
             declared = model["services"].get(service)
@@ -388,29 +405,11 @@ def main():
         jobs = sorted({name for spec in model["services"].values()
                        for name, dependency in spec.get("depends_on", {}).items()
                        if dependency.get("condition") == "service_completed_successfully"})
-        data = dict(stack=project, services=counts, optional=optional, dir=directory, files=files, jobs=jobs)
+        sources = {key: {field:(value if field == "image" else {}) for field,value in spec.items()
+                         if field in ("image","build")} for key,spec in model["services"].items()}
+        data = dict(stack=project, services=counts, optional=optional, dir=directory, files=files, jobs=jobs,
+                    definitions=sources)
         Path(args[0]).write_text(json.dumps(data) + "\n")
-    if phase == "backup" and len(args) == 2:
-        import runtime
-        inventory = options["inventory"]
-        native.attach_images(inventory)
-        active = json.loads(Path(args[1]).read_bytes())
-        report = runtime.evaluate(model, active, inventory)
-        if "preferences" in options:
-            import disclosure
-            disclosure.protect_runtime(report, options["preferences"].private_fields)
-        changes = [r for r in report["differences"] if r["material"]]
-        limitations = sorted({r["comparison"] for r in report["differences"] if r["check"] == "coverage"})
-        if limitations:
-            print("Limited drift comparison:", ", ".join(limitations),
-                  "· Review docker-kit lint --for backup --verbose.", file=sys.stderr)
-        for change in changes:
-            target = change.get("container") or change["service"]
-            print("DRIFT-01", target, change["message"], file=sys.stderr)
-            if change["expected"] is not None:
-                print("  Expected", ascii(change["expected"]), "· Running", ascii(change["observed"]), file=sys.stderr)
-        if changes:
-            return 5
     return 0
 
 

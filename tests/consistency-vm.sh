@@ -3,7 +3,7 @@
 # File:        tests/consistency-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Description: Verify input selection, drift consent and archive scope on Debian.
+# Description: Verify input selection, advisory drift and archive scope on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -13,7 +13,7 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 kit=$PWD/bin
 stack=/opt/override-proof
 [[ ! -e $stack && ! -L $stack ]]
-work=$(mktemp -d)
+work=$(mktemp -d -p /mnt)
 mkdir -p "$stack/state" "$stack/other" "$work/data" "$work/archive"
 mount --bind "$work/data" "$work/data"
 trap 'umount "$work/data" || :; printf "Fixture: %s\n" "$work"' EXIT
@@ -45,7 +45,9 @@ services:
 networks:
   shared: {external: true, name: docker-internal}
 YAML
-backup=("$kit/docker-backup" override-proof --destination "$work/archive" --require-mount "$work/data")
+python3 -IB "$kit/../tests/vault.py" --disposable-vm "$work/archive" "$stack"
+printf 'directories:\n  "app:/external": {require_mount: true}\n' >>.docker-kit/config.yaml
+backup=("$kit/docker-backup" override-proof --target test)
 reject() {
     if "$@" </dev/null; then echo "Expected refusal" >&2; exit 1; fi
 }
@@ -58,33 +60,35 @@ jq -e '.readiness.backup == "ready" and any(.findings[]; .check=="external-bind"
     .scope.files==["compose.yaml","compose.override.yml"]' "$work/before.json"
 "$kit/docker-monitor" status > "$work/status" || :
 grep -F 'UP override-proof/app' "$work/status"
-"${backup[@]}" --dry-run | tee "$work/plan"
-grep -F "excluded from backup" "$work/plan"
+# Pre-existing drift warns. Missing mounts, changed bind identities and size remain mandatory.
+"${backup[@]}" --dry-run 2>&1 | tee "$work/plan"
+grep -F "excluded" "$work/plan"
 sed -i 's/unless-stopped/always/' compose.override.yml
-reject "${backup[@]}"
-printf -v cmd '%q ' "${backup[@]}"
-if printf 'n\n' | script -qec "$cmd" /dev/null >"$work/declined"; then exit 1; fi
-grep -F 'Proceed despite configuration drift?' "$work/declined"
+"${backup[@]}" --dry-run </dev/null 2>&1 | grep -F 'Configuration drift'
 sed -i 's@\./state:/state@./other:/state@' compose.override.yml
-reject "${backup[@]}" --allow-drift
+reject "${backup[@]}"
 sed -i 's@\./other:/state@./state:/state@' compose.override.yml
 umount "$work/data"
-reject "${backup[@]}" --allow-drift
+reject "${backup[@]}"
 mount --bind "$work/data" "$work/data"
-reject "${backup[@]}" --allow-drift --max-size 1
+reject "${backup[@]}" --max-size 1
 [[ $(started) == "$before" ]]
-printf 'y\n' | script -qec "$cmd" /dev/null
+"${backup[@]}" </dev/null
 [[ $(docker compose ps -q app) == "$id" && $(started) != "$before" ]]
-"${backup[@]}" --allow-drift
-archive=$(find "$work/archive" -name '*.tar.gz' | sort | tail -1)
+points=("$work/archive/stacks/override-proof/"*.json)
+[[ ${#points[@]} == 1 ]]
+jq -e '.compose.drift and .compose.files==["compose.yaml","compose.override.yml"]' "${points[0]}"
+archive=${points[0]%.json}.tar.gz
 tar -tzf "$archive" > "$work/list"
 grep -Fx 'override-proof/state/inside' "$work/list"
 if grep -F 'unique-external' "$work/list"; then exit 1; fi
 docker compose down
 cd "$work"
 mv "$stack" original
-"$kit/docker-restore" "$archive" --require-mount "$work/data"
+"$kit/docker-restore" "${points[0]}" --offline --yes
 cd "$stack"
+[[ -z $(docker compose ps -aq) && -e state/inside ]]
+docker compose up -d --pull never --no-build
 docker inspect "$(docker compose ps -q app)" | jq -e --arg path "$work/data" '
     .[0] | .HostConfig.RestartPolicy.Name == "always" and .Config.Hostname == "example-app" and
     (.Config.Env | index("MODE=local") != null) and any(.Mounts[]; .Source == $path and (.RW|not)) and

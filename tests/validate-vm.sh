@@ -86,10 +86,11 @@ COMPOSE
 inspect --resolved "$work/external.yaml" --project "${stack##*/}"
 jq -e 'any(.findings[]; .check == "external-bind") and
     any(.findings[]; .rule == "NET-02" and .target.service == "probe")' "$work/report" >/dev/null
+python3 -IB tests/vault.py --disposable-vm "$work/archive" "$stack"
 printf 'FIXTURE=local\n' > "$work/outside.env"
 sed -i "/image: busybox/a\    env_file: $work/outside.env" "$stack/compose.yaml"
-if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
+if "$backup" "${stack##*/}" --target test --dry-run > "$work/backup" 2>&1; then exit 1; fi
+grep -F "Service environment file must be a reviewed local path." "$work/backup"
 cp -- "$work/compose.yaml" "$stack/compose.yaml"
 
 docker pull "$image" >/dev/null
@@ -108,8 +109,8 @@ mkdir "$stack/data"
 sed -i 's|./data:/data|./other:/data|' "$stack/compose.yaml"
 inspect --runtime "${stack##*/}"
 jq -e 'any(.findings[]; .check == "runtime-bind")' "$work/report" >/dev/null
-if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
+if "$backup" "${stack##*/}" --target test --dry-run > "$work/backup" 2>&1; then exit 1; fi
+grep -F "Mandatory backup evidence failed." "$work/backup"
 
 docker create --name kit-validate-legacy \
     --label com.docker.compose.project=kit-validator-test \
@@ -149,6 +150,6 @@ volumes:
 COMPOSE
 inspect --runtime "${stack##*/}"
 jq -e 'any(.findings[]; .check == "mount-type" and .target.service == "probe")' "$work/report" >/dev/null
-if "$backup" "${stack##*/}" --dry-run > "$work/backup" 2>&1; then exit 1; fi
-grep -Eq "Cannot (establish|verify) Compose" "$work/backup"
+if "$backup" "${stack##*/}" --target test --dry-run > "$work/backup" 2>&1; then exit 1; fi
+grep -F "Mandatory backup evidence failed." "$work/backup"
 printf '%s\n' 'Compose checkout, host inventory, drift and backup validation passed.'

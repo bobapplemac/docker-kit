@@ -168,7 +168,7 @@ class Selection(unittest.TestCase):
         self.assertIn("Expected   always", text)
         self.assertIn("Observed   no", text)
         self.assertIn("ghp_", text + json.dumps(data))  # Undeclared image tag, no guessing.
-        self.assertEqual(data["readiness"]["backup"], "blocked")
+        self.assertIn(data["readiness"]["backup"], ("ready", "ready_with_limitations"))
         self.assertEqual(data["runtime"]["differenceCount"], 2)
 
     def test_optional_health_waivers(self):
@@ -302,11 +302,14 @@ class Selection(unittest.TestCase):
         self.write(BASE.replace("nginx:1", "nginx"), path)
         run("ready_with_limitations", 4)
         spec["restart"] = "always"
-        mixed, text = run("blocked", 5)
+        mixed, text = run("ready_with_limitations", 4)
         self.assertTrue(mixed["limitations"])
         self.assertEqual(text.count("Restart policy differs."), 1)
         self.assertLess(text.index("Standards"), text.index("Configuration drift"))
-        self.assertIn("✗ Blocked (1 blocker)", text)
+        self.assertNotIn("✗ Blocked", text)
+        item["State"]["Status"] = "paused"
+        run("blocked", 5)
+        item["State"]["Status"] = "running"
         self.assertEqual(mixed["summary"]["warnings"], 2)
         del spec["restart"]
         item["ImageConfig"] = {"Cmd": ["private"]}

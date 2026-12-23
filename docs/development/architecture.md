@@ -2,7 +2,7 @@
 
 Docker Kit serves persistent infrastructure on Debian 13 with a local rootful Engine. Repository-specific builds and transient CI resources fall outside the [Compose conventions](../../standards/compose.md). Operators own the host, storage and application lifecycle. A configured stack must remain usable with native Docker Compose after the toolkit is removed.
 
-Keep public commands in [bin](../../bin) and orchestration in Bash. Use packaged Debian tools and isolated system Python for structured evidence, archive safety and managed publication. The [private modules](../../lib) ship with the commands. Copying an executable alone can omit its dependencies. Keep the [portable standards](../../standards/README.md) independently useful without installed code.
+Keep public commands in [bin](../../bin) with lightweight Bash dispatch and existing shell utilities. Use packaged Debian tools and isolated system Python for structured evidence, archive safety and managed publication. The [private modules](../../lib) ship with the commands. Copying an executable alone can omit its dependencies. Keep the [portable standards](../../standards/README.md) independently useful without installed code.
 
 ## Evidence flow
 
@@ -35,9 +35,17 @@ Use the installed dispatcher for a single privileged reinspection when needed. T
 
 Keep separate commands where failures demand different recovery.
 
-- [Backup and restore](../backup-restore.md) share deployment assumptions. Backup owns archive traversal, capacity and cold recovery. A bind describes a dependency and grants no permission to archive an external dataset. Compare identities again before resuming each original container. Restore validates an archive into staging, projects paths onto the intended destination and repeats checks after publication before startup.
+- [Backup and restore](../backup-restore.md) run through isolated system Python. A bind describes a dependency. Its presence alone cannot authorize external inclusion. Keep inspection, restoration and service startup separate.
 - [Cleanup](../cleanup.md) owns protection of resources, preview, consent and rechecking deletion candidates. A candidate can become referenced between enumeration and deletion.
 - [Monitoring](../monitor.md) owns service expectations, cache freshness and notification state. Publish state only after successful writes. Compare equivalent platform identities across local images, registry indexes and image configurations. Operators decide when to upgrade.
+
+## Backup boundaries
+
+- `backup_policy.py` extends the same typed, layered settings used by setup. `backup_setup.py` edits individual reviewed values. `backup_run.py` and `storage.py` capture current inputs, runtime and mount identities. A guard failure latches across recovery. Defer handled signals while an Engine lifecycle call settles and recheck immediately before resuming each stopped original.
+- `stack_archive.py` inventories explicitly, creates a single gzip tar root and verifies its member sequence. `images.py` checks each Docker save archive by immutable identity and rejects tag side effects. `distribution.py` separates destination eligibility from one shared capture. Publish mandatory images before downtime and the stack manifest after recovery and verification.
+- `repository.py` manages local locks and ownership evidence. `receiver.py` is the same bounded filesystem protocol locally and over OpenSSH. Keep transfer data on stdin and paths relative to inspected directories. The two host-local Linux abstract socket locks allow verification and backup to overlap. A per-pair publication signal distinguishes an active transfer from abandoned partial data.
+- `manifests.py` validates the [portable formats](../../standards/backup.md#portable-repository). `maintenance.py` derives retention and reachability from fresh inventory. Protect the surviving points and compare prior evidence again at deletion. A verification update may preserve intervening notes and protection. Never silently accept changed immutable fields.
+- `restore.py` reopens selected inputs after consent. `restore_tree.py` pre-reads and verifies the archive, then streams again through pinned destinations with guarded file creation and withheld deployment files. `restore_images.py` reviews tag conflicts before image loading. Keep the incomplete marker until publication finishes. `backup_status.py` and `backup_monitor.py` provide observations only. Loss of those records cannot grant write authority.
 
 ## Host and distribution
 

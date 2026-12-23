@@ -4,7 +4,6 @@
 # Description: Bounded calls to the local Docker CLI.
 # SPDX-License-Identifier: 0BSD
 """Bounded calls to the local Docker CLI. Never forward native output directly."""
-import hashlib
 import sys
 import json
 import os
@@ -18,6 +17,7 @@ import tempfile
 import time
 
 
+RESTORE_MARKER = ".docker-kit/restore-incomplete.json"
 BASES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 OVERRIDES = ("compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml",
              "docker-compose.override.yml")
@@ -45,7 +45,17 @@ def conventional(root, names):
     return found
 
 
+def incomplete(root):
+    try:
+        (root/RESTORE_MARKER).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def operational_files(root):
+    if incomplete(root):
+        unavailable("Incomplete restoration. Review withheld inputs and storage before use.")
     bases, overrides = conventional(root, BASES), conventional(root, OVERRIDES)
     if bases != [root/"compose.yaml"] or len(overrides) > 1:
         unavailable("Use one compose.yaml and at most one conventional override.")
@@ -117,7 +127,7 @@ def run(args, *, cwd="/", network=False, variables=None):
     return bytes(output), bytes(errors)
 
 
-def inventory(project=None):
+def inventory(project=None, *, defaults=True):
     filters = ["--filter", "label=com.docker.compose.project=" + project] if project else []
     ids = run(["container", "ls", "--all", "--no-trunc", *filters, "--format", "{{.ID}}"],
               network=True)[0].splitlines()
@@ -129,7 +139,8 @@ def inventory(project=None):
     if (not isinstance(rows, list) or len(rows) != len(ids) or
             {row["Id"].encode() for row in rows} != set(ids)):
         raise Failure("inventory", "Container inventory changed during inspection.")
-    attach_images(rows)
+    if defaults:
+        attach_images(rows)
     return rows
 
 
@@ -355,7 +366,7 @@ def resolve(reviews, args):
     return full, active, notices, inputs[env] is not None
 
 
-def operation(action, base, work, destination=None):
+def operation(action, base, work):
     """Use the same source and control checks, without running any standards rules."""
     from argparse import Namespace
     import lint
@@ -366,58 +377,22 @@ def operation(action, base, work, destination=None):
         review.raw = read_local(path)
         review.root = review.parse(review.raw.decode("utf-8-sig"))
         reviews.append(review)
-    command, inputs, _, _ = prepare(reviews, Namespace(file=files[0], env_file=None), destination)
+    command, inputs, _, _ = prepare(reviews, Namespace(file=files[0], env_file=None))
     if action == "images":
         out, err = run(command + ["--profile", "*", "config", "--no-env-resolution", "--images"], cwd=base)
         if err or not out.strip():
             unavailable("Cannot protect every image. Check Compose warnings.")
         sys.stdout.buffer.write(out)
         return
-    # Fingerprint logical input names and bytes across prompts, shutdown and staging.
-    digest = hashlib.sha256()
-    for path, raw in sorted(inputs.items()):
-        digest.update(os.fsencode(path.relative_to(base)) + b"\0")
-        digest.update(hashlib.sha256(raw).digest() if raw is not None else bytes(32))
-    if action in ("backup", "verify", "stage", "published", "start"):
-        import config
-        import localfiles
-        localfiles.private_directory(base)
-        for path in (base/localfiles.LOCAL, config.HOST):
-            raw = localfiles.read(path)
-            digest.update(hashlib.sha256(raw).digest() if raw is not None else bytes(32))
-    signature = work/"inputs.sha256"
-    if action in ("verify", "start", "published"):
-        if signature.read_bytes() != digest.digest():
-            unavailable("Compose inputs changed. Review the project and retry.")
-        if action in ("verify", "start"):
-            import filesystem
-            current = filesystem.operational_storage(base, json.loads((work/"compose.json").read_bytes()))
-            if json.dumps(current) != (work/"storage.json").read_text():
-                unavailable("Declared storage identity changed. Review before resuming.")
-        if action == "start":
-            with tempfile.TemporaryDirectory() as home:
-                env = dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home)
-                launch = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *command,
-                          "up", "--pull", "never", "--no-build", "--wait", "--wait-timeout", "120"]
-                subprocess.run(launch, check=True, cwd=base, env=env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        if action == "verify":
-            return
-    else:
-        signature.write_bytes(digest.digest())
-
+    if action != "monitor":
+        unavailable("Unsupported native operation.")
     full, missing = render(base, command, ["*"], definitions=True)
-    verify_paths(full, inputs, base, destination)
-    active, active_missing = render(base, command, [], definitions=action == "stage")
+    verify_paths(full, inputs, base)
+    active, active_missing = render(base, command, [])
     if missing or active_missing:
         unavailable("Resolve unset deployment variables before proceeding.")
-    if action == "backup":
-        expand_profiles(full, active, base, command)
-    if action == "monitor":
-        (work/"definitions.json").write_text(json.dumps(full))
-    (work/"compose.json").write_text(json.dumps(active if action == "monitor" else full))
-    (work/"active.json").write_text(json.dumps(active))
+    (work/"definitions.json").write_text(json.dumps(full))
+    (work/"compose.json").write_text(json.dumps(active))
     if files != operational_files(base) or any(read_local(path, True) != raw for path, raw in inputs.items()):
         unavailable("Compose inputs changed during resolution.")
 

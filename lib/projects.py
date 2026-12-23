@@ -56,6 +56,8 @@ def select(args):
     value = args.file
     if not value:
         path = None if args.host else choose(Path.cwd(), args)
+        if path is None and not args.host and native.incomplete(Path.cwd()):
+            path = Path.cwd()/"compose.yaml"
         if path is None:
             if args.host or (args.stage != "source" and not
                              (args.project or args.override or args.env_file or args.operation)):
@@ -144,9 +146,6 @@ def readiness_text(data, verbose):
         for row in data["findings"]:
             if op in row.get("blocks", ()) and row.get("disposition") == "waived":
                 lines.append("      " + (row["target"].get("service") or "Stack") + " · " + row["message"])
-    if (data["readiness"]["backup"] == "blocked" and
-            any(d["material"] for d in data.get("runtime", {}).get("differences", []))):
-        lines.append("    Review drift before backup. --allow-drift covers DRIFT-01 only, never safety checks.")
     if verbose:
         lines.append("    Each operation rechecks prerequisites and its own safety limits before acting.")
     return "\n".join(lines)
@@ -169,9 +168,8 @@ def deployed(review, data, full, active, inventory):
     data["limitations"] = []
     for diff in result["differences"]:
         stage = "runtime" if inventory is not None else "native"
-        blocks = ["backup"] if installed and diff["material"] else []
         note(data, diff["check"], diff["message"], service=diff["service"], stage=stage,
-             rule=review.runtime_evidence(diff), required=blocks,
+             rule=review.runtime_evidence(diff),
              result={"warning": "deviation", "info": "info", "error": "invalid"}[diff["severity"]])
         row = data["findings"][-1]
         row.update(expected=diff["expected"], observed=diff["observed"])
@@ -192,9 +190,7 @@ def deployed(review, data, full, active, inventory):
     result["changes"] = sorted(set(result["changes"]).union(row["check"] for row in safety))
     result["differenceCount"] = len(material) + len(safety)
     data["runtime"] = result
-    if installed and material:
-        data["readiness"]["backup"] = "blocked"
-    elif installed and data["limitations"] and data["readiness"]["backup"] == "ready":
+    if installed and data["limitations"] and data["readiness"]["backup"] == "ready":
         data["readiness"]["backup"] = "ready_with_limitations"
 
 
@@ -334,6 +330,12 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
     for row in facts:
         if row["status"] == "pass" or row["stage"] == "runtime" and selected is None:
             continue
+        # In a portable recipe absent deployment paths are ordinary. Preserve
+        # raw evidence, but report boundary uncertainty only for an installation.
+        if row["status"] == "unknown" and (row["check"] == "storage-policy"
+                or row["check"] == "nested-mount" and (not installed or any(
+                    r["check"] == "bind-available" and r["status"] == "fail" for r in facts))):
+            continue
         result = "unknown" if row["status"] == "unknown" else "deviation"
         note(data, row["check"], row["message"], stage=row["stage"], rule=row["rule"],
              service=service_key(row["service"]) if row["service"] else None,
@@ -408,6 +410,23 @@ def stack_report(review, data, root, path, source_report, terminal, identifier,
                  inventory=None, inventory_error=False):
     args = review.args
     reviews = [review]
+    try:
+        incomplete = native.incomplete(path.parent)
+    except OSError:
+        incomplete = False  # source and settings inspection report access failures separately
+    if incomplete:
+        if not present(path):
+            data["findings"] = [row for row in data["findings"] if row["check"] != "read"]
+        data["coverage"]["native"] = "blocked"
+        data["readiness"] = dict.fromkeys(OPERATIONS, "blocked")
+        data["limitations"] = []
+        note(data,"restore-incomplete","Incomplete restoration. Review .docker-kit/restore-incomplete.json before use.",
+             stage="operation",result="deviation",required=OPERATIONS,
+             action="Do not deploy. Inspect partial data, original filenames, storage and images.")
+        summarize(data,args)
+        if data["exitCode"] in (0,4):
+            data["exitCode"] = 3
+        return data, terminal(review,data)
     if root and path.parent.parent == root:
         data["scope"]["stage"] = "installed"
         if (review.project and review.project != "<withheld>" and review.project != path.parent.name
@@ -494,9 +513,9 @@ def host_report(root, args, source_report, terminal, identifier):
             if folder.is_symlink() or not folder.is_dir():
                 continue
             try:
-                if not any(present(folder/n) for n in BASES):
+                if not any(present(folder/n) for n in BASES) and not native.incomplete(folder):
                     continue
-                path = choose(folder, args)
+                path = choose(folder, args) or folder/"compose.yaml"
                 if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", folder.name):
                     raise ValueError
                 if len(projects) >= 128:
@@ -526,7 +545,7 @@ def host_report(root, args, source_report, terminal, identifier):
     if args.no_waivers:
         lines.insert(3, "  Saved waivers disabled for this inspection.")
     for project, path in projects.items():
-        exclusion = settings.discovery(path, args.stage == "source")
+        exclusion = None if native.incomplete(path.parent) else settings.discovery(path, args.stage == "source")
         if exclusion:
             members = [disclosure.MASK if args.redact else identifier(c["Name"].lstrip("/"))
                        for c in inventory or []

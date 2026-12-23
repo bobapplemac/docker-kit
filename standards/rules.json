@@ -532,6 +532,12 @@
       "severity": "warning",
       "required_by": []
     },
+    "storage-policy": {
+      "rule": "STOR-02",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
     "nested-mount": {
       "rule": "STOR-02",
       "stage": "resolved",
@@ -590,6 +596,7 @@
   },
   "subcheckSections": {
     "FMT-01/filename": "compose.md#project-identity-and-layout",
+    "STOR-02/storage-policy": "compose.md#external-data-and-backups",
     "STOR-02/nested-mount": "compose.md#external-data-and-backups",
     "HEALTH-01/dependency-health": "compose.md#initialization-and-dependencies",
     "FMT-05/line-ending": "compose.md#file-organization-and-comments",

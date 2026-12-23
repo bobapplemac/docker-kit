@@ -103,11 +103,16 @@ def collect(base, model, rows, catalogs, warn):
         warn("No deployed containers. Backing up the stack files without current image evidence.")
         previous, source = history(base, catalogs)
         if previous:
-            result = copy.deepcopy(previous)
-            for service in result["services"].values():
-                for row in service["replicas"]:
-                    row["source"] = source
-                    row.setdefault("observed", result.get("observed", result.get("started")))
+            result["images"] = copy.deepcopy(previous["images"])
+            for name, service in previous["services"].items():
+                if not service["replicas"]:
+                    continue
+                current_service = result["services"].setdefault(name, dict(
+                    image=None, build=False, historical_only=True, replicas=[]))
+                for recorded in service["replicas"]:
+                    row = dict(recorded, source=source)
+                    row.setdefault("observed", previous.get("observed", previous.get("started")))
+                    current_service["replicas"].append(row)
             warn(f"Using historical image evidence from {source}. Verify service identity before deployment.")
     for name, service in result["services"].items():
         if len({row["image_id"] for row in service["replicas"]}) > 1:
@@ -122,6 +127,7 @@ def inspect_archive(source, ident, system):
     records = {}
     blobs = {}
     configs = {}
+    descriptors = {}
     with gzip.GzipFile(fileobj=reader, mode="rb") as plain:
         with tarfile.open(fileobj=plain, mode="r:", stream=True) as tar:
             for member in tar:
@@ -145,6 +151,8 @@ def inspect_archive(source, ident, system):
                     if raw.startswith(b"{"):
                         try:
                             config = fs.decode(raw)
+                            if isinstance(config, dict) and config.get("schemaVersion") == 2:
+                                descriptors[path] = config
                             if isinstance(config, dict) and "architecture" in config and "os" in config:
                                 configs[path] = "/".join(str(config.get(k)) for k in ("os", "architecture", "variant")
                                                          if config.get(k))
@@ -165,11 +173,27 @@ def inspect_archive(source, ident, system):
         require(not manifest.get("RepoTags") and not records.get("repositories") and
                 not {"io.containerd.image.name", "org.opencontainers.image.ref.name"}.intersection(annotations),
                 "Image archive could change local tags. Review manually.")
-        require(meta.IMAGE_ID.fullmatch(target) and blobs["blobs/sha256/"+target[7:]] == descriptor["size"]
-                and (target == ident or manifest["Config"] == expected)
-                and configs[manifest["Config"]] == system
-                and all(path in blobs for path in manifest["Layers"]),
-                "Image identity or platform mismatch.")
+        def linked(item):
+            digest = item["digest"]
+            require(meta.IMAGE_ID.fullmatch(digest), "Invalid image descriptor.")
+            name = "blobs/sha256/"+digest[7:]
+            require(blobs[name] == item["size"], "Image descriptor length mismatch.")
+            return name
+
+        def matches(item, depth=0):
+            # Docker save can retain a whole registry index even when only one
+            # platform and its attestation are local. Follow only included blobs.
+            if depth > 4 or "blobs/sha256/"+item["digest"][7:] not in descriptors:
+                return False
+            record = descriptors[linked(item)]
+            if "manifests" in record:
+                return any(matches(child, depth+1) for child in record["manifests"])
+            return (linked(record["config"]) == manifest["Config"] and
+                    [linked(layer) for layer in record["layers"]] == manifest["Layers"])
+
+        require((target == ident or manifest["Config"] == expected)
+                and configs[manifest["Config"]] == system and matches(descriptor),
+                "Image identity, OCI descriptor or platform mismatch.")
     except (KeyError, TypeError, AttributeError, IndexError, ValueError) as error:
         if isinstance(error, Refusal):
             raise

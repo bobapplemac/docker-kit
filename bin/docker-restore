@@ -3,7 +3,7 @@
 # File:        bin/docker-restore
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Description: Safely stage and restore a local Docker Compose stack archive.
+# Description: Restore one verified recovery point without deploying it.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -30,305 +30,31 @@ case ${1:-} in
         printf '%s · Docker Kit %s\n' 'docker-restore' "$revision"
         if [[ $1 == --version ]]; then exit 0; fi
         printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
-        ;;
+        cat <<'HELP'
+Usage: docker-restore MANIFEST.json [DESTINATION] [--local] [--map ./resource=/path ...]
+                      [--offline | --no-images] [--replace-tags] [--allow-metadata-loss]
+                      [--dry-run [--verify]] [-y|--yes]
+       docker-restore list [STACK] [--images] [--target NAME ...] [--json]
+
+Use a local manifest or SSH-ALIAS:/absolute/path.json. Restore into a NEW
+directory. Choose --local to materialize included datasets inside it, or
+map them to new paths or verified empty dedicated mounts. No automatic start.
+--offline prevents registry pulls. --no-images skips Docker completely.
+--yes accepts the plan and isolates tag conflicts unless --replace-tags
+is also supplied. --allow-metadata-loss permits limited filesystem support.
+A checksum proves integrity only. Restore trusted sources and review setup.
+HELP
+        exit 0 ;;
 esac
 
-unset DOCKER_CONTEXT DOCKER_HOST
-
-die() { printf 'docker-restore: %s\n' "$*" >&2; exit 1; }
-docker_local() { timeout "$1" docker --host unix:///var/run/docker.sock "${@:2}"; }
-
-usage() {
-    cat <<'HELP'
-Usage: docker-restore ARCHIVE.tar.gz [--no-start] [--require-mount PATH]... [--dry-run]
-       docker-restore ARCHIVE.tar.gz --list
-
-Restore into a new STACK directory under the configured root (default /opt). Supply only trusted Compose projects.
-By default start with existing local images. No automatic pulls or builds.
-Use --no-start to restore files for manual inspection or migration.
-Use --require-mount for each filesystem that must be mounted before start.
-HELP
-}
-
-archive=''
-no_start=0
-dry=0
-list=0
-declare -a mounts=()
-while (( $# )); do
-    case $1 in
-        -h|--help) usage; exit ;;
-        --no-start) no_start=1 ;;
-        --dry-run) dry=1 ;;
-        --list) list=1 ;;
-        --require-mount)
-            [[ $# -ge 2 && $2 == /* ]] || die '--require-mount requires an absolute path.'
-            mounts+=("$2"); shift ;;
-        -*) die "Unknown option: $1" ;;
-        *) [[ -z $archive ]] || die 'Supply exactly one archive.'; archive=$1 ;;
-    esac
-    shift
-done
-[[ -n $archive && -f $archive && ! -L $archive ]] || die 'Supply a regular tar.gz archive. See --help.'
-(( EUID == 0 )) || die 'Run as root.'
-command -v python3 >/dev/null || die 'Install the prerequisite: python3.'
+unset DOCKER_CONTEXT DOCKER_HOST TAR_OPTIONS GZIP PIGZ
 bindir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 lib=$bindir/../lib
 if [[ $bindir == /usr/local/bin ]]; then
     lib=/usr/local/lib/docker-kit
     exec {kit_lock}</var/lib
-    flock -sn "$kit_lock" || die 'Docker Kit maintenance is in progress.'
+    flock -sn "$kit_lock" || { echo 'Docker Kit maintenance in progress.' >&2; exit 4; }
     [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] ||
-        die 'Incomplete toolkit installation. Repair with the installer.'
+        { echo 'Incomplete toolkit installation. Run docker-kit doctor --repair.' >&2; exit 5; }
 fi
-stack_root=$(/usr/bin/python3 -I -B "$lib/config.py" root) || exit 1
-if (( list )); then
-    (( ! dry && ! no_start && ${#mounts[@]} == 0 )) || die 'Use --list by itself.'
-    work=$(mktemp -d)
-else
-    [[ -d $stack_root ]] || die 'Restore requires a real stack root.'
-    exec {lock_fd}<"$stack_root"
-    flock -xn "$lock_fd" || die 'Another Docker Kit backup or restore is running.'
-    work=$(mktemp -d -- "$stack_root"/.docker-kit-restore.XXXXXXXX)
-fi
-trap 'rm -rf -- "$work"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-
-# Hash and read a private snapshot, so the input cannot change between checks.
-cp --reflink=auto -- "$archive" "$work/archive" || die 'Could not stage the archive.'
-if [[ -e $archive.sha256 || -L $archive.sha256 ]]; then
-    [[ -f $archive.sha256 && ! -L $archive.sha256 ]] || die 'Expected a regular checksum file.'
-    IFS= read -r -n 64 expected < "$archive.sha256" || die 'Could not read the checksum.'
-    [[ $expected =~ ^[[:xdigit:]]{64}$ ]] || die 'Invalid SHA-256 checksum.'
-    digest=$(sha256sum < "$work/archive")
-    [[ ${digest%% *} == "${expected,,}" ]] || die 'SHA-256 mismatch.'
-else
-    printf '%s\n' 'docker-restore: No SHA-256 sidecar found.' >&2
-fi
-
-mkdir -- "$work/tree"
-# Parse and extract with the same reader. A link can be a terminal entry only.
-python3 -I - "$work" "$list" "$stack_root" <<'PY'
-import decimal
-import gzip
-import json
-import os
-from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
-import tarfile
-
-work = Path(sys.argv[1])
-listing = sys.argv[2] == "1"
-stack_root = sys.argv[3]
-tree = work / "tree"
-
-
-def check_text(value):
-    if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise ValueError("empty or invalid archive path or link target")
-
-
-def components(value):
-    check_text(value)
-    result = tuple(value.split("/"))
-    if any(part in ("", ".", "..") for part in result):
-        raise ValueError(f"unsafe archive path: {value!r}")
-    return result
-
-
-def apply_metadata(path, entry):
-    os.chown(path, entry.uid, entry.gid, follow_symlinks=False)
-    if not entry.issym():
-        os.chmod(path, entry.mode)
-        for key, value in entry.pax_headers.items():
-            if key.startswith("SCHILY.xattr.user."):
-                os.setxattr(path, key.removeprefix("SCHILY.xattr."), os.fsencode(value))
-        for acl_kind in ("access", "default"):
-            acl = entry.pax_headers.get(f"SCHILY.acl.{acl_kind}")
-            if acl is None:
-                continue
-            # GNU tar may append a numeric qualifier to named ACL entries.
-            lines = []
-            for field in re.split("[,\n]", acl):
-                if not field.strip():
-                    continue
-                parts = field.strip().split(":")
-                if len(parts) == 4 and parts[3].isdigit():
-                    parts = [parts[0], parts[3], parts[2]]
-                lines.append(":".join(parts))
-            flags = ["-d"] if acl_kind == "default" else []
-            subprocess.run(
-                ["setfacl", "-n", *flags, "--set-file=-", "--", path],
-                input="\n".join(lines) + "\n", text=True, check=True,
-                stderr=subprocess.DEVNULL,
-            )
-    timestamp = decimal.Decimal(str(entry.pax_headers.get("mtime", entry.mtime)))
-    accessed = decimal.Decimal(str(entry.pax_headers.get("atime", timestamp)))
-    os.utime(path, ns=(int(accessed * 10**9), int(timestamp * 10**9)), follow_symlinks=False)
-
-
-def unpack():
-    seen = {}
-    directories = []
-    stack = None
-    with gzip.open(work / "archive", "rb") as compressed:
-        with tarfile.open(fileobj=compressed, mode="r|", ignore_zeros=False) as data:
-            for entry in data:
-                parts = components(entry.name)
-                if stack is None:
-                    if len(parts) != 1 or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[0]) or not entry.isdir():
-                        raise ValueError("expected one stack root directory")
-                    stack = parts[0]
-                    if not listing and os.path.lexists(f"{stack_root}/{stack}"):
-                        raise ValueError(f"restore destination already exists: {stack_root}/{stack}")
-                elif len(parts) == 1 or parts[0] != stack or seen.get(parts[:-1]) != tarfile.DIRTYPE:
-                    raise ValueError(f"entry lacks a real parent directory in the stack: {entry.name!r}")
-                if parts in seen:
-                    raise ValueError(f"duplicate archive entry: {entry.name!r}")
-                if entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE):
-                    raise ValueError(f"unsupported archive entry: {entry.name!r}")
-                if entry.sparse is not None or entry.size < 0 or (not entry.isfile() and entry.size != 0):
-                    raise ValueError(f"unsupported archive entry size: {entry.name!r}")
-                if not (0 <= entry.uid < 2**32 - 1 and 0 <= entry.gid < 2**32 - 1):
-                    raise ValueError(f"invalid numeric ownership: {entry.name!r}")
-                if not entry.isdir() and entry.mode & 0o6000:
-                    raise ValueError(f"setuid and setgid files are unsupported: {entry.name!r}")
-
-                target = tree.joinpath(*parts)
-                if entry.issym():
-                    check_text(entry.linkname)
-                if entry.islnk():
-                    link = components(entry.linkname)
-                    if seen.get(link) not in (tarfile.REGTYPE, tarfile.AREGTYPE):
-                        raise ValueError(f"hard link must target an earlier regular file in the stack: {entry.name!r}")
-                seen[parts] = entry.type
-                if listing:
-                    print(json.dumps(entry.name))
-                    continue
-                if entry.isdir():
-                    target.mkdir(mode=0o700)
-                    directories.append((target, entry))
-                elif entry.issym():
-                    target.symlink_to(entry.linkname)
-                    apply_metadata(target, entry)
-                elif entry.islnk():
-                    os.link(tree.joinpath(*link), target, follow_symlinks=False)
-                else:
-                    with target.open("xb") as output:
-                        shutil.copyfileobj(data.extractfile(entry), output)
-                    apply_metadata(target, entry)
-
-        # Read through the gzip trailer to verify integrity.
-        while compressed.read(1024 * 1024):
-            pass
-    if stack is None or seen.get((stack, "compose.yaml")) not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.LNKTYPE):
-        raise ValueError("expected a regular compose.yaml at the stack root")
-    for path, entry in reversed(directories):
-        apply_metadata(path, entry)
-    (work / "stack").write_text(stack, encoding="ascii")
-
-
-try:
-    unpack()
-except (OSError, EOFError, ValueError, OverflowError, decimal.InvalidOperation,
-        tarfile.TarError, subprocess.SubprocessError) as error:
-    sys.exit(f"docker-restore: Archive validation or extraction failed: {error}")
-PY
-
-(( ! list )) || exit 0
-stack=$(cat "$work/stack")
-source=$work/tree/$stack
-destination=$stack_root/$stack
-[[ ! -e $destination && ! -L $destination ]] || die "Restore destination already exists: $destination"
-for command in docker jq; do
-    command -v "$command" >/dev/null || die "Install the prerequisite: $command."
-done
-
-compose_inputs() {
-    timeout -k 5 240 /usr/bin/python3 -I -B "$lib/native.py" "$1" "$2" "$work" "$destination" ||
-        die "Cannot complete Compose $1. Check the project and its inputs before starting."
-}
-compose_inputs stage "$source"
-check_project() {
-    timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" "$1" "$stack" "$2" \
-        "$work/compose.json" "$destination" "${profile:-regular}" ||
-        die 'Compose prerequisites failed. Review the project, storage and available paths.'
-}
-check_project restore-stage "$source"
-
-check_mounts() {
-    local mount
-    : > "$work/mounts.current"
-    for mount in "${mounts[@]}"; do
-        timeout -k 2 10 mountpoint -q -- "$mount" || die "Required mount is unavailable: $mount"
-        timeout 10 findmnt -M "$mount" -nro ID,MAJ:MIN,FSROOT,TARGET >> "$work/mounts.current" ||
-            die 'Cannot identify required mount.'
-    done
-    if [[ -f $work/mounts ]]; then
-        cmp -s "$work/mounts.current" "$work/mounts" || die 'Required mount identity changed before startup.'
-    else
-        mv "$work/mounts.current" "$work/mounts"
-    fi
-}
-
-if (( ! no_start )); then
-    check_mounts
-    profile=$(/usr/bin/python3 -I -B "$lib/checks.py" profile) || die 'Cannot verify host profile.'
-    check_project restore-start "$source"
-    # Check even dangling links that are not referenced by the model.
-    find "$source" -type l -print0 > "$work/links"
-    timeout -k 2 30 /usr/bin/python3 -I -B "$lib/checks.py" links "$work/links" "$source" "$destination" ||
-        die 'Unresolved links. Restore with --no-start to review or repoint paths.'
-
-    check_runtime() {
-        local security existing network service image
-        security=$(docker_local 30 info --format '{{json .SecurityOptions}}') || die 'The local Docker Engine is unavailable.'
-        jq -e 'all(.[]; contains("rootless") | not)' <<< "$security" >/dev/null || die 'A rootful Docker Engine is required.'
-        existing=$(docker_local 30 container ls --all --filter "label=com.docker.compose.project=$stack" --format '{{.ID}}') ||
-            die 'Cannot check for existing project containers.'
-        [[ -z $existing ]] || die 'Containers with this Compose project name already exist.'
-        jq -j '.networks[]? | select(.external == true) | .name, "\u0000"' "$work/compose.json" > "$work/networks"
-        while IFS= read -r -d '' network; do
-            docker_local 30 network inspect -- "$network" >/dev/null 2>&1 || die 'A required external network is missing.'
-        done < "$work/networks"
-
-        # Review the images that will actually start, with the usual active profiles.
-        jq -e '.services | type == "object" and length > 0' "$work/active.json" >/dev/null ||
-            die 'No active services. Restore with --no-start to review profiles.'
-        jq -c '.services[]' "$work/active.json" > "$work/services"
-        while IFS= read -r service; do
-            printf '%s\n' "$service" > "$work/service.json"
-            image=$(jq -er '.image | strings | select(length > 0)' <<< "$service") ||
-                die 'Each active service needs a local image reference. Restore with --no-start to prepare images.'
-            docker_local 30 image inspect -- "$image" > "$work/image.json" 2>/dev/null ||
-                die 'An active service image is unavailable locally. Restore with --no-start to prepare images.'
-            jq -e --slurpfile service "$work/service.json" '
-                all(.[0].Config.Volumes // {} | keys[];
-                    . as $target | any($service[0].volumes[]?; .target == $target))
-            ' "$work/image.json" >/dev/null || die 'An image declares an uncovered volume. Add an explicit bind or tmpfs.'
-        done < "$work/services"
-    }
-    check_runtime
-fi
-
-printf 'Restore %s into %s\n' "$stack" "$destination"
-if (( no_start )); then printf '%s\n' 'Leave the project stopped.'; else printf '%s\n' 'Start with local images and wait for Compose readiness.'; fi
-(( ! dry )) || exit 0
-
-if ! mv -nT -- "$source" "$destination" || [[ -e $source ]]; then
-    die "Could not publish $destination without overwriting."
-fi
-if (( ! no_start )); then
-    # Re-render under the real project directory, including absolute paths.
-    compose_inputs published "$destination"
-    check_project restore-start "$destination"
-    check_runtime
-    check_mounts
-    compose_inputs start "$destination"
-fi
-printf 'Restore complete: %s\n' "$destination"
+exec /usr/bin/python3 -I -B "$lib/restore.py" "$@"

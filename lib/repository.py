@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: 0BSD
 """Share the exact same receiver on a local filesystem and over native SSH."""
 from contextlib import contextmanager, ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 import shlex
 import socket
 import subprocess
+import sys
 import uuid
 
 import backup_policy as policy
@@ -40,6 +42,20 @@ def lock(operation):
             except OSError as error:
                 raise Busy(f"Docker Kit {key} lock unavailable. Check active operations.") from error
         yield
+
+
+@contextmanager
+def publishing(destination, name, *, observe=False):
+    """Distinguish an active archive/manifest publication window from an abandoned half pair."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            sock.bind("\0docker-kit.pair." + key(destination.key, name))
+        except OSError as error:
+            if not observe or error.errno != errno.EADDRINUSE:
+                raise
+            yield True
+        else:
+            yield False
 
 
 def key(*items):
@@ -193,17 +209,25 @@ class Repository:
 
     def publish(self, name, path, archive):
         with path.open("rb") as src:
-            self.request("publish", src=src, name=name,
+            return self.request("publish", src=src, name=name,
                          transfer={k: archive[k] for k in ("size", "sha256")})
 
-    def edit(self, name, data, previous=None):
-        self.request("edit", name=name, data=data, previous=previous)
+    def edit(self, name, data, previous=None, *, proofs=None):
+        self.request("edit", name=name, data=data, previous=previous, proofs=proofs or {})
+
+    def commit_pair(self, name, data, stamp, proofs=None):
+        require(stamp and stamp[-1] == data["archive"]["size"], "Receiver did not confirm archive publication.")
+        self.request("edit", name=name+".json", data=data, previous=None, publication=stamp, proofs=proofs or {})
+
+    def checked(self, pair, verification):
+        self.request("checked", name=pair.name+".json", previous=pair.previous,
+                     before=pair.data, stamp=pair.stamp, verification=verification)
 
     def verify(self, name, stamp):
         return self.request("verify", name=name, stamp=stamp)
 
-    def remove(self, name, previous, stamp):
-        self.request("remove", name=name, previous=previous, stamp=stamp)
+    def remove(self, name, previous, stamp, **guards):
+        self.request("remove", name=name, previous=previous, stamp=stamp, **guards)
 
 
 @contextmanager
@@ -226,6 +250,11 @@ class Stage:
         self.spec = spec
         self.root = Path(spec["path"])
         self.required = spec.get("require_mount")
+        self.shared = None
+        require(len(self.root.parts) >= 3 and self.root.parts[1] not in
+                ("root", "etc", "sys", "dev", "run", "proc", "usr", "bin", "sbin", "boot", "lib", "lib64")
+                and not self.root.is_relative_to("/var/lib/docker-kit")
+                and not self.root.is_relative_to("/var/lib/docker"), "Choose dedicated local staging storage.")
         self.record = STATE/"staging"/(key(str(self.root))+".json")
         self.before = self.inspect()
         self.fd = None
@@ -241,8 +270,7 @@ class Stage:
             return
         name = receipt["name"]
         require(fs.TEMP.fullmatch(name), "Review staging ownership.")
-        if name not in os.listdir(root):
-            return
+        require(name in os.listdir(root), "Recorded staging directory missing. Review its location and receipt.")
         with fs.descend(root, [name], secure=True) as fd:
             require(fs.identity(fd) == receipt["identity"], "Staging replaced. Review prior work manually.")
             names = set(os.listdir(fd))
@@ -255,6 +283,8 @@ class Stage:
 
     @contextmanager
     def use(self):
+        if self.shared:
+            self.shared.request("preflight", probe=False)
         with fs.provision(self.root, self.before) as root:
             actual = fs.facts(root, self.root, self.required)
             self.before = actual
@@ -264,19 +294,31 @@ class Stage:
             with fs.descend(root, [name], secure=True) as fd:
                 receipt = dict(name=name, identity=fs.identity(fd))
                 self.fd = fd
+                self.receipt = receipt
                 self.path = Path(f"/proc/self/fd/{fd}")
                 self.base = actual["identity"]
                 try:
                     save(self.record, receipt)
                     yield self
                 finally:
-                    self.check()
-                    self.cleanup(root, receipt)
-                    self.fd = None
-                    self.record.unlink(missing_ok=True)
+                    prior = sys.exception()
+                    try:
+                        self.check()
+                        self.cleanup(root, receipt)
+                        self.record.unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        if not prior:
+                            raise
+                        print("WARN  Staging cleanup incomplete. Inspect storage before retrying.", file=sys.stderr)
+                    finally:
+                        self.fd = None
 
     def check(self):
+        if self.shared:
+            self.shared.request("preflight", probe=False)
         facts = self.inspect()
-        require(facts["identity"] == self.base and fs.mount_id(self.fd) == self.base[0],
+        require(facts["identity"] == self.base and fs.mount_id(self.fd) == self.base[0]
+                and os.readlink(self.path) == str(self.root/self.receipt["name"])
+                and fs.identity(self.fd) == self.receipt["identity"],
                 "Staging changed. Inspect storage before retrying.")
         return facts

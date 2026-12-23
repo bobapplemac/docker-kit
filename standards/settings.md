@@ -20,9 +20,9 @@ Read down the table from highest priority to lowest. Only applicable, explicit c
 | Local | `.docker-kit/config.yaml` at the stack root | This installation |
 | Recipe | Top-level `x-docker-kit` | A deliberate choice shared by clones |
 | Host | `defaults` in `/etc/docker-kit.yaml` | Starting preferences for stacks on this host |
-| Built-in | `ignore: false` and an empty waiver mapping | Ordinary discovery and enforcement |
+| Built-in | `ignore: false` and an empty waiver mapping | Ordinary discovery and enforcement. See [backup defaults](backup.md#settings) for enrollment, coverage and maintenance. |
 
-The three YAML locations take exactly the same properties. Keep host-only `stack_root` and `monitor` at the host root. Keep the local file sparse. Missing, empty and comment-only files are normal. Exclude `.docker-kit/` and `.env` from Git and protect them alongside the application data. Ordinary stack backups include both. The private directory contains operator settings in `config.yaml` and separate machine progress in `state.json` when needed. Use `.env` for deployment variables. Keep generated state and history out of these settings.
+The three YAML locations take exactly the same properties. Keep host-only `stack_root` and monitoring service settings at the host root. Inheritable `monitor.backup` belongs inside the preference layer. Keep the local file sparse. Missing, empty and comment-only files are normal. Exclude `.docker-kit/` and `.env` from Git and protect them alongside the application data. Ordinary stack backups include both. The private directory contains operator settings in `config.yaml` and separate machine progress in `state.json` when needed. Use `.env` for deployment variables. Keep generated state and history out of these settings.
 
 This host example sets a default for the exact service key `caddy`.
 
@@ -47,7 +47,7 @@ x-docker-kit:
       NET-04@caddy: "Use the default TCP protocol"
 ```
 
-Do not put Docker Kit configuration on a service, in labels or in additional sidecars. There is one evolving schema without a version field. Use `ignore` and `lint.waivers` as described here. The [preparation schema](setup.md) defines `environment`, `accounts`, `directories` and `files`. The [backup contract](../docs/backup-restore.md) defines `backup` and `monitor.backup` in the same layers. Unknown settings are errors. Review diagnostics before migrating renamed settings.
+Do not put Docker Kit configuration on a service, in labels or in additional sidecars. There is one evolving schema without a version field. Use `ignore` and `lint.waivers` as described here. The [preparation schema](setup.md) defines `environment`, `accounts`, `directories` and `files`. The [backup policy](backup.md) defines `backup` and `monitor.backup` in the same layers. Unknown settings are errors. Review diagnostics before migrating renamed settings.
 
 ## Inheritance before matching
 
@@ -111,7 +111,7 @@ Malformed selectors and unknown rules or subchecks produce unsuppressible warnin
 
 Only strings can interpolate. For instance `IMG-01@caddy: "${RATIONALE:-Keep upstream defaults}"` accepts the selected deployment value or uses a default. Keys and selectors are literal. Host waiver explanations are literal. Setup supports deployment expressions in string defaults and applicable resource attributes across all three layers. Write `ignore: false`, never `ignore: "false"` or an expression. A string resolving to the text `false` remains an explanation. Empty or whitespace-only explanations are invalid.
 
-Set `ignore: true` to exclude a trusted stack from automatic host inspection, aggregate readiness and automatic monitoring discovery. It stays visible as ignored inventory. Explicit inspection, preview and backup still work, including when run from that directory. Ignoring never authorizes cleanup. A waiver of a storage convention can coexist with a backup refusal. Check the actual operation's prerequisites.
+Set `ignore: true` to exclude a trusted stack from automatic host inspection, aggregate readiness, automatic backup selection and automatic monitoring discovery. It stays visible as ignored inventory. Explicit inspection, preview and backup still work, including when run from that directory. Ignoring never authorizes cleanup. A waiver of a storage convention can coexist with a backup refusal. Check the actual operation's prerequisites.
 
 ## Inspect before changing
 

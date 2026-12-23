@@ -3,7 +3,7 @@
 # File:        tests/backup-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Description: Verify cold backup, staged restore, and recovery on Debian.
+# Description: Verify complete portable backups, retention and deliberate restores on Debian.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -17,19 +17,13 @@ fi
 kit=$PWD
 stack=/opt/docker-kit-backup-proof
 image=docker-kit-backup-proof:local
-docker_wrapper=/usr/local/bin/docker
-tar_wrapper=/usr/local/bin/tar
-[[ ! -e $stack && ! -L $stack && ! -e $docker_wrapper && ! -L $docker_wrapper &&
-   ! -e $tar_wrapper && ! -L $tar_wrapper ]]
+[[ ! -e $stack && ! -L $stack ]]
 if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
 network_id=$(docker network inspect -f '{{.Id}}' docker-internal)
-work=$(mktemp -d)
-trap 'rm -f -- "$docker_wrapper" "$tar_wrapper"; printf "Fixture directory: %s\n" "$work"' EXIT
-host=$(hostname -s)
-default_dir=/var/backups/docker/${stack##*/}
-legacy_dir=/var/backups/docker/$host/${stack##*/}
-[[ ! -e $default_dir && ! -L $default_dir && ! -e $legacy_dir && ! -L $legacy_dir ]]
-backup() { "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/archives" "$@"; }
+work=$(mktemp -d -p /mnt)
+name=${stack##*/}
+trap 'echo "Disposable fixtures: $work"' EXIT
+backup() { "$kit/bin/docker-backup" "$name" "$@"; }
 restore() { "$kit/bin/docker-restore" "$@"; }
 compose() { docker compose --project-directory "$stack" -f "$stack/compose.yaml" "$@"; }
 reject() {
@@ -62,7 +56,7 @@ services:
     image: docker-kit-backup-proof:local
     command: ["/bin/busybox", "sleep", "86400"]
     stop_grace_period: 1s
-    profiles: [manual]
+    profiles: [manual, manual-alt]
     network_mode: "none"
 networks:
   docker-internal:
@@ -95,261 +89,129 @@ docker stop "$stopped_replica" >/dev/null
 compose --profile manual stop idle
 [[ $(state "$app") == running && $(state "$idle") == exited && $(state "$stopped_replica") == exited ]]
 
-backup --dry-run --require-mount /
-[[ -z $(inventory) && $(state "$app") == running ]]
-reject backup --dry-run --require-mount "$work/external"
-reject "$kit/bin/docker-backup" "${stack##*/}" --destination "$stack/output" --dry-run
-reject "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/external/output" --symlinks include --include-root "$work/external" --dry-run
-ln -s "$work/missing" "$stack/broken"
-reject backup --symlinks include --include-root "$work/external"
-rm -- "$stack/broken"
-ln -s .. "$stack/data/cycle"
-reject backup --symlinks include --include-root "$work/external"
-rm -- "$stack/data/cycle"
-[[ $(state "$app") == running && -z $(inventory) ]]
 
-"$kit/bin/docker-backup" "${stack##*/}" --destination "$legacy_dir"
-legacy_archive=$(find "$legacy_dir" -type f -name '*.tar.gz')
-legacy_listing=$(ls -A -- "$legacy_dir")
-legacy_sums=$(sha256sum -- "$legacy_archive" "$legacy_archive.sha256")
-"$kit/bin/docker-backup" "${stack##*/}" --dry-run > "$work/default-plan"
-grep -Fq "Destination: $default_dir/${host}_${stack##*/}_" "$work/default-plan"
-[[ ! -e $default_dir && $(state "$app") == running ]]
-"$kit/bin/docker-backup" "${stack##*/}"
-preserved=$(find "$default_dir" -maxdepth 1 -type f -name '*.tar.gz')
-[[ ${preserved##*/} == "${host}_${stack##*/}_"*.tar.gz ]]
-[[ $(stat -c %a "$preserved") == 600 && $(stat -c %a "$preserved.sha256") == 600 ]]
-(cd "$default_dir" && sha256sum --check -- "$(basename "$preserved").sha256")
-[[ $(ls -A -- "$legacy_dir") == "$legacy_listing" &&
-   $(sha256sum -- "$legacy_archive" "$legacy_archive.sha256") == "$legacy_sums" ]]
-tar -tzf "$preserved" > "$work/tar-list"
-grep -Fxq "${stack##*/}/settings.yml" "$work/tar-list"
-if grep -Fq '/external/nested/value' "$work/tar-list"; then exit 1; fi
-restore --list "$preserved" > "$work/restore-list"
-grep -Fxq "\"${stack##*/}/settings.yml\"" "$work/restore-list"
-
-backup --symlinks include --include-root "$work/external"
-included=$(find "$work/archives" -type f -name '*.tar.gz' ! -samefile "$preserved")
-tar -tzf "$included" > "$work/tar-list"
-grep -Fxq "${stack##*/}/external/nested/value" "$work/tar-list"
-[[ $(state "$app") == running && $(state "$idle") == exited ]]
+python3 -IB tests/vault.py --disposable-vm "$work/archives"
+mkdir -p "$stack"/{.docker-kit,.git}
+printf "COMPOSE_PROFILES=manual\n" > "$stack/.env"
+cat > "$stack/.docker-kit/config.yaml" <<EOF
+directories:
+  ./external: {symlink: "$work/external", backup: symlink}
+backup:
+  targets: [fixture]
+  tags: [daily, nightly]
+  staging: {path: "$work/stage"}
+  destinations:
+    fixture: {path: "$work/archives"}
+    missing: {path: "$work/missing"}
+EOF
+printf 'state preserved\n' >"$stack/.docker-kit/fixture"
+printf 'history\n' >"$stack/.git/sentinel"
+printf 'logs\n' >"$stack/app.log"
 before=$(inventory)
-
-# File-size limit causes a real tar/gzip write failure after both Docker calls.
-dd if=/dev/urandom of="$stack/data/large" bs=1M count=2 status=none
-if (ulimit -f 128; backup) > "$work/tar-failure.log" 2>&1; then
-    printf '%s\n' 'Expected a tar write failure.' >&2
-    exit 1
-fi
-grep -Fq 'Tar failed' "$work/tar-failure.log"
-grep -Fq 'Resuming 1 previously running container' "$work/tar-failure.log"
-[[ $(state "$app") == running && $(state "$idle") == exited && $(state "$stopped_replica") == exited &&
-   $(inventory) == "$before" ]]
-rm -- "$stack/data/large"
-
-# Fail only the recovery call, while using the real Docker Engine for the stop.
-cat > "$docker_wrapper" <<'WRAPPER'
-#!/usr/bin/env bash
-if [[ $* == '--host unix:///var/run/docker.sock container start '* ]]; then
-    exit 47
-fi
-exec /usr/bin/docker "$@"
-WRAPPER
-chmod +x "$docker_wrapper"
-if backup > "$work/restart-failure.log" 2>&1; then
-    rm -- "$docker_wrapper"
-    printf '%s\n' 'Expected a restart failure.' >&2
-    exit 1
-fi
-rm -- "$docker_wrapper"
-grep -Fq 'Restart failed' "$work/restart-failure.log"
-[[ $(state "$app") == exited && $(state "$idle") == exited && $(inventory) == "$before" ]]
-docker start "$app" >/dev/null
-
-# Signal the backup while its real stack is stopped and tar is waiting.
-cat > "$tar_wrapper" <<WRAPPER
-#!/usr/bin/env bash
-if [[ \$* == *' -czf '* ]]; then
-    touch "$work/tar-ready"
-    for attempt in {1..100}; do
-        [[ ! -e "$work/tar-release" ]] || break
-        sleep 0.1
-    done
-fi
-exec /usr/bin/tar "\$@"
-WRAPPER
-chmod +x "$tar_wrapper"
-"$kit/bin/docker-backup" "${stack##*/}" --destination "$work/archives" > "$work/signal.log" 2>&1 &
-backup_pid=$!
-for _ in {1..100}; do
-    [[ ! -e $work/tar-ready ]] || break
-    sleep 0.1
+(cd "$stack"; reject "$kit/bin/docker-backup")
+backup --dry-run
+reject backup --target unknown
+reject backup --target missing
+[[ $(inventory) == "$before" && $(state "$app") == running && ! -e $work/stage ]]
+points="$work/archives/stacks/$name"
+# The portable basename has one-second precision. Even on a very fast guest,
+# an independent capture must not land on the previous point's timestamp.
+next_point() {
+    if [[ -e $points/$name-$(date -u +%Y%m%d-%H%M%SZ).json ]]; then sleep 1; fi
+}
+backup --protect --note 'Before update'
+kept=("$points"/*.json)
+[[ ${#kept[@]} == 1 ]]
+file=${kept[0]}
+archive=${file%.json}.tar.gz
+jq -e --arg id "$image_id" '
+    .protected and .note=="Before update" and .compose.profiles==["manual"] and
+    .storage["./external"].backup=="symlink" and .images[$id].archived and
+    (.services.app.replicas|length)==2 and (.services.idle.replicas[0].state=="exited")
+' "$file"
+[[ $(stat -c %a "$archive") == 600 && $(stat -c %a "$file") == 600 ]]
+[[ $(sha256sum < "$archive" | cut -d' ' -f1) == "$(jq -r .archive.sha256 "$file")" ]]
+tar -tzf "$archive" >"$work/list"
+for member in settings.yml .git/sentinel .env .docker-kit/fixture .docker-kit/config.yaml app.log; do
+    grep -Fx "$name/$member" "$work/list"
 done
-[[ -e $work/tar-ready && $(state "$app") == exited ]]
-reject backup --dry-run
-kill -TERM "$backup_pid"
-touch "$work/tar-release"
-status=0
-wait "$backup_pid" || status=$?
-rm -- "$tar_wrapper"
-[[ $status == 143 && $(state "$app") == running && $(state "$idle") == exited && $(inventory) == "$before" ]]
+if grep -q /external/nested/value "$work/list"; then exit 1; fi
+[[ $(state "$app") == running && $(state "$idle") == exited && $(state "$stopped_replica") == exited ]]
+echo 'PASS protected manifest, original running IDs, profile, replicas and complete local contents'
 
-# Lose a required mount after stop or during tar. Count attempts, even if
-# Docker would refuse a start. The symlink target is outside the archive.
-export fixture_dir=$work
+# A cold write failure with real pigz must resume only the originally running set.
+before=$(inventory)
+dd if=/dev/urandom of="$stack/data/random" bs=1M count=2 status=none
+next_point
+if (ulimit -f 128; backup) >"$work/failed" 2>&1; then exit 1; fi
+grep 'Compression failed' "$work/failed"
+grep 'Original running set verified' "$work/failed"
+[[ $(inventory) == "$before" && $(state "$app") == running && $(state "$idle") == exited &&
+   $(state "$stopped_replica") == exited && -z $(ls -A "$work/stage") ]]
+unlink "$stack/data/random"
+echo 'PASS forced compression failure, no publication, guarded recovery and empty staging'
+
+sed -i 's/backup: symlink/backup: contents/; /tags:/a\  mode: hot' "$stack/.docker-kit/config.yaml"
+before=$(docker inspect -f '{{.State.StartedAt}}' "$app")
+next_point
+backup
+[[ $before == "$(docker inspect -f '{{.State.StartedAt}}' "$app")" ]]
+records=("$points"/*.json)
+included=${records[1]}
+jq -e '.mode=="hot" and .storage["./external"].backup=="contents"' "$included"
+tar -tzf "${included%.json}.tar.gz" | grep -Fx "$name/external/nested/value"
 docker stop "$app" >/dev/null
-mkdir "$work/backing"
-cp -a "$work/external/." "$work/backing/"
-printf 'underlying\n' > "$work/external/nested/value"
-rm -- "$work/external/.started"
-cat > "$docker_wrapper" <<'WRAPPER'
-#!/usr/bin/env bash
-set -eu
-case $* in
-    '--host unix:///var/run/docker.sock container start '*)
-        echo start >> "$fixture_dir/attempts" ;;
-    '--host unix:///var/run/docker.sock container stop '*)
-        /usr/bin/docker "$@"
-        if [[ $loss == stop || $loss == waived ]]; then umount "$fixture_dir/external"; fi
-        exit 0 ;;
-esac
-exec /usr/bin/docker "$@"
-WRAPPER
-cat > "$tar_wrapper" <<'WRAPPER'
-#!/usr/bin/env bash
-set -eu
-if [[ $* == *' -czf '* ]]; then
-    case $loss in
-        remount) mount --bind "$fixture_dir/backing" "$fixture_dir/external" ;;
-        signal) umount "$fixture_dir/external"; kill -TERM "$PPID" ;;
-    esac
-fi
-exec /usr/bin/tar "$@"
-WRAPPER
-chmod +x "$docker_wrapper" "$tar_wrapper"
-export loss
-for loss in stop waived remount signal; do
-    if [[ $loss == waived ]]; then
-        # An actual waiver must not change recovery.
-        printf '\nx-docker-kit: {lint: {waivers: {STOR-03: "Fixture"}}}\n' >> "$stack/compose.yaml"
-    fi
-    mount --bind "$work/backing" "$work/external"
-    [[ $work/external -ef $work/backing ]]
-    docker start "$app" >/dev/null
-    : > "$work/attempts"
-    status=0
-    backup --require-mount "$work/external" > "$work/loss-$loss.log" 2>&1 || status=$?
-    if [[ $loss == signal ]]; then [[ $status == 143 ]]; else [[ $status == 1 ]]; fi
-    grep -Fq 'Restart failed or unsafe' "$work/loss-$loss.log"
-    grep -Fq "$app" "$work/loss-$loss.log"
-    [[ ! -s $work/attempts && $(inventory) == "$before" ]]
-    [[ $(state "$app") == exited && $(state "$idle") == exited && $(state "$stopped_replica") == exited ]]
-    if [[ $loss == remount ]]; then
-        grep -Fq 'Storage changed' "$work/loss-$loss.log"
-        umount "$work/external"
-        umount "$work/external"
-    fi
-    [[ ! -e $work/external/.started && $(cat "$work/external/nested/value") == underlying ]]
-    if [[ $loss == waived ]]; then cp "$work/source.yml" "$stack/compose.yaml"; fi
-    mount --bind "$work/backing" "$work/external"
-    [[ $work/external -ef $work/backing ]]
-    docker start "$app" >/dev/null
-    [[ $(docker exec "$app" /bin/busybox cat /external/nested/value) == 'external data' ]]
-    docker stop "$app" >/dev/null
-    umount "$work/external"
-done
-rm -- "$docker_wrapper" "$tar_wrapper"
-printf 'external data\n' > "$work/external/nested/value"
-docker start "$app" >/dev/null
-
-reject restore --no-start "$preserved"
-compose --profile manual stop app
-backup --destination "$work/stopped"
+next_point
+backup --cold
 [[ $(state "$app") == exited && $(state "$idle") == exited && $(state "$stopped_replica") == exited ]]
 compose --profile manual down
-mv -- "$stack" "$work/original"
+next_point
+backup
+records=("$points"/*.json)
+[[ ${#records[@]} == 4 ]]
+jq -e '.services.app.replicas[0].source=="manifest"' "${records[3]}"
+"$kit/bin/docker-backup" verify "$name" --target fixture
+"$kit/bin/docker-backup" list "$name" --target fixture --images --json |
+    jq -e '.destinations[0].records[0].reference_count==4'
+"$kit/bin/docker-restore" list "$name" --target fixture --json |
+    jq -e '.destinations[0].records|length==4'
+echo 'PASS unchanged hot IDs, cold override of hot, stopped set, historical image and inventory'
 
-# These archives exercise traversal, unsafe parents, duplicates, unsupported
-# special files, invalid Compose, wrong project identity, and bad checksums.
-python3 - "$work" "${stack##*/}" <<'PY'
-import io
-from pathlib import Path
-import sys
-import tarfile
-
-work, stack = Path(sys.argv[1]), sys.argv[2]
-description = {
-    "absolute": ("/opt/docker-kit-restore-escape", tarfile.REGTYPE, "", b"escape"),
-    "traversal": (f"{stack}/../docker-kit-restore-escape", tarfile.REGTYPE, "", b"escape"),
-    "link-parent": (f"{stack}/link", tarfile.SYMTYPE, str(work), b""),
-    "hardlink": (f"{stack}/hard", tarfile.LNKTYPE, "/etc/shadow", b""),
-    "duplicate": (f"{stack}/compose.yaml", tarfile.REGTYPE, "", b"duplicate"),
-    "fifo": (f"{stack}/fifo", tarfile.FIFOTYPE, "", b""),
-    "invalid-compose": (None, None, "", b"services: [\n"),
-    "wrong-project": (None, None, "", b"name: wrong-name\nservices:\n  app:\n    image: fixture\n"),
-}
-for case, (path, kind, link, content) in description.items():
-    with tarfile.open(work / f"{case}.tar.gz", "w:gz") as archive:
-        root = tarfile.TarInfo(stack)
-        root.type = tarfile.DIRTYPE
-        root.mode = 0o755
-        archive.addfile(root)
-        compose = tarfile.TarInfo(f"{stack}/compose.yaml")
-        yaml = (work / "source.yml").read_bytes() if path else content
-        compose.size = len(yaml)
-        archive.addfile(compose, io.BytesIO(yaml))
-        if path:
-            member = tarfile.TarInfo(path)
-            member.type = kind
-            member.linkname = link
-            member.size = len(content)
-            archive.addfile(member, io.BytesIO(content) if content else None)
-        if case == "link-parent":
-            member = tarfile.TarInfo(f"{stack}/link/docker-kit-restore-escape")
-            member.size = 6
-            archive.addfile(member, io.BytesIO(b"escape"))
-PY
-for case in absolute traversal link-parent hardlink duplicate fifo invalid-compose wrong-project; do
-    reject restore --no-start "$work/$case.tar.gz"
-    [[ ! -e $stack && ! -e /opt/docker-kit-restore-escape && ! -e $work/docker-kit-restore-escape ]]
-done
-cp -- "$preserved" "$work/incorrect.tar.gz"
-printf '%064d\n' 0 > "$work/incorrect.tar.gz.sha256"
-reject restore --no-start "$work/incorrect.tar.gz"
-head -c -12 "$preserved" > "$work/corrupt.tar.gz"
-reject restore --no-start "$work/corrupt.tar.gz"
+reject restore "$file" --offline --yes
+mv "$stack" "$work/original"
+reject restore "$included" --yes --offline
+reject restore "$file" --offline </dev/null
+reject restore "$file" --offline --map "./unknown=$work/new" --yes
+reject restore "$archive"
+restore "$file" --dry-run --verify --offline
 [[ ! -e $stack ]]
-
-restore --dry-run "$preserved" --require-mount /
-[[ ! -e $stack ]]
-restore "$preserved" --require-mount /
-cmp -- "$stack/compose.yaml" "$work/source.yml"
+docker image rm "$image" >/dev/null
+restore "$file" --yes --offline
+[[ -z $(compose ps -aq) ]]
+cmp "$stack/compose.yaml" "$work/source.yml"
 [[ -L $stack/external && $(readlink "$stack/external") == "$work/external" ]]
 [[ -L $stack/relative-link && -L $stack/absolute-internal && $stack/data/value -ef $stack/data/hard ]]
 [[ $(stat -c '%u:%g:%a' "$stack/data/value") == 1234:1234:640 ]]
-[[ $(stat -c %y "$stack/data/value") == '2025-05-06 07:08:09.123456789 +0000' ]]
-[[ $(getfattr -n user.fixture --absolute-names -e hex "$stack/data/value" | tail -2 | head -1) == 'user.fixture=0x0001feff' ]]
+[[ $(TZ=UTC stat -c %y "$stack/data/value") == '2025-05-06 07:08:09.123456789 +0000' ]]
+getfattr -n user.fixture --absolute-names -e hex "$stack/data/value" | grep 'user.fixture=0x0001feff'
 getfacl -cn "$stack/data/value" "$stack/data" | cmp - "$work/acl"
+[[ $(docker image inspect -f '{{.Id}}' "$image") == "$image_id" ]]
+compose up -d --no-build --pull never
 [[ $(compose exec -T app /bin/busybox cat /data/value) == 'persisted data' ]]
 [[ $(compose exec -T app /bin/busybox cat /external/nested/value) == 'external data' ]]
-[[ -z $(compose --profile manual ps -q idle) ]]
 compose down
-mv -- "$stack" "$work/restored-preserve"
-
-mv -- "$work/external" "$work/external-unavailable"
-reject restore "$preserved"
-[[ ! -e $stack ]]
-restore --no-start "$preserved"
-[[ -L $stack/external && ! -e $stack/external ]]
-[[ -z $(compose ps -q) ]]
-mv -- "$stack" "$work/restored-offline"
-
-restore "$included"
-[[ -d $stack/external && ! -L $stack/external && ! -L $stack/relative-link && ! -L $stack/absolute-internal ]]
-[[ -f $stack/external/inner-link && ! -L $stack/external/inner-link ]]
-[[ $(compose exec -T app /bin/busybox cat /external/inner-link) == 'external data' ]]
-[[ $(compose exec -T app /bin/busybox cat /data/value) == 'persisted data' ]]
-compose down
-[[ $(docker image inspect -f '{{.Id}}' "$image") == "$image_id" ]]
+mv "$stack" "$work/restored-link"
+echo 'PASS image reloaded offline, numeric ownership, modes, nanoseconds, ACLs, xattrs, links and native deployment'
+mv "$work/external" "$work/old-external"
+restore "$included" --yes --local --no-images
+[[ -d $stack/external && ! -L $stack/external && -L $stack/relative-link && -L $stack/external/inner-link ]]
+cmp "$stack/external/nested/value" "$work/old-external/nested/value"
+mv "$stack" "$work/restored-local"
+restore "$included" --yes --map "./external=$work/new" --offline
+[[ $(readlink "$stack/external") == "$work/new" && ! -e $work/external ]]
+cmp "$work/new/nested/value" "$work/old-external/nested/value"
+cmp "$stack/compose.yaml" "$work/source.yml"
+[[ -z $(compose ps -aq) ]]
 [[ $(docker network inspect -f '{{.Id}}' docker-internal) == "$network_id" ]]
-printf '%s\n' 'Backup and restore VM acceptance passed.'
+mv "$stack" "$work/restored-map"
+echo 'PASS local and redirected materialization, untouched authored settings and no automatic start'

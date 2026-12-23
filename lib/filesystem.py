@@ -162,6 +162,7 @@ class Resource:
     spec: dict
     mount: Path | None = None
     canary: Path | None = None
+    inspected_path: Path | None = None
 
     @property
     def link(self):
@@ -190,11 +191,12 @@ class Resource:
 
     def link_check(self):
         if self.link:
-            obj = probe(self.path)
+            location = self.inspected_path or self.path
+            obj = probe(location)
             if obj:
                 if obj.identity.kind != stat.S_IFLNK:
                     raise ValueError("A non-link occupies the declared link. Inspect it manually.")
-                with opened(self.path) as (fd, current):
+                with opened(location) as (fd, current):
                     if current != obj:
                         raise ValueError("Link changed during inspection.")
                     if os.readlink("", dir_fd=fd) == self.link:
@@ -202,12 +204,15 @@ class Resource:
             return None
 
 
-def resource(base, group, key, spec, model):
+def resource(base, group, key, spec, model, *, inspected=None):
     path = base/bind_path(key, model)
     if ".." in path.parts:
         raise ValueError("Resource traversal is not allowed.")
     allowed(path, base)
-    target = path
+    if inspected:
+        allowed(inspected, base)
+    location = inspected or path
+    target = location
     if group == "files" and key.endswith(("/", "/.")):
         raise ValueError("A file declaration must name a file.")
     if link := spec.get("symlink"):
@@ -215,7 +220,7 @@ def resource(base, group, key, spec, model):
             raise ValueError("Use a regular file as the declared target.")
         if not path.is_relative_to(base) or link.startswith("//"):
             raise ValueError("Use a stack-local link with an unambiguous target.")
-        raw = path.parent/link
+        raw = location.parent/link
         target = Path(os.path.normpath(raw))
         if ".." in raw.parts:
             # Lexical '..' is valid only if the components it cancels are real directories.
@@ -223,13 +228,13 @@ def resource(base, group, key, spec, model):
             for part in raw.parts[1:]:
                 if part == "..":
                     obj = probe(current)
-                    if obj or not path.parent.is_relative_to(current) or not current.is_relative_to(base):
+                    if obj or not location.parent.is_relative_to(current) or not current.is_relative_to(base):
                         require_type(obj, True)
                     current = current.parent
                 else:
                     current /= part
         allowed(target, base)
-        if target.is_relative_to(path) or path.is_relative_to(target):
+        if target.is_relative_to(location) or location.is_relative_to(target):
             raise ValueError("Refusing a circular link.")
     mount = spec.get("require_mount")
     if spec.get("backup") == "mountpoint":
@@ -238,13 +243,13 @@ def resource(base, group, key, spec, model):
         mount = True
     if spec.get("backup") == "symlink" and not spec.get("symlink"):
         # Inspect an existing link without acquiring permission to manufacture one.
-        obj = probe(path)
+        obj = probe(location)
         if not obj or obj.identity.kind != stat.S_IFLNK:
             raise ValueError("Expected an existing link. Declare its target before preparation.")
-        with opened(path) as (fd, current):
+        with opened(location) as (fd, current):
             if obj != current:
                 raise ValueError("Link changed during inspection.")
-            return resource(base, group, key, {**spec, "symlink": os.readlink("", dir_fd=fd)}, model)
+            return resource(base, group, key, {**spec, "symlink": os.readlink("", dir_fd=fd)}, model, inspected=inspected)
     if mount is True:
         mount = target
     elif mount:
@@ -259,7 +264,7 @@ def resource(base, group, key, spec, model):
     if marker:
         allowed(target/marker, base)
     return Resource(key, path, target, group == "directories", spec, mount,
-                    target/marker if marker else None)
+                    target/marker if marker else None, inspected)
 
 
 def storage_identity(resources):
@@ -788,46 +793,62 @@ def declarations(base, model, state, destination=None, *, complete=False):
     if state.ambiguous or any(p["result"] in ("invalid", "failed") for p in state.problems):
         raise Incomplete("Cannot verify storage declarations. Review stack configuration.")
     result = []
-    for group in ("directories", "files"):
-        for key, spec in state.values.get(group, {}).items():
-            fields = {k: v for k, v in spec.items() if k in ("symlink", "require_mount", "canary")}
-            if spec.get("backup") in ("symlink", "mountpoint") or complete and "backup" in spec:
-                fields["backup"] = spec["backup"]
-            if not fields and not complete:
-                continue
-            if state.env is None and any(disclosure.references(str(v)) for v in fields.values()):
-                raise Incomplete("Cannot verify storage interpolation inputs.")
-            if settings.MOUNT_REF.fullmatch(key) and state.private_fields & {"*", "volumes"}:
-                raise Incomplete("Cannot select storage from classified bind references.")
-            required = {k for k, v in state.values.get("environment", {}).items()
-                        if v.get("required", "generate" in v) and not state.variables.get(k)}
-            attrs = resolved(fields, state.variables, state.classified, required)
-            if destination and destination != base:
-                # During restore check the staged local objects and the external
-                # dependencies they will refer to at their final destination.
-                path = base/bind_path(key, model)
-                if path.is_relative_to(destination):
-                    path = base/path.relative_to(destination)
-                if not path.is_relative_to(base) and attrs.get("symlink"):
-                    raise ValueError("Expected a stack-local storage link.")
-                link = attrs.get("symlink")
-                if link:
-                    # Check the original link bytes at staging, but project
-                    # resolution through the final parent, including absolute links.
-                    placed = destination/path.relative_to(base)
-                    logical = Path(os.path.normpath(placed.parent/link))
-                    attrs["symlink"] = str(base/logical.relative_to(destination)
-                                           if logical.is_relative_to(destination) else logical)
-                mount = attrs.get("require_mount")
-                if isinstance(mount, str) and Path(mount).is_relative_to(destination):
-                    attrs["require_mount"] = str(base/Path(mount).relative_to(destination))
-                item = resource(base, group, str(path), attrs, model)
-                if link:
-                    item.spec["symlink"] = link
-                item.key = key
-            else:
-                item = resource(base, group, key, attrs, model)
-            result.append(item)
+    materialized = {}
+    # An explicitly included parent must be identified before any of its descendants.
+    pending = [(group,key,spec) for group in ("directories","files")
+               for key,spec in state.values.get(group, {}).items()]
+    selected = []
+    for group,key,spec in pending:
+        if complete or spec.get("backup") in ("symlink","mountpoint") or spec.keys() & {"symlink","require_mount","canary"}:
+            selected.append((base/bind_path(key,model), group, key, spec))
+    for logical, group, key, spec in sorted(selected, key=lambda row:len(row[0].parts)):
+        fields = {k: v for k, v in spec.items() if k in ("symlink", "require_mount", "canary")}
+        if spec.get("backup") in ("symlink", "mountpoint") or complete and "backup" in spec:
+            fields["backup"] = spec["backup"]
+        if not fields and not complete:
+            continue
+        if state.env is None and any(disclosure.references(str(v)) for v in fields.values()):
+            raise Incomplete("Cannot verify storage interpolation inputs.")
+        if settings.MOUNT_REF.fullmatch(key) and state.private_fields & {"*", "volumes"}:
+            raise Incomplete("Cannot select storage from classified bind references.")
+        required = {k for k, v in state.values.get("environment", {}).items()
+                    if v.get("required", "generate" in v) and not state.variables.get(k)}
+        attrs = resolved(fields, state.variables, state.classified, required)
+        if destination and destination != base:
+            # During restore check the staged local objects and the external
+            # dependencies they will refer to at their final destination.
+            path = base/bind_path(key, model)
+            if path.is_relative_to(destination):
+                path = base/path.relative_to(destination)
+            if not path.is_relative_to(base) and attrs.get("symlink"):
+                raise ValueError("Expected a stack-local storage link.")
+            link = attrs.get("symlink")
+            if link:
+                # Check the original link bytes at staging, but project
+                # resolution through the final parent, including absolute links.
+                placed = destination/path.relative_to(base)
+                logical = Path(os.path.normpath(placed.parent/link))
+                attrs["symlink"] = str(base/logical.relative_to(destination)
+                                       if logical.is_relative_to(destination) else logical)
+            mount = attrs.get("require_mount")
+            if isinstance(mount, str) and Path(mount).is_relative_to(destination):
+                attrs["require_mount"] = str(base/Path(mount).relative_to(destination))
+            item = resource(base, group, str(path), attrs, model)
+            if link:
+                item.spec["symlink"] = link
+            item.key = key
+        else:
+            # Read-only inspection may descend through a reviewed parent link.
+            # Preparation still uses resource() without redirection and will not
+            # modify anything through a linked parent.
+            parent = next((p for p in logical.parents if p in materialized), None)
+            inspected = materialized[parent]/logical.relative_to(parent) if parent else None
+            item = resource(base, group, key, attrs, model, inspected=inspected)
+            if group == "directories" and item.link and spec.get("backup") == "contents":
+                if not item.link_check():
+                    raise ValueError("Declared storage link changed.")
+                materialized[logical] = item.target
+        result.append(item)
     return result
 
 

@@ -1,6 +1,6 @@
 # Testing and publication
 
-Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml, python3-prompt-toolkit and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
+Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml, python3-prompt-toolkit, acl, pigz and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
 
 ```bash
 ./tests/run.sh
@@ -35,7 +35,7 @@ sudo ./tests/run.sh --integration --disposable-vm bootstrap
 sudo ./tests/run.sh --all --disposable-vm drift
 ```
 
-Use `--help` for the scenario list. Bootstrap requires a clean machine without Docker and cannot be combined with the native tier. Run monitoring on an empty stack root with no previous monitor state. Registry scenarios require docker-registry, apache2-utils, BusyBox static and Buildx. Use fresh snapshots between scenarios. For remote backup use [the separate two-VM script](../../tests/backup-remote-vm.sh), matching sender and receiver hostnames, dedicated key authentication, pinned SSH host keys, rsync and an empty receiver vault. Run host provisioning separately with the specific profile and baseline below.
+Use `--help` for the scenario list. Bootstrap requires a clean machine without Docker and cannot be combined with the native tier. Run monitoring on an empty stack root with no previous monitor state. Registry scenarios require docker-registry, apache2-utils, BusyBox static and Buildx. Use fresh snapshots between scenarios. For remote backup use [the separate two-VM script](../../tests/backup-remote-vm.sh), a native SSH alias, dedicated key authentication, pinned SSH host keys, system Python 3 on the receiver and independent protected storage. Run host provisioning separately with the specific profile and baseline below.
 
 | Baseline | Test inside the guest | What to verify |
 |---|---|---|
@@ -44,12 +44,17 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 | Compose plugin and working namespace isolation | `KIT_NATIVE_TESTS=1 python3 -B -m unittest discover -s tests` | Real interpolation and controlled input selection |
 | Idle regular Engine without running containers or monitor history, installed host file, local busybox:1.37 and unused /srv/kit-settings-proof | `sudo tests/settings-vm.sh --disposable-vm` | Custom discovery root, ignored inventory, explicit archive, blocked storage, drift and monitoring |
 | Regular Engine and local test images | `sudo tests/validate-vm.sh --disposable-vm` | Inventory, coverage and phase decisions |
-| Idle regular Engine, BusyBox 1.37 and unused /opt/kit-setup-proof | `sudo tests/setup-vm.sh --disposable-vm` | Same-filesystem bind and nested mount refusal, established canary loss, native startup, backup inclusion, guarded recovery, stopped restore and verified restore startup |
-| Regular Engine, docker-internal and local busybox:1.37 | `sudo tests/consistency-vm.sh --disposable-vm` | Overrides across consumers, drift refusal and consent, external storage exclusion, original IDs and restored settings |
-| Regular Engine, local busybox:1.37 and unused /opt/kit-drift-test | `sudo tests/drift-vm.sh --disposable-vm` | Deleted command and entrypoint, default refusal, consent and original container identity |
+| Idle regular Engine, BusyBox 1.37 and unused /opt/kit-setup-proof | `sudo tests/setup-vm.sh --disposable-vm` | Same-filesystem bind and nested mount refusal, established canary loss, native startup, backup inclusion, guarded recovery, files-only restore without startup and verified link history |
+| Regular Engine, docker-internal and local busybox:1.37 | `sudo tests/consistency-vm.sh --disposable-vm` | Overrides across consumers, advisory drift, external storage exclusion, original IDs and restored settings |
+| Regular Engine, local busybox:1.37 and unused /opt/kit-drift-test | `sudo tests/drift-vm.sh --disposable-vm` | Deleted command and entrypoint, advisory drift and original container identity |
 | Regular Engine, docker-internal, OpenSSL, jq, curl, available port 18080 and unused /opt/miniflux | `sudo tests/miniflux-vm.sh --disposable-vm` | Native deployment, HTTP, database, network boundaries, restart, backup and restore |
+| Regular Engine, pigz, BusyBox 1.37 and free mount space | `sudo tests/backup-scope-vm.sh --disposable-vm` | Size approval, reserve and same-device boundaries, partial stop, outside restart, child-mount loss, canary loss and replacement |
+| Regular Engine, docker-internal, busybox-static, acl, attr, pigz and separate staging capacity | `sudo tests/backup-vm.sh --disposable-vm` | Cold, hot, replicas, profiles, original IDs, pressure, image recovery, hardlinks, ACLs, binary attributes and mappings |
+| Two Debian guests with dedicated SSH alias and synthetic data | `sudo tests/backup-remote-vm.sh --disposable-vms vault` | Interrupted remote upload, independent publication and streamed recovery |
 
-Also follow the acceptance sections for [backup and restore](../backup-restore.md), [cleanup](../cleanup.md) and [monitoring](../monitor.md). Remote backup needs separate disposable sender and receiver guests. For each canonical example, prepare documented inputs, run `docker compose config --quiet` in its directory and check representative applications through native Compose. Record image retrieval failures separately from configuration and runtime results.
+Use the [recovery drill](../backup-restore.md#restore-one-recovery-point). Check dry-run nonmutation, protected points, maintenance locks, last confirmed deployments, loss of canaries and zero attempted unsafe starts. Verify rows in PostgreSQL after offline restore of Miniflux and check HTTP through Caddy. Exercise the published tools-only upgrade from the prior version, repair missing dependencies and modules, verify receipt hashes, then remove the toolkit while keeping the application operable. Test SMB and MooseFS identity, ACLs, remounts, large datasets, recovery time and actual free-space accounting separately on representative storage.
+
+Also follow the acceptance sections for [cleanup](../cleanup.md) and [monitoring](../monitor.md). Remote backup needs separate disposable sender and receiver guests. For each canonical example, prepare documented inputs, run `docker compose config --quiet` in its directory and check representative applications through native Compose. Record image retrieval failures separately from configuration and runtime results.
 
 For networkless installations compare bridges, routes, forwarding and firewall rules before and after daemon activation and reboot. For adoption compare storage roots, images, mounts, container identities and running states. Test native workload operation after toolkit removal. On failure save reviewed evidence outside the repository, diagnose the first failed check and revert the guest before a fresh attempt.
 

@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: 0BSD
 import fcntl
 import os
+from pathlib import Path
 import secrets
 import stat
 
@@ -43,6 +44,21 @@ def write(path, raw, before, *, inputs=None, identity=None):
         raise ValueError("Unsafe deployment-local destination or size.")
     if path.parent != base:
         private_directory(base, create=True)
+    _publish(path, raw, before, inputs, identity, 0o600)
+
+
+def system(path, raw, before, identity):
+    """The backup wizard has exactly two system files it can change."""
+    if (os.geteuid() or path not in (Path("/etc/docker-kit.yaml"), Path("/etc/cron.d/docker-kit-backup"))
+            or path.parent.resolve() != path.parent or len(raw) > 262144):
+        raise ValueError("Unsafe system destination or size.")
+    mode = stat.S_IMODE(identity.st_mode) if identity else 0o644
+    if mode not in (0o644, 0o600, 0o400):
+        raise ValueError("Check system file permissions.")
+    _publish(path, raw, before, None, identity, mode)
+
+
+def _publish(path, raw, before, inputs, identity, mode):
     folder = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     tmp = ".kit-" + secrets.token_hex(12)
     try:
@@ -59,7 +75,7 @@ def write(path, raw, before, *, inputs=None, identity=None):
                             or identity and not same(info, identity)):
                         raise ValueError("File identity or extra attributes require manual review.")
                     os.fchown(dest.fileno(), -1, info.st_gid)
-                os.fchmod(dest.fileno(), 0o600)
+                os.fchmod(dest.fileno(), mode)
                 dest.write(raw)
                 dest.flush()
                 os.fsync(dest.fileno())

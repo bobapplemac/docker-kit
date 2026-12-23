@@ -82,6 +82,67 @@ class Archive(Temp):
         link.symlink_to(self.base)
         self.assertRaises(repository.Refusal, layout.check)
 
+    def test_nested_policies(self):
+        store = self.base/"dataset"
+        store.mkdir()
+        (store/"important").write_bytes(b"external")
+        (self.stack/"link").symlink_to(self.real)
+        (self.real/"deep").symlink_to(store)
+        directories = self.state.values["directories"] = {
+            "./link/deep": {"symlink": str(store), "backup": "symlink"},
+            "./link": {"symlink": str(self.real), "backup": "contents"}}
+        layout = storage.Layout(self.stack, {}, self.state)
+        self.assertEqual(archive.Inventory(layout).size, 0)
+        directories["./link/deep"]["backup"] = "contents"
+        inv = archive.Inventory(storage.Layout(self.stack, {}, self.state))
+        with self.capture(inv) as data:
+            self.assertEqual(data.extractfile("demo/link/deep/important").read(), b"external")
+        directories["./link/deep"]["symlink"] = str(self.base/"other")
+        self.assertRaises(ValueError, storage.Layout, self.stack, {}, self.state)
+
+    def test_excluded_descendant(self):
+        library = self.stack/"library"
+        library.symlink_to(self.real)
+        dataset = self.base/"dataset"
+        (dataset/"volume").mkdir(parents=True)
+        (dataset/"volume/value").write_text("external")
+        inside = library/"active"
+        inside.symlink_to(dataset)
+        model = {"services":{"app":{"volumes":[dict(type="bind",source=str(inside/"volume"))]}}}
+        layout = storage.Layout(self.stack, model)
+        self.assertEqual(layout.review, {library})
+        for hot in (False, True):
+            inv = archive.Inventory(layout)
+            with self.capture(inv, hot) as data:
+                self.assertEqual(data.getnames(), ["demo", "demo/library"])
+            self.assertEqual(list(inv.storage), ["./library"])
+            self.assertEqual(inv.storage["./library"]["size"], 0)
+            self.assertEqual(inv.storage["./library"]["services"], ["app"])
+        # A hidden link is still startup evidence, even when the final directory is unchanged.
+        inside.unlink()
+        inside.symlink_to(str(dataset)+"/.")
+        self.assertRaises(repository.Refusal, layout.check)
+        self.state.values["directories"] = {"./library":{"symlink":str(self.real),"backup":"contents"}}
+        included = storage.Layout(self.stack, model, self.state)
+        self.assertEqual(included.review, {inside})
+        with self.capture(archive.Inventory(included)) as data:
+            self.assertTrue(data.getmember("demo/library/active").issym())
+
+    def test_reserved_and_excluded(self):
+        path = self.stack/"compose.yaml.incomplete"
+        path.touch()
+        self.assertRaises(repository.Refusal, archive.Inventory, storage.Layout(self.stack))
+        path.unlink()
+        location = self.base/"external"
+        location.mkdir()
+        link = self.stack/"link"
+        link.symlink_to(location)
+        for source in (location, link):
+            layout = storage.Layout(self.stack, {"services":{"app":{"volumes":[dict(
+                type="bind",source=str(source))]}}})
+            stage = repository.Stage(dict(path=str(location/"stage")))
+            self.assertRaises(repository.Refusal,layout.separate,stage.before)
+
     def test_limits(self):
         file = self.stack/"data/db/huge"
         file.parent.mkdir(parents=True)
@@ -157,6 +218,24 @@ class Boundaries(Temp):
         self.addCleanup(self.command, "umount", self.target)
         self.state = settings.Settings()
 
+    def test_required_external_child(self):
+        root = self.base/"excluded"
+        sub = root/"db"
+        sub.mkdir(parents=True)
+        link = self.stack/"linked"
+        link.symlink_to(root)
+        for path in (root,link):
+            with self.subTest(source=path):
+                self.command("mount","--bind",self.outside,sub)
+                try:
+                    layout = storage.Layout(self.stack,binds=[path])
+                    layout.check()
+                    self.command("umount",sub)
+                    self.command("mount","--bind",self.outside,sub)
+                    self.assertRaises(ValueError,layout.check)
+                finally:
+                    self.command("umount",sub)
+
     def test_mounted_file_and_directory(self):
         (self.outside/"private").write_bytes(b"outside")
         file = self.stack/"mounted"
@@ -184,6 +263,23 @@ class Boundaries(Temp):
         self.command("umount", self.target)
         self.command("mount", "--bind", self.outside, self.target)
         self.assertRaises(ValueError, before.check)
+
+    def test_nested_canary(self):
+        real = self.base/"data"
+        real.mkdir()
+        file = real/"online"
+        file.touch()
+        (self.outside/"marker").touch()
+        self.command("mount","--bind",self.outside/"marker",file)
+        self.addCleanup(self.command,"umount",file)
+        link = self.stack/"data"
+        link.symlink_to(real)
+        self.state.values["directories"] = {"./data":dict(symlink=str(real),backup="contents")}
+        model = {"services":{"app":{"volumes":[dict(type="bind",source=str(link/"online"),read_only=True,
+                                                        bind=dict(create_host_path=False))]}}}
+        plan = archive.Inventory(storage.Layout(self.stack, model, self.state))
+        self.assertTrue(plan.storage["./data/online"]["omitted"])
+        self.assertNotIn("demo/data/online", [entry.name for entry in plan.entries])
 
     def test_nested_boundary(self):
         inner = self.target/"tmpfs"

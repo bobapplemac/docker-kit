@@ -4,6 +4,7 @@
 # Description: Shared resource, inheritance and backup policy regressions.
 # SPDX-License-Identifier: 0BSD
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,22 @@ def layers(*documents):
 
 
 class Policy(unittest.TestCase):
+    def test_published_examples(self):
+        doc = (Path(__file__).resolve().parents[1]/"standards/backup.md").read_text()
+        state = settings.Settings()
+        snippets = re.findall(r"```yaml\n(.*?)\n```",doc,re.S)
+        for layer, key, raw in zip(("host","recipe","local"), ("defaults","x-docker-kit",None), snippets, strict=True):
+            node = settings.document(raw.encode(),layer)
+            state.apply(layer,layer,node.fields()[key] if key else node)
+        state.validate()
+        self.assertTrue(state.clean,state.problems)
+        prefs = state.values["backup"]
+        self.assertEqual(set(policy.targets(prefs)), {"primary","offsite"})
+        self.assertEqual(prefs["max_size"], "500G")
+        self.assertEqual(prefs["retention"], policy.RETENTION)
+        self.assertEqual(state.values["directories"]["./app/data"]["backup"], "contents")
+        self.assertEqual(state.values["monitor"], policy.DEFAULTS["monitor"])
+
     def test_resolution(self):
         state = layers("""
 backup:

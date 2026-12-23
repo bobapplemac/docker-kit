@@ -48,7 +48,7 @@ def eligible(row):
     if row["rule"] == "HEALTH-01":
         return row["check"] == "healthcheck"
     return row["evidence"] == "source" or row["check"] in (
-        "shared-alias", "external-link", "external-bind", "mount-type", "volumes-from",
+        "shared-alias", "external-link", "external-bind", "storage-policy", "mount-type", "volumes-from",
         "networkless", "expectation")
 
 

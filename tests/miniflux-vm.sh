@@ -14,7 +14,7 @@ kit=$PWD/bin
 stack=/opt/miniflux
 [[ ! -e $stack && ! -L $stack ]]
 docker network inspect docker-internal >/dev/null
-work=$(mktemp -d)
+work=$(mktemp -d -p /var/tmp)
 mkdir "$stack"
 cp -r standards/examples/miniflux/{compose.yaml,.env.example,caddy,database} "$stack/"
 cd "$stack"
@@ -50,14 +50,23 @@ probe() {
 }
 cluster=$(sql 'SELECT system_identifier FROM pg_control_system()')
 probe
+sql "CREATE TABLE restored_canary (id int); INSERT INTO restored_canary VALUES (190019)"
 docker compose stop
 docker compose up -d --wait --wait-timeout 150
 probe
-"$kit/docker-backup" miniflux --destination "$work"
+python3 -IB "$kit/../tests/vault.py" --disposable-vm "$work/archive" "$stack"
+"$kit/docker-backup" miniflux --target test
+"$kit/docker-backup" verify miniflux --target test
+docker compose up -d --wait --wait-timeout 150
+probe
 docker compose down
 cd "$work"
 mv "$stack" "$work/original"
-"$kit/docker-restore" "$work"/*.tar.gz
+"$kit/docker-restore" "$work/archive/stacks/miniflux/"*.json --offline --yes
+[[ -z $(docker ps -aq --filter label=com.docker.compose.project=miniflux) ]]
 cd "$stack"
+docker compose up -d --pull never --no-build --wait --wait-timeout 150
 probe
+[[ $(sql 'SELECT * FROM restored_canary') == 190019 ]]
+echo 'PostgreSQL row survived offline restore, deployment was explicitly started.'
 echo 'Miniflux example passed. Dispose of this VM including its archive and private configuration.'

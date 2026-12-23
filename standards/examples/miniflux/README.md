@@ -51,4 +51,6 @@ Expect three healthy services and a working application schema. On first use run
 
 If initialization fails, check the database logs and file permissions. An already populated data directory skips initialization scripts. Preserve existing data and investigate before retrying. Take a cold backup before changing versions because migrations may change the schema. Keep PostgreSQL major upgrades separate.
 
+For a recovery drill, [initialize a dedicated destination](../../../docs/backup-restore.md#first-backup), then use `sudo docker-backup miniflux --dry-run` and `sudo docker-backup miniflux --cold --protect`. Inspect `sudo docker-restore list miniflux`. On a separate prepared host restore the manifest with `--offline` and the image library available. Check the database identity, application records and HTTP response using the same verification steps after manual startup. A working health check alone cannot prove that the application data survived.
+
 `docker compose down` preserves the bind directories, .env and shared bridge. Run `docker compose up -d --wait` to resume. Retire data and any test-only bridge separately after verifying backups and other network users.

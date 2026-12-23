@@ -15,7 +15,7 @@ name="kit-setup-proof"
 stack=/opt/$name
 [[ ! -e $stack && ! -L $stack ]]
 store=$(mktemp -d /mnt/kit-proof-XXXXXX)
-work=$(mktemp -d)
+work=$(mktemp -d -p /var/tmp)
 mkdir -p "$stack/seed" "$work/archive" "$stack/tree/nested" "$work/bind"
 cd "$stack"
 cleanup() {
@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 run() { "$kit/docker-kit" setup . "$@"; }
-backup=("$kit/docker-backup" "$name" --destination "$work/archive")
+backup=("$kit/docker-backup" "$name" --target test)
 reject() {
     if "$@" </dev/null; then echo "Unexpected success of $1" >&2; exit 1; fi
 }
@@ -97,16 +97,17 @@ docker compose up -d --pull never
 id=$(docker compose ps -q app)
 for _ in {1..30}; do [[ ! -e data/started ]] || break; sleep .2; done
 [[ -f data/started ]]
+python3 -IB "$kit/../tests/vault.py" --disposable-vm "$work/archive" "$stack"
 "${backup[@]}"
-tar -tzf "$work"/archive/*.tar.gz >"$work/files"
+tar -tzf "$work"/archive/stacks/"$name"/*.tar.gz >"$work/files"
 for local in .docker-kit/config.yaml .docker-kit/state.json .env; do
     grep -Fx "$name/$local" "$work/files"
 done
 if grep -F "/data/started" "$work/files"; then exit 1; fi
 echo 'PASS cold backup includes private files and excludes linked dataset'
 mv data/.online data/old
-printf 'lint: {waivers: {SET-06: true, HEALTH-01: true}}\n' >.docker-kit/config.yaml
-reject "${backup[@]}" --allow-drift
+printf 'lint: {waivers: {SET-06: true, HEALTH-01: true}}\n' >>.docker-kit/config.yaml
+reject "${backup[@]}"
 [[ $(docker inspect -f '{{.State.Running}}' "$id") == true ]]
 for mode in '' --no-waivers; do
     status=0
@@ -119,13 +120,13 @@ done
 docker stop "$id"
 reject docker start "$id"
 [[ ! -e data/.online ]]
-echo 'PASS native restart refuses absent file. Waivers and drift consent cannot authorize missing storage.'
+echo 'PASS native restart refuses absent file. Waivers cannot authorize missing storage.'
 mv data/old data/.online
 docker start "$id"
 touch data/drop
 sleep .5
 started=$(docker inspect -f '{{.State.StartedAt}}' "$id")
-reject "${backup[@]}" --allow-drift
+reject "${backup[@]}"
 [[ ! -f data/.online && -f data/old ]]
 [[ $(docker inspect -f '{{.State.Running}}' "$id") == false ]]
 [[ $(docker inspect -f '{{.State.StartedAt}}' "$id") == "$started" ]]
@@ -135,20 +136,23 @@ mv data/drop data/previous-trigger
 mv data/started data/previous-start
 cd "$work"
 mv "$stack" original
-restore=("$kit/docker-restore" "$work"/archive/*.tar.gz)
+restore=("$kit/docker-restore" "$work"/archive/stacks/"$name"/*.json --offline)
 reject "${restore[@]}"
 [[ ! -e $stack && ! -e $store/started ]]
-"${restore[@]}" --no-start
-[[ -L $stack/data && ! -e $store/started ]]
+"${restore[@]}" --yes
+[[ -L $stack/data && ! -e $store/started && ! -e $store/.online ]]
+reject "$kit/docker-kit" setup "$stack" --check
 mv "$stack" stopped
 mv "$store/old" "$store/.online"
-"${restore[@]}"
+"${restore[@]}" --yes
 cd "$stack"
+[[ -z $(docker compose ps -aq) && ! -e data/started ]]
+docker compose up -d --pull never --no-build
 for _ in {1..30}; do [[ ! -e data/started ]] || break; sleep .2; done
 [[ -f data/started && -n $(docker compose ps -q app) ]]
 cmp .docker-kit/state.json "$work/stopped/.docker-kit/state.json"
 run --check
-echo 'PASS restore requires storage for startup, supports stopped recovery and verifies the published link'
+echo 'PASS restore never starts services, retains canary history and verifies the published link'
 docker compose down
 umount "$store"
 reject run --yes

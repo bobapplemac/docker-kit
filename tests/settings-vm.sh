@@ -12,7 +12,7 @@ umask 077
 cd "$(dirname -- "$0")/.."
 kit=$PWD/bin
 [[ -z $(docker ps -q) ]] || exit 2
-work=$(mktemp -d)
+work=$(mktemp -d -p /var/tmp)
 root=/srv/kit-settings-proof
 host=/etc/docker-kit.yaml
 [[ ! -e $root && ! -L $root && -f $host && ! -L $host ]]
@@ -54,8 +54,9 @@ echo 'ignore: true' > "$root/visible/.docker-kit/config.yaml"
 unlink "$root/visible/.docker-kit/config.yaml"
 "$kit/docker-kit" show --config -v
 "$kit/docker-kit" lint hidden --for backup
-"$kit/docker-backup" hidden --destination "$work/archive"
-tar -tzf "$work"/archive/*.tar.gz >"$work/list"
+python3 -IB "$kit/../tests/vault.py" --disposable-vm "$work/archive" "$root/hidden"
+"$kit/docker-backup" hidden --target test
+tar -tzf "$work"/archive/stacks/hidden/*.tar.gz >"$work/list"
 grep -Fx hidden/.docker-kit/config.yaml "$work/list"
 grep -Fx hidden/.env "$work/list"
 echo 'Ignored inventory, monitoring, explicit backup and local files passed.'
@@ -77,6 +78,7 @@ lint:
     HEALTH-01: true
     DRIFT-01: true
 YAML
+python3 -IB "$kit/../tests/vault.py" --disposable-vm "$work/visible" "$root/visible"
 docker compose up -d --pull never
 for opt in '' --no-waivers; do
     rc=0
@@ -90,13 +92,13 @@ for opt in '' --no-waivers; do
 done
 "$kit/docker-kit" lint visible | tee "$work/blocked"
 grep -F 'Use a bind or tmpfs' "$work/blocked"
-if "$kit/docker-backup" visible --dry-run --allow-drift; then exit 1; fi
+if "$kit/docker-backup" visible --dry-run --target test; then exit 1; fi
 sed -i 's/3600/3601/' compose.yaml
 "$kit/docker-kit" lint visible -j | jq -e 'any(.findings[]; .rule=="DRIFT-01" and .disposition=="active")'
 docker compose down -v
 sed -i 's/state:\/state/.\/missing:\/state/' compose.yaml
 "$kit/docker-kit" lint visible -j | jq -e 'any(.findings[]; .check=="bind-available" and .disposition=="active")'
-if "$kit/docker-backup" visible --dry-run --allow-drift; then exit 1; fi
+if "$kit/docker-backup" visible --dry-run --target test; then exit 1; fi
 printf 'services: [\n' >compose.yaml
 if "$kit/docker-monitor" status >"$work/down"; then exit 1; fi
 grep -F 'cannot render compose.yaml' "$work/down"

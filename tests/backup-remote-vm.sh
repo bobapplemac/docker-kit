@@ -3,7 +3,7 @@
 # File:        tests/backup-remote-vm.sh
 # Author:      Andrew J. Moore
 # Repository:  https://github.com/bobapplemac/docker-kit/
-# Description: Verify interrupted remote backups and retries across two VMs.
+# Description: Verify interrupted SSH publication and portable recovery across two VMs.
 # SPDX-License-Identifier: 0BSD
 # -----------------------------------------------------------------------------
 set -euo pipefail
@@ -11,173 +11,119 @@ umask 077
 export LC_ALL=C
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-if [[ $# != 1 || $1 != --disposable-vms || $EUID != 0 || $(hostname -s) != dk-remote-sender ]] ||
-    ! systemd-detect-virt --vm --quiet; then
-    printf '%s\n' 'Usage on the disposable sender: sudo tests/backup-remote-vm.sh --disposable-vms' >&2
-    exit 2
-fi
-
-kit=$PWD
-stack=/opt/docker-kit-remote-proof
-image=docker-kit-remote-proof:local
-vault=/home/debian/archive-vault
-endpoint=backup-fixture:$vault
-wrapper=/usr/local/bin/rsync
-[[ ! -e $stack && ! -L $stack && ! -e $wrapper && ! -L $wrapper ]]
-if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
-remote() { ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes backup-fixture "$@"; }
-remote "test \"\$(hostname -s)\" = dk-remote-receiver && systemd-detect-virt --vm --quiet"
-remote "test -z \"\$(find '$vault' -mindepth 1 -print -quit)\""
-work=$(mktemp -d)
-export DK_REMOTE_TEST_DIR=$work
-trap 'rm -f -- "$wrapper"; printf "Fixture directory: %s\n" "$work"' EXIT
-backup() { "$kit/bin/docker-backup" "${stack##*/}" --destination "$work/archives" "$@"; }
-upload() { "$kit/bin/docker-backup" --upload "$1" --remote "${2:-$endpoint}"; }
-compose() { docker compose --project-directory "$stack" -f "$stack/compose.yaml" "$@"; }
-state() { docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$1"; }
-reject() {
-    if "$@"; then
-        printf 'Unexpected success for %s\n' "$*" >&2
-        exit 1
-    fi
+[[ $# == 2 && $1 == --disposable-vms && $EUID == 0 && $2 =~ ^[a-z0-9-]+$ ]] &&
+    systemd-detect-virt --vm --quiet || exit 2
+[[ $(hostname -s) =~ ^(dk-remote-sender|dkit[0-9]+-1)$ ]] || exit 2
+alias=$2
+remote() {
+    ssh -nT -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "$alias" "$@"
 }
+# shellcheck disable=SC2016 # Check identity on the receiving guest.
+remote 'systemd-detect-virt --vm --quiet && test "$(id -u)" -ne 0'
+[[ $(remote 'hostname -s') =~ ^(dk-remote-receiver|dkit[0-9]+-2)$ ]] || exit 2
+# shellcheck disable=SC2016 # Expand the remote home directory.
+vault=$(remote 'mktemp -d "$HOME/fixture-XXXXXXXX"')
+[[ $vault =~ ^/home/[A-Za-z0-9_-]+/fixture-[A-Za-z0-9]{8}$ ]]
+work=$(mktemp -d -p /var/tmp)
+name=docker-kit-remote-proof
+stack=/opt/$name
+[[ ! -e $stack && ! -L $stack ]]
+mkdir -p "$stack"/{data,.docker-kit}
+python3 -IB tests/vault.py --disposable-vm "$work/repository"
+python3 -IB - "$alias" "$vault" <<'PY'
+import sys
+sys.path.insert(0,"lib")
+from repository import Repository, lock
 
-mkdir -p "$work/rootfs/bin" "$work/archives" "$stack/data"
-install -m 0755 /usr/bin/busybox "$work/rootfs/bin/busybox"
-tar -C "$work/rootfs" -c . | docker import - "$image" >/dev/null
-cat > "$stack/compose.yaml" <<'YAML'
-name: docker-kit-remote-proof
+with lock("setup"):
+    dest = Repository(dict(ssh=sys.argv[1],path=sys.argv[2]))
+    initial = dest.describe()
+    assert initial["contents"]=="empty"
+    dest.initialize(initial)
+PY
+cat >"$stack/compose.yaml" <<YAML
+name: $name
 services:
-  app:
-    image: docker-kit-remote-proof:local
-    command: ["/bin/busybox", "sleep", "86400"]
+  writer:
+    image: busybox:1.37
+    command: ["sleep", "86400"]
     stop_grace_period: 1s
     network_mode: none
-    volumes:
-      - ./data:/data
+    volumes: [./data:/data]
 YAML
-dd if=/dev/urandom of="$stack/data/payload" bs=1M count=24 status=none
-payload=$(sha256sum < "$stack/data/payload")
+cat >"$stack/.docker-kit/config.yaml" <<YAML
+backup:
+  targets: [local, remote]
+  destinations:
+    local: {path: "$work/repository"}
+    remote: {path: "$vault", ssh: "$alias"}
+YAML
+compose() { docker compose -f "$stack/compose.yaml" "$@"; }
+backup=("$PWD/bin/docker-backup")
+dd if=/dev/urandom of="$stack/data/payload" bs=1M count=12 status=none
 compose up -d --pull never
-app=$(compose ps -q app)
-original=$(state "$app")
-[[ $original == 'running '* ]]
+id=$(compose ps -q writer)
+started() { docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$id"; }
+before=$(started)
+snapshot() { remote "find '$vault' -printf '%P %T@ %m %s\n' | sort"; }
+tree=$(snapshot)
+"${backup[@]}" "$name" --dry-run
+[[ $(started) == "$before" && $(snapshot) == "$tree" ]]
+echo 'PASS dry run preserved the original container and both destination directories'
 
-cat > "$wrapper" <<'WRAPPER'
-#!/usr/bin/env bash
-set -euo pipefail
-work=${DK_REMOTE_TEST_DIR:?}
-if [[ -f $work/throttle ]]; then
-    printf '%s\n' "$$" > "$work/rsync-pid"
-    exec /usr/bin/rsync --bwlimit=1024 "$@"
-fi
-/usr/bin/rsync --stats "$@"
-if [[ -f $work/corrupt ]]; then
-    archive=${@: -3:1}
-    target=${!#}
-    stage=${target#backup-fixture:}
-    stage=${stage%/}
-    name=${archive##*/}
-    [[ $stage =~ ^/home/debian/archive-vault/\.docker-kit-incoming/[a-zA-Z0-9_.-]+$ ]]
-    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.tar\.gz$ ]]
-    ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes backup-fixture "bash -s -- $stage/$name" <<'CORRUPT'
-set -euo pipefail
-stamp=$(mktemp)
-touch -r "$1" "$stamp"
-printf 'X' | dd of="$1" bs=1 count=1 conv=notrunc status=none
-touch -r "$stamp" "$1"
-rm -- "$stamp"
-CORRUPT
-fi
-WRAPPER
-chmod 0755 "$wrapper"
+# Kill only the one OpenSSH process created by this test, after it has sent a prefix.
+python3 -IB - "$name" "$id" <<'PY'
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+from unittest.mock import patch
 
-# A dry run must leave both Docker and the receiving directory untouched.
-backup --remote "$endpoint" --dry-run
-[[ $(state "$app") == "$original" ]]
-remote "test -z \"\$(find '$vault' -mindepth 1 -print -quit)\""
+sys.path.insert(0,"lib")
+import backup
+import repository
 
-# Interrupt SSH while the real rsync data stream is in progress.
-touch "$work/throttle"
-"$kit/bin/docker-backup" "${stack##*/}" --destination "$work/archives" --remote "$endpoint" > "$work/interrupted.log" 2>&1 &
-backup_pid=$!
-for _ in {1..60}; do
-    if [[ -s $work/rsync-pid ]] &&
-        remote "test -n \"\$(find '$vault/.docker-kit-incoming' -type f -size +2M -print -quit)\""; then
-        break
-    fi
-    sleep 0.25
-done
-remote "test -n \"\$(find '$vault/.docker-kit-incoming' -type f -size +2M -print -quit)\""
-after_backup=$(state "$app")
-[[ $after_backup == 'running '* && $after_backup != "$original" ]]
-# The local backup has released /opt before the transfer begins.
-flock -n /opt true
-archive=$(find "$work/archives" -maxdepth 1 -type f -name '*.tar.gz')
-name=${archive##*/}
-final=$vault/${name%.tar.gz}
-rsync_pid=$(cat "$work/rsync-pid")
-ssh_pid=$(pgrep -P "$rsync_pid" -x ssh)
-kill -TERM "$ssh_pid"
-if wait "$backup_pid"; then
-    printf '%s\n' 'Expected the upload to fail after disconnecting SSH.' >&2
-    exit 1
-fi
-rm -- "$work/throttle"
-grep -Fq 'Local backup complete' "$work/interrupted.log"
-remote "flock -w 15 '$vault' true && test ! -e '$final' &&
-    test -n \"\$(find '$vault/.docker-kit-incoming' -path '*/.rsync-partial/*' -type f -size +1M -print -quit)\""
-(cd "$work/archives" && sha256sum --check -- "$name.sha256")
-[[ $(state "$app") == "$after_backup" ]]
+channel = repository.channel
+interrupted = []
 
-# Hold the Docker Kit stack lock throughout the retry. Rsync reports reused data.
-(
-    exec {stack_lock}</opt
-    flock -xn "$stack_lock"
-    upload "$archive"
-) > "$work/retry.log" 2>&1
-awk '/^Matched data:/ {gsub(/,/, "", $3); if ($3 > 1048576) resumed=1} END {exit !resumed}' "$work/retry.log"
-grep -Fq 'Remote archive verified:' "$work/retry.log"
-[[ $(state "$app") == "$after_backup" ]]
-remote "cd '$final' && sha256sum --check -- '$name.sha256' && test \"\$(stat -c %a -- '$name')\" = 600"
-upload "$archive" | grep -F 'Remote archive already verified:'
-reject upload "$archive" "backup-fixture-unknown:$vault"
+@contextmanager
+def fault(host, request, timeout):
+    with channel(host, request, timeout) as proc:
+        if request["op"]=="publish" and request["name"].startswith("stacks/"):
+            assert subprocess.check_output(["docker","inspect","-f","{{.State.Running}}",sys.argv[2]]).strip()==b"true"
+            current = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            proc.stdin.write(b"x"*(2<<20))
+            proc.stdin.flush()
+            child, = current.read_text().split()
+            assert Path(f"/proc/{child}/exe").resolve()==Path("/usr/bin/ssh")
+            os.kill(int(child), signal.SIGTERM)
+            interrupted.append(child)
+            proc.wait(timeout=15)
+        yield proc
 
-# Damage a second archive on the receiving VM after rsync returns successfully.
-backup --destination "$work/corruption"
-corrupt=$(find "$work/corruption" -maxdepth 1 -type f -name '*.tar.gz')
-corrupt_name=${corrupt##*/}
-corrupt_final=$vault/${corrupt_name%.tar.gz}
-new_state=$(state "$app")
-touch "$work/corrupt"
-if upload "$corrupt" > "$work/rejected.log" 2>&1; then
-    printf '%s\n' 'Expected receiver-side SHA-256 validation to fail.' >&2
-    exit 1
-fi
-rm -- "$work/corrupt"
-grep -Fq 'Received archive failed SHA-256 verification' "$work/rejected.log"
-remote "test ! -e '$corrupt_final' && cd '$final' && sha256sum --check -- '$name.sha256'"
-upload "$corrupt"
-[[ $(state "$app") == "$new_state" ]]
-remote "cd '$corrupt_final' && sha256sum --check -- '$corrupt_name.sha256'"
-
-# No existing published archive may be overwritten with a different digest.
-mkdir "$work/conflict"
-cp -- "$corrupt" "$work/conflict/$name"
-printf 'changed archive bytes' >> "$work/conflict/$name"
-digest=$(sha256sum < "$work/conflict/$name")
-printf '%s  %s\n' "${digest%% *}" "$name" > "$work/conflict/$name.sha256"
-reject upload "$work/conflict/$name"
-remote "cd '$final' && sha256sum --check -- '$name.sha256'"
-
-backup --destination "$work/integrated" --remote "$endpoint"
-mkdir "$work/retrieved"
-/usr/bin/rsync -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes' -- \
-    "backup-fixture:$final/$name" "backup-fixture:$final/$name.sha256" "$work/retrieved/"
+with patch.object(repository,"channel",fault):
+    code = backup.main([sys.argv[1]])
+assert code==3 and len(interrupted)==1, (code, interrupted)
+PY
+[[ $(started) == 'running '* && $(started) != "$before" ]]
+find "$work/repository/stacks" -name '*.json' | grep -F "$name"
+remote "test -z \"\$(find '$vault/stacks' -type f -print -quit)\""
+echo 'PASS actual SSH disconnect after recovery, local success, exit 3, no remote pair'
+"${backup[@]}" "$name"
+"${backup[@]}" verify "$name"
+"${backup[@]}" list "$name" --target remote --json > "$work/inventory"
+location=$(jq -er '.destinations[0].records | if length==1 then .[0].manifest else error("coverage") end' "$work/inventory")
+local_file="$work/repository/stacks/$name/${location##*/}"
+remote "cat '${location#*:}'" >"$work/remote.json"
+jq -se '.[0].archive == .[1].archive and .[0].services == .[1].services' "$local_file" "$work/remote.json"
 compose down
-mv -- "$stack" "$work/original"
-"$kit/bin/docker-restore" "$work/retrieved/$name"
-restored=$(compose exec -T app /bin/busybox sha256sum /data/payload)
-[[ ${restored%% *} == "${payload%% *}" ]]
-compose down
-printf '%s\n' 'Remote backup, interrupted upload, retry, and restore VM acceptance passed.'
+mv "$stack" "$work/original"
+bin/docker-restore "$location" --dry-run --verify --offline
+[[ ! -e $stack ]]
+bin/docker-restore "$location" --offline --yes
+cmp "$stack/data/payload" "$work/original/data/payload"
+[[ -z $(compose ps -aq) ]]
+mv "$stack" "$work/restored"
+echo 'PASS independent fresh backup, verified identical archive, SSH restore and no automatic start'

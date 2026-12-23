@@ -7,7 +7,7 @@ Give an author the [standard](compose.md), [catalog](rules.json), the relevant e
 3. Make the smallest deliberate change. Keep readable constants in Compose. Prefer native interpolation defaults for installation differences. Keep secrets out of Git. Repeat the check and inspect the diff. A source warning alone does not establish operational danger.
 4. Use `docker-kit lint --resolved` only with trusted inputs and `docker-kit lint --runtime` for deployment evidence. For a readable preview of a trusted local deployment use `docker-kit show`. Only declared secrets and recognized references are masked. Review before sharing. Operators perform actual changes through ordinary Compose. A readiness report never grants permission.
 
-Use the [recipe guide](setup.md) for setup declarations, directory layout, ownership, secrets and canaries. Use [stack preferences](settings.md) for inheritance and deliberate exceptions. The recipe can be deployed entirely through native Compose once its documented prerequisites are present.
+Use the [recipe guide](setup.md) for setup declarations, directory layout, ownership, secrets and canaries. Use [stack preferences](settings.md) for inheritance and deliberate exceptions. See [backup policy and v1 recovery formats](backup.md) before selecting external data or scheduling retention. The recipe can be deployed entirely through native Compose once its documented prerequisites are present.
 
 ## Tested examples
 

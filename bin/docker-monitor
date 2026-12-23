@@ -44,6 +44,7 @@ Usage: docker-monitor health [--config FILE]
        docker-monitor outdated
 
 Health checks local Compose projects under the configured root (default /opt) and sends configured Kuma pushes.
+Health includes backup outcomes and freshness for enrolled stacks.
 Status shows the same checks without pushing or updating saved expectations.
 Updates checks registry metadata and can discover release tags and send mail.
 Outdated reads the last update check without using Docker or the network.
@@ -682,6 +683,10 @@ issue() {
 shopt -s nullglob
 : > "$work/validation"
 {
+    for marker in "$stack_root"/*/.docker-kit/restore-incomplete.json; do
+        directory=${marker%/.docker-kit/*}
+        printf '%s\n' "${directory##*/}"
+    done
     for compose_file in "$stack_root"/*/compose.yaml; do
         directory=${compose_file%/*}
         printf '%s\n' "${directory##*/}"
@@ -696,6 +701,10 @@ while IFS= read -r stack; do
         continue
     fi
     dir=$stack_root/$stack
+    if [[ -e $dir/.docker-kit/restore-incomplete.json || -L $dir/.docker-kit/restore-incomplete.json ]]; then
+        issue "$stack" 'incomplete restoration, review the marker and withheld files'
+        continue
+    fi
     if [[ ! -d $dir || -L $dir || ! -f $dir/compose.yaml || -L $dir/compose.yaml ]]; then
         issue "$stack" 'missing regular compose.yaml'
         continue
@@ -729,6 +738,7 @@ elif [[ -n $ids ]]; then
             {stack:$labels["com.docker.compose.project"], service:$labels["com.docker.compose.service"],
              dir:$labels["com.docker.compose.project.working_dir"], files:$labels["com.docker.compose.project.config_files"],
              container:(.Name | ltrimstr("/")), image_id:.Image, state:.State.Status, health:.State.Health.Status,
+             requested:.Config.Image, number:$labels["com.docker.compose.container-number"],
              probe:(if .Config.Healthcheck.Test == ["NONE"] then "disabled"
                     elif (.Config.Healthcheck.Test // [] | length) == 0 and .State.Health.Status == null
                     then "missing" else null end),
@@ -737,6 +747,12 @@ elif [[ -n $ids ]]; then
     else
         mv -T -- "$work/inspect.json" "$work/containers.json"
     fi
+fi
+
+if timeout -k 3 45 /usr/bin/python3 -I -B "$lib/backup_monitor.py" "$mode" "$stack_root" "$work" > "$work/backup"; then
+    cat "$work/backup" >> "$work/issues"
+else
+    issue '' 'backup inspection unavailable'
 fi
 
 if [[ $mode == health ]]; then
@@ -802,7 +818,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
         if $candidate.container != null then .container == $candidate.container
         elif $candidate.service != null then
             .stack == $candidate.stack and (.service == $candidate.service or .scope == "discovery")
-        else .stack == $candidate.stack end;
+        else .stack == $candidate.stack and .scope != "backup" end;
     def update_note($selected):
         $cache[0] as $saved |
         if $saved == null or $now < $saved.checked_at or $now >= $saved.expires_at
@@ -825,7 +841,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
         select(if ($model.services | has($service)) then $count > 0 else ($members | length) > 0 end) |
         (in_list($model.jobs; $service) or in_list($config.jobs; ($model.stack + "/" + $service))) as $job |
         ($members[] | examine($job)),
-        (if any($issues[]; .stack == "") or ($members | length) == $count then empty
+        (if any($issues[]; .stack == "" and .scope == "discovery") or ($members | length) == $count then empty
          else row($model.stack;$service;null;"DOWN";
              ("expected " + ($count|tostring) + ", found " + ($members|length|tostring) + " containers")) end)
     ]) as $all |

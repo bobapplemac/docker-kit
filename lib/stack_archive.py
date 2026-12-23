@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 from typing import NamedTuple
 
+import native
 import receiver as fs
 from receiver import Refusal, require
 from storage import clean, relative
@@ -39,15 +40,23 @@ class Entry(NamedTuple):
     mode: int
 
 
+DEPLOYMENT_INPUTS = {Path(n) for n in (*native.BASES, *native.OVERRIDES, ".docker-kit/restore.yaml")}
+
+
+def reserved(files):
+    return {p.with_name(p.name+".incomplete") for p in files} | {Path(native.RESTORE_MARKER)}
+
+
 def estimate(data, entries=0):
     # Allow for headers, block alignment, compressor overhead and the paired metadata.
-    result = data + entries*2048 + (1 << 20)
+    result = data + entries*2048 + fs.MAX_JSON + (1 << 20)
     return result + result//20
 
 
 class Inventory:
     def __init__(self, layout, collect=True):
         self.layout = layout
+        self.reserved = reserved(DEPLOYMENT_INPUTS)
         self.entries = [] if collect else None
         self.count = self.size = 0
         self.groups = Counter()
@@ -61,6 +70,8 @@ class Inventory:
         with fs.folder(layout.base) as (fd, _):
             self.walk(fd, ".", layout.base, layout.base, fs.mount_id(fd), 0)
         self.estimate = estimate(self.size, self.count)
+        require(all("size" in item for item in self.storage.values()),
+                "Archive inventory did not reach every selected storage resource.")
         for path in layout.declared:
             if path.is_relative_to(layout.base) and layout.covered(path):
                 require(path in self.visited, "A declared object was not reached by the inventory.")
@@ -71,11 +82,16 @@ class Inventory:
             self.visited = set()
         require(depth < 512, "Nesting limit exceeded. Narrow the archive scope.")
         clean(str(real))
+        local = path.relative_to(self.layout.base)
+        require(local not in self.reserved, "Reserved restore filename exists. Review incomplete artifacts.")
         fd = os.open(child, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
         try:
             require(os.readlink(f"/proc/self/fd/{fd}") == str(real), "Path changed during inventory.")
             info = os.fstat(fd)
             link = stat.S_ISLNK(info.st_mode)
+            if local in DEPLOYMENT_INPUTS:
+                require(stat.S_ISREG(info.st_mode) and fs.mount_id(fd) == mid,
+                        "Deployment inputs must be ordinary files on the stack filesystem.")
             if link:
                 self.links[path] = clean(os.readlink("", dir_fd=fd))
                 require(info.st_nlink == 1, "Hard-linked symlinks cannot be preserved safely.")
@@ -203,6 +219,9 @@ class Inventory:
     def verify(self, path, limit, hot=False):
         expected = iter(self.entries)
         total = 0
+        if hot:
+            for item in self.storage.values():
+                item["size"] = 0
         with path.open("rb") as compressed:
             reader = HashReader(compressed)
             with gzip.GzipFile(fileobj=reader, mode="rb") as plain:
@@ -220,6 +239,11 @@ class Inventory:
                         if entry.kind == "file":
                             require(hot or member.size == entry.stamp[-1], "Cold member size changed.")
                             total += member.size
+                            if hot and self.storage:
+                                name = Path(member.name).relative_to(self.layout.base.name)
+                                for ancestor in (name, *name.parents):
+                                    if item := self.storage.get("./"+str(ancestor)):
+                                        item["size"] += member.size
                         else:
                             require(not member.size, "Unexpected data in placeholder or link.")
                 require(next(expected, None) is None, "Archive missing planned members.")

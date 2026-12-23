@@ -61,16 +61,20 @@ def layer(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def bundle(*, tags=None, alias=False):
+def bundle(*, tags=None, alias=False, mismatch=False):
     config = b'{"os":"linux","architecture":"amd64"}'
     ident = "sha256:"+layer(config)
     path = "blobs/sha256/"+ident[7:]
-    descriptor = dict(digest=ident, size=len(config))
+    other = b'{"os":"linux","architecture":"arm64"}' if mismatch else config
+    oci = json.dumps(dict(schemaVersion=2, layers=[], config=dict(
+        digest="sha256:"+layer(other), size=len(other)))).encode()
+    descriptor = dict(digest="sha256:"+layer(oci), size=len(oci))
     if alias:
         descriptor["annotations"] = {"org.opencontainers.image.ref.name":"moved"}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as archive:
-        for name, raw in {path:config, "manifest.json":json.dumps([dict(Config=path, Layers=[], RepoTags=tags)]).encode(),
+        for name, raw in {path:config, "blobs/sha256/"+layer(other):other,
+                          "blobs/sha256/"+layer(oci):oci, "manifest.json":json.dumps([dict(Config=path, Layers=[], RepoTags=tags)]).encode(),
                           "index.json":json.dumps(dict(manifests=[descriptor])).encode()}.items():
             member = tarfile.TarInfo(name)
             member.size = len(raw)
@@ -83,7 +87,7 @@ class Manifests(Temp):
     def test_image_safety(self):
         buf, ident = bundle()
         self.assertEqual(images.inspect_archive(buf, ident, "linux/amd64")["size"], len(buf.getvalue()))
-        for stream, image_id in [bundle(tags=["moved"]), bundle(alias=True), (bundle()[0], SECOND)]:
+        for stream, image_id in [bundle(tags=["moved"]), bundle(alias=True), bundle(mismatch=True), (bundle()[0], SECOND)]:
             self.assertRaises(fs.Refusal, images.inspect_archive, stream, image_id, "linux/amd64")
         self.assertRaises(fs.Refusal, images.inspect_archive, bundle()[0], ident, "linux/arm64")
 
@@ -128,6 +132,13 @@ class Manifests(Temp):
         self.assertFalse(live)
         item = services["app"]["replicas"][0]
         self.assertEqual((item["observed"], item["source"]), (TIME,"manifest"))
+        current = {"services":{"app":{"image":"app:v2"},"worker":{"build":{}}}}
+        history, _, _ = images.collect(base,current,[],[catalog],lambda _:None)
+        self.assertEqual(set(history), {"app","worker"})
+        self.assertEqual(history["app"]["image"], "app:v2")
+        self.assertEqual(history["app"]["replicas"][0]["image"],"app:v1")
+        history, _, _ = images.collect(base,{"services":{}},[],[catalog],lambda _:None)
+        self.assertTrue(history["app"]["historical_only"])
         with patch.object(images, "inspect", return_value={SECOND:FACTS}):
             record = images.observe(MODEL, [container(SECOND)])
         repo.save(images.last_path(base), dict(record, path=str(base)))

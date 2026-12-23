@@ -359,7 +359,7 @@ def descend(root, parts, create=False, secure=False):
         os.close(fd)
 
 
-def inventory(root):
+def inventory(root, *, stacks_only=False):
     """One bounded response. Read manifests and file identities only, never follow trust failures."""
     result = {}
     budget = 64 << 20
@@ -367,6 +367,8 @@ def inventory(root):
     def visit(fd, prefix):
         nonlocal budget
         for name in sorted(os.listdir(fd)):
+            if not prefix and stacks_only and name != "stacks":
+                continue
             if TEMP.fullmatch(name) or not prefix and name == MARKER:
                 continue
             parts = [*prefix, name]
@@ -375,24 +377,22 @@ def inventory(root):
             require(budget > 0, "Inventory exceeds metadata inspection limit.")
             if not prefix and name in ("stacks", "images") or prefix == ["stacks"] and STACK.fullmatch(name):
                 try:
-                    child = subdir(fd, name)
+                    with descend(fd, [name], secure=True) as child:
+                        visit(child, parts)
                 except (Refusal, OSError):
                     result[key] = {"error": "Unreadable or unsafe repository directory."}
-                else:
-                    try:
-                        visit(child, parts)
-                    finally:
-                        os.close(child)
                 continue
             if not location(parts):
                 result[key] = {"error": "Unrecognized entry. Left untouched."}
                 continue
             try:
-                if name.endswith(".json"):
-                    result[key] = metadata(fd, name)
-                    budget -= result[key]["stamp"][-1]
-                else:
-                    with reading(fd, name) as (_, stamp):
+                with reading(fd, name) as (src, stamp):
+                    trusted(src.fileno(), final=True)
+                    if name.endswith(".json") and not stacks_only:
+                        result[key] = metadata(fd, name)
+                        require(result[key]["stamp"] == stamp, "Metadata changed during inspection.")
+                        budget -= stamp[-1]
+                    else:
                         result[key] = dict(stamp=stamp)
             except (Refusal, OSError):
                 result[key] = {"error": "Missing, unreadable or malformed entry."}
@@ -404,6 +404,68 @@ def inventory(root):
     visit(root, [])
     require(budget >= 0, "Inventory exceeds metadata inspection limit.")
     return result
+
+
+def stack_version(rows):
+    """Cheap reachability guard. Recheck stack directory entries without reading file contents."""
+    stamps = {name: row.get("stamp") for name, row in rows.items() if name.split("/")[0] == "stacks"}
+    require(all(stamps.values()), "Untrusted stack inventory. Reinspect before image cleanup.")
+    return hashlib.sha256(encode(stamps)).hexdigest()
+
+
+def fingerprint(data):
+    return hashlib.sha256(encode({k:v for k,v in data.items() if k != "verification"})).hexdigest()
+
+
+def pairs(root, proofs):
+    """Bounded set of recovery points or image prerequisites, without full archive reads."""
+    for name, (stamp, record) in proofs.items():
+        parts = (name+".json").split("/")
+        require(location(parts), "Unexpected pair name.")
+        with descend(root, parts[:-1], secure=True) as directory:
+            with reading(directory, parts[-1]) as (src, _):
+                trusted(src.fileno(), final=True)
+                data = metadata(directory, parts[-1])["data"]
+                check = data.get("verification") or {}
+                require(fingerprint(data) == record and check.get("result") != "failed" and not check.get("reason"),
+                        "Required recovery point or image changed or failed verification.")
+            with reading(directory, parts[-1][:-5]+".tar.gz", stamp) as (src, _):
+                trusted(src.fileno(), final=True)
+
+
+def checked_update(fd, name, request, guard):
+    """Keep simultaneous human notes and protection changes. Never certify a replacement."""
+    current = metadata(fd, name)
+    before = request["before"]
+    data = current["data"]
+    if current["sha256"] != request["previous"]:
+        def fixed(record):
+            return {k:v for k,v in record.items() if k not in ("note", "protected")}
+        require(encode(fixed(data)) == encode(fixed(before)) and type(data.get("protected")) is bool
+                and isinstance(data.get("note", ""), str) and len(data.get("note", "")) <= 4096
+                and data.get("note", "").isprintable(), "Manifest changed during verification.")
+    result = request["verification"]
+    archive = name[:-5]+".tar.gz"
+
+    def stamp():
+        try:
+            with reading(fd, archive) as (_, value):
+                return value
+        except FileNotFoundError:
+            return None
+
+    observed = stamp()
+    changed = observed != request["stamp"]
+    if changed:
+        result = dict(before.get("verification") or {}, last_attempt=result["last_attempt"],
+                      result="failed", reason="Archive changed during verification.")
+
+    def recheck():
+        guard()
+        require(stamp() == observed, "Archive changed during verification update.")
+
+    write(fd, name, dict(data, verification=result), guard=recheck, previous=current["sha256"])
+    require(not changed, "Archive changed during verification. Inspect and verify again.")
 
 
 def execute(request, src=None, dest=None):
@@ -434,6 +496,17 @@ def execute(request, src=None, dest=None):
         if not readonly:
             check_base(root, path, request)
         if op == "preflight":
+            if stack := request.get("stack"):
+                require(STACK.fullmatch(stack), "Invalid stack name.")
+                try:
+                    with descend(root, ["stacks",stack], secure=True) as child:
+                        require(os.access(".", os.W_OK | os.X_OK, dir_fd=child), "Check stack archive access.")
+                        if request["probe"]:
+                            write(child, "unused", {}, guard=lambda: check_base(root, path, request), probe=True)
+                except FileNotFoundError:
+                    with descend(root, ["stacks"], secure=True) as parent:
+                        require(stack not in os.listdir(parent), "Cannot inspect stack archive directory.")
+            pairs(root, request.get("proofs", {}))
             for part in ("images", "stacks"):
                 with descend(root, [part], secure=True) as fd:
                     require(os.access(".", os.W_OK | os.X_OK, dir_fd=fd), "Check destination write access.")
@@ -448,6 +521,10 @@ def execute(request, src=None, dest=None):
                 check_base(root, path, request)
                 with descend(root, parts[:-1], secure=True) as current:
                     require(os.path.samestat(os.fstat(current), os.fstat(fd)), "Repository directory changed.")
+                pairs(root, request.get("proofs", {}))
+                if "publication" in request:
+                    with reading(fd, name[:-5]+".tar.gz", request["publication"]):
+                        pass
             name = parts[-1]
             if op == "verify":
                 with reading(fd, name, request["stamp"]) as (source, _):
@@ -455,6 +532,11 @@ def execute(request, src=None, dest=None):
             if op == "publish":
                 require(name.endswith(".tar.gz"), "Expected an archive.")
                 write(fd, name, src, transfer=request["transfer"], guard=guard)
+                with reading(fd, name) as (_, stamp):
+                    return stamp
+            elif op == "checked":
+                require(name.endswith(".json"), "Expected metadata.")
+                checked_update(fd, name, request, guard)
             elif op == "edit":
                 require(name.endswith(".json"), "Expected metadata.")
                 write(fd, name, request["data"], guard=guard, previous=request.get("previous"))
@@ -466,6 +548,9 @@ def execute(request, src=None, dest=None):
                         "Manifest changed during maintenance.")
                 with reading(fd, archive, request["stamp"]):
                     pass
+                if request.get("version"):
+                    require(stack_version(inventory(root, stacks_only=True)) == request["version"],
+                            "Stack inventory changed. Repeat inspection before GC.")
                 os.unlink(archive, dir_fd=fd)
                 os.fsync(fd)
                 guard()

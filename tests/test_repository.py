@@ -135,6 +135,17 @@ class Repository(Temp):
             pass
         self.assertEqual(len(list(self.root.glob("*/foreign"))), 1)
 
+    def test_moved_staging(self):
+        stage = repo.Stage(self.spec)
+        with self.assertRaises(fs.Refusal), stage.use() as work:
+            (work.path/"stack.tar.gz").touch()
+            moved = (stage.root/work.receipt["name"]).rename(self.base/"moved")
+            self.assertRaises(fs.Refusal,work.check)
+        self.assertTrue(stage.record.exists())
+        self.assertTrue((moved/"stack.tar.gz").exists())
+        with self.assertRaises(fs.Refusal), stage.use():
+            self.fail("Moved invocation must be reviewed.")
+
     def test_lock_matrix(self):
         operations = ("backup", "verify", "prune", "gc", "restore", "setup")
         for a in operations:

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 
+import backup_policy as policy
 import receiver as fs
 from receiver import require
 import repository as repo
@@ -64,6 +65,8 @@ def verification(at, old=None, reason=None, interrupted=False):
     data = dict(old or {})
     data["last_attempt"] = at
     if interrupted:
+        if data.get("result") == "failed":
+            data.setdefault("reason", "Previous verification failed.")
         data["result"] = "interrupted"
     elif reason:
         data.update(result="failed", reason=reason)
@@ -123,6 +126,8 @@ def storage_entry(name, item):
         return False
     if kind == "symlink" and not text(item["target"]):
         return False
+    if any(k in item and not text(item[k]) for k in ("source", "target")):
+        return False
     if "omitted" in item and not (item["omitted"] is True and item["backup"] == "mountpoint"):
         return False
     if "canary" in item and not relative(item["canary"]):
@@ -158,7 +163,9 @@ def deployment(services, images):
     for ident, item in images.items():
         if type(item["archived"]) is not bool or ident in current and not item["archived"]:
             return False
-        if item["archived"] and not image_details(item):
+        if "image_size" in item and not number(item["image_size"]):
+            return False
+        if (item["archived"] or "platform" in item or "repository_digests" in item) and not image_details(item):
             return False
     return True
 
@@ -176,8 +183,10 @@ def validate(data, expected=None):
             files = model["files"]
             ok = (ok and consistent(data, "started") and consistent(data, "completed")
                   and number(data["duration_seconds"]) and data["mode"] in ("cold", "hot")
-                  and number(archive["uncompressed_size"]) and type(data.get("protected", False)) is bool
+                  and number(archive["uncompressed_size"]) and type(data["protected"]) is bool
                   and (data.get("note", "") == "" or text(data["note"]))
+                  and isinstance(data.get("tags", []), list)
+                  and all(policy.NAME.fullmatch(t) for t in data.get("tags", []))
                   and text(data["stack_path"]) and data["stack_path"].startswith("/")
                   and fs.STACK.fullmatch(model["project"]) and type(model["drift"]) in (bool, type(None))
                   and isinstance(files, list) and files and len(set(files)) == len(files)
@@ -187,6 +196,12 @@ def validate(data, expected=None):
                   and all(text(p) for p in data.get("excluded_binds", []))
                   and all(storage_entry(k, v) for k, v in data["storage"].items())
                   and deployment(data["services"], data["images"]))
+            if ok:
+                for key, resource in data["storage"].items():
+                    if "canary" in resource:
+                        canary = data["storage"].get(key+"/"+resource["canary"], {})
+                        if canary.get("backup") == "mountpoint" and not canary.get("omitted"):
+                            ok = False
         elif schema == IMAGE:
             name = library(data["image_id"])
             ok = (ok and image_details(data) and consistent(data, "archived")
@@ -237,20 +252,35 @@ class Pair:
     def usable(self):
         return self.complete and not self.failure
 
-    def remove(self, destination):
+    def proof(self):
+        require(self.usable, "Required recovery pair is incomplete or damaged.")
+        return self.stamp, fs.fingerprint(self.data)
+
+    def remove(self, destination, **guards):
         require(self.usable, "Cannot delete an incomplete or damaged pair.")
-        destination.remove(self.name+".json", self.previous, self.stamp)
+        destination.remove(self.name+".json", self.previous, self.stamp, **guards)
 
 
 class Catalog:
     """Inventory is derived. Never discard a reference merely because its archive failed."""
-    def __init__(self, destination):
+    def __init__(self, destination, *, concurrent=False):
         raw = destination.inventory()
+        if concurrent:
+            for path in list(raw):
+                if path.endswith(".tar.gz") and path[:-7]+".json" not in raw:
+                    with repo.publishing(destination, path[:-7], observe=True) as active:
+                        if active:
+                            del raw[path]
+                        else:
+                            # The publisher might have finished while the inventory travelled over SSH.
+                            raw = destination.inventory()
+                            break
         self.errors = {}
         self.stacks = defaultdict(list)
         self.images = {}
         self.affected = set()
         self.entries = set(raw)
+        self.version = None if any("error" in v for v in raw.values()) else fs.stack_version(raw)
         for key, row in sorted(raw.items()):
             if "error" in row:
                 self.errors[key] = row["error"]
@@ -278,9 +308,11 @@ class Catalog:
                 if not pair.usable:
                     self.affected.add(stack)
                 for ident, item in pair.data["images"].items():
-                    if not item["archived"]:
-                        continue
                     image = self.images.get(ident)
+                    if not item["archived"]:
+                        if image and not image.usable:
+                            self.affected.add(stack)
+                        continue
                     if not image or item["platform"] != image.data["platform"]:
                         self.errors[pair.name+".json"] = "Missing or inconsistent referenced image."
                         self.affected.add(stack)

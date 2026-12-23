@@ -6,6 +6,11 @@
 
 - Share `accounts`, `directories` and `files` directly in each [configuration layer](standards/settings.md). Remove the setup wrapper from those declarations. Existing wizard history and permission review stay intact.
 
+- Add [backup setup](docs/backup-restore.md), explicit enrollment, tagged selection, private staging and independent owned filesystem or SSH destinations. Choose cold or opt into hot capture. Recheck required storage and original container identities before recovery. Ordinary configuration drift warns and proceeds.
+- Establish [portable v1 archives](standards/backup.md#portable-repository) with SHA-256 manifests, a shared library of exact deployed images, selective storage inclusion, protected points, sequential retention, verification, image GC and status. Keep scheduling in operator-managed cron and alert through [monitor](docs/monitor.md#backup-health).
+- Restore a trusted manifest into new storage with explicit mapping, interruption evidence and offline image recovery. Preserve existing tags by default on conflict. Startup stays manual.
+- Review [upgrade steps](docs/host.md#migrate-earlier-installations) for pigz and existing jobs. Previous CLI forms and tarball plus checksum recovery require manual review. No automatic migration or deletion of legacy data.
+
 ## r18 · 2026-12-20
 
 - Correct the [setup plan](docs/setup.md) and permission prompts. Count only changed descendants as recursive work. Distinguish an explicit file inheriting a parent rule from changes beneath a directory. Keep the same default-No confirmations and expose both scopes in lint JSON.

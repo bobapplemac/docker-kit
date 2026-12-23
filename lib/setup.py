@@ -802,6 +802,9 @@ def run():
             return 2
     with administrator(admin):
         _, path = projects.select(args)
+        if native.incomplete(path.parent):
+            print("Incomplete restoration. Inspect .docker-kit/restore-incomplete.json before setup.", file=sys.stderr)
+            return 5
         if not projects.present(path):
             print("No Compose file here. Use docker-kit setup STACK|PATH.", file=sys.stderr)
             return 2

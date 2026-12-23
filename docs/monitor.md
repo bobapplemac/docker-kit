@@ -14,6 +14,16 @@ Trusted [ignored stacks](../standards/settings.md) drop out of automatic health 
 
 Health and status use the shared Compose model checks in [checks.py](checks.md). Validation warnings appear in the local report and do not affect service health or Kuma status. Use [lint](lint.md) to review stack layout and storage.
 
+## Backup health
+
+Check `sudo docker-backup status` for recorded operations and `sudo docker-backup list` for actual manifests. Health cycles evaluate backup outcomes and notify through the existing monitor path. Status inspects without saving transitions. A remaining restore marker reports an incomplete recovery even with no Compose file.
+
+For each enrolled stack and applicable destination the [inheritable thresholds](../standards/backup.md#settings) default to 48 hours since successful capture, 45 days for retained verification evidence, seven days for prune and seven days for image GC. Set an individual duration to zero to disable that age check. Known failures, partial results, interruptions and damaged or unavailable repositories remain actionable. Use local and host defaults under `monitor.backup` and `defaults.monitor.backup` respectively. The host's top-level monitor service settings remain separate.
+
+The next health cycle checks local outcomes, including failures at omitted targets and orphan observations from maintenance. The monitor emits changes and recoveries, while Push monitors still receive scheduled heartbeats. Manifest summaries are cached for up to ten minutes and refreshed on changes to applicable results. Verification uses actual manifest timestamps, including those of required images. Missing evidence and an unreachable destination need separate investigation. A failed scan cannot prove recovery. Inspect the underlying repository before acting.
+
+Health can keep last-observed image IDs and original observation times for enrolled deployments. Absence does not erase them. Monitoring is optional for capture and never runs a backup or infers scheduling from cron. Align freshness with the [actual jobs](backup-restore.md#scheduling).
+
 ## Expected services
 
 Health inspection includes [declared storage prerequisites](checks.md). Check mounts, links and canaries before investigating a missing storage observation. Monitoring never creates markers or uses saved setup progress or lint waivers as evidence of availability.

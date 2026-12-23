@@ -1,6 +1,6 @@
 # Development roadmap
 
-Each step needs separate authorization. The command examples and policy sketches here describe future interfaces. For current behavior see the [operator guides](../../README.md) and [architecture](architecture.md).
+Future steps need separate authorization. Keep them separate from the current foundation. For current behavior see the [operator guides](../../README.md) and [architecture](architecture.md).
 
 ## Current foundation
 
@@ -10,11 +10,11 @@ Each step needs separate authorization. The command examples and policy sketches
 
 ## H · Backup and restoration
 
-Prioritize H ahead of F and G in r19. Include only runtime evidence needed for [backup and recovery](../backup-restore.md). Share accounts, directories and files across preparation, inspection and backup. Keep operational identity checks independent of advisory drift, completion history and lint preferences.
+H moves ahead of F and G in r19. The included portion of F covers actual image IDs and replicas, advisory drift, optional last-observed evidence and live storage rechecks for [backup and recovery](../backup-restore.md). Share accounts, directories and files across preparation, inspection and backup. Keep operational identity checks independent of advisory drift, completion history and lint preferences.
 
 ### Stack policy
 
-Use explicit enrollment, cold by default, with persistent whole-stack hot opt-in and a per-run `--cold` override. Keep direct external binds outside the archive. Preserve links and empty mountpoints unless specifically materialized. Use private staging, owned filesystem or SSH destinations, portable tar.gz and versioned JSON pairs, exact deployed images, guarded restore, verification and sequential retention. Keep manual recovery possible without Docker Kit. Leave bulk restore, exclusion patterns, alternate transports, retries, automatic repair and execution histories deferred.
+Use explicit enrollment, cold by default, with persistent whole-stack hot opt-in and a per-run `--cold` override. Keep direct external binds outside the archive. Preserve links and empty mountpoints unless specifically materialized. Use private staging, owned filesystem or SSH destinations, portable tar.gz and versioned JSON pairs, exact deployed images, guarded restore, verification and sequential retention. Keep [manual recovery](../backup-restore.md#manual-and-legacy-recovery) possible without Docker Kit. Preserve [v1 formats](../../standards/backup.md#portable-repository) and unknown optional metadata. Extend incompatible formats under new schema identifiers only. Use operator-managed cron and independent monitor freshness. Verify representative restores before retiring existing backup routines. Leave bulk restore, exclusion patterns, alternate transports, retries, automatic repair and execution histories deferred.
 
 ## F · Runtime evidence
 
