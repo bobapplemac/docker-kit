@@ -876,12 +876,12 @@ def setup_advice(reviews, data, state, plan):
                             "Declare secret: true to mask this variable, or false for an intentional public value.",
                             {"environment": {name: {"secret":True}}}, service, doc.location(node))
 
-    for name, spec in state.values.get("setup", {}).get("directories", {}).items():
+    for name, spec in state.values.get("directories", {}).items():
         for prop in ("file_mode", "directory_mode"):
             if prop in spec and int(spec[prop],8) & 2:
                 suggest("SET-03", "recursive-mode", f"Review world-writable {prop} on {name}.",
                         "Limit descendant access to the application identities that need it.",
-                        {"setup":{"directories":{name:{prop:format(int(spec[prop], 8) & ~2, "04o")}}}})
+                        {"directories":{name:{prop:format(int(spec[prop], 8) & ~2, "04o")}}})
     if not plan or not plan.full or {"*", "volumes"} & plan.env.private_fields:
         return
     base = plan.env.base
@@ -911,25 +911,25 @@ def setup_advice(reviews, data, state, plan):
                     patch = {section:{obj.key if obj else name:{"require_mount":"<mounted filesystem>"}}}
                     suggest("SET-01","external-verification", f"Verify external storage for {name}.",
                             "Declare the actual mount where applicable. Ordinary root-filesystem data may need no mount.",
-                            {"setup":patch}, service)
+                            patch, service)
                 if external and section == "directories" and not (obj and obj.canary):
                     suggest("SET-01","canary", f"Consider a storage canary for {name}.",
                             "Select a regular file on the intended storage.",
-                            {"setup":{"directories":{obj.key if obj else name:{"canary":".online"}}}}, service, info=True)
+                            {"directories":{obj.key if obj else name:{"canary":".online"}}}, service, info=True)
                 if obj or not local:
                     continue
                 if link:
                     suggest("SET-01", "symlink", f"Link {name} lacks preparation instructions.",
                             "Confirm the intended target before declaring it.",
-                            {"setup":{section:{name:{"symlink":"<verified target>"}}}}, service, info=True)
+                            {section:{name:{"symlink":"<verified target>"}}}, service, info=True)
                 elif not path.exists():
                     suggest("SET-01", "missing-source", f"Missing undeclared bind source {name}.",
                             "Confirm file or directory type first. Distribute nonempty configuration with the recipe.",
-                            {"setup":{"directories":{name:{}}}}, service)
+                            {"directories":{name:{}}}, service)
                 elif path.is_dir():
                     suggest("SET-01", "directory", f"Directory {name} lacks preparation instructions.",
                             "Specify ownership and permissions if required.",
-                            {"setup":{"directories":{name:{}}}}, service, info=True)
+                            {"directories":{name:{}}}, service, info=True)
             except (ValueError, OSError, RuntimeError):
                 continue
 

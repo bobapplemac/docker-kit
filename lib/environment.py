@@ -244,8 +244,8 @@ class Environment:
                                 if key_name in state.classified:
                                     self.private_texts.add(text)
                         supplied.add(key_name)
-        for group in state.values.get("setup", {}).values():
-            for spec in group.values():
+        for group in ("directories", "files"):
+            for spec in state.values.get(group, {}).values():
                 self.texts.extend(v for v in spec.values() if isinstance(v, str) and "$" in v)
         for name, spec in self.metadata.items():
             if "$" in spec.get("default", ""):

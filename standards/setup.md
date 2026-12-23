@@ -43,17 +43,16 @@ x-docker-kit:
     POSTGRES_PASSWORD: {generate: "hex:32"}
     NCDATA_PATH: {default: "/mnt/ncdata"}
     SMTP_PASSWORD: {secret: true}
-  setup:
-    directories:
-      ./nextcloud/html: {owner: "33", mode: "0755"}
-      ./nextcloud/ncdata:
-        symlink: "${NCDATA_PATH}"
-        require_mount: true
-        canary: ".ncdata"
-      ./postgres/data: {owner: "999", mode: "0700"}
-      ./postgres/initdb: {mode: "0755", file_mode: "0644"}
-    files:
-      ./nextcloud/servername.conf: {mode: "0644"}
+  directories:
+    ./nextcloud/html: {owner: "33", mode: "0755"}
+    ./nextcloud/ncdata:
+      symlink: "${NCDATA_PATH}"
+      require_mount: true
+      canary: ".ncdata"
+    ./postgres/data: {owner: "999", mode: "0700"}
+    ./postgres/initdb: {mode: "0755", file_mode: "0644"}
+  files:
+    ./nextcloud/servername.conf: {mode: "0644"}
 ```
 
 ## Deployment variables
@@ -82,7 +81,7 @@ Classify credentials explicitly. A generator is secret by default. Declared secr
 
 ## Directories and files
 
-Use `setup.directories` and `setup.files`, keyed by a host path such as `./data` or by a [bind reference](#bind-references). A declaration like `./data: {}` prepares a missing directory. New local files start empty. Distribute real configuration and seed data with the recipe. Existing content stays intact. A wrong type requires manual resolution, even for an empty object.
+Use `directories` and `files`, keyed by a host path such as `./data` or by a [bind reference](#bind-references). A declaration like `./data: {}` prepares a missing directory. New local files start empty. Distribute real configuration and seed data with the recipe. Existing content stays intact. A wrong type requires manual resolution, even for an empty object.
 
 | Attribute | Scope |
 |---|---|
@@ -109,11 +108,10 @@ New directories default to `0755` and files to `0644`, owned by the invoking adm
 ## Bind references
 
 ```yaml
-setup:
-  directories:
-    "postgres:/var/lib/postgresql/data": {owner: "999"}
-  files:
-    "postgres:/docker-entrypoint-initdb.d/00-settings.sql": {mode: "0644"}
+directories:
+  "postgres:/var/lib/postgresql/data": {owner: "999"}
+files:
+  "postgres:/docker-entrypoint-initdb.d/00-settings.sql": {mode: "0644"}
 ```
 
 Use the service **key** and absolute container target. Prefer direct stack-relative host paths when clearer. A reference is equally compliant and is useful when the source is parameterized. Native Compose resolves short or long syntax, overrides and profiles. An exact match wins, otherwise use the deepest containing bind. An intervening volume, config, secret or tmpfs cannot be silently skipped. Container read-only access does not prohibit host preparation. Use one authoritative declaration per resolved object. Ambiguity, duplicate objects, traversal, unresolved input and secret-derived host paths prevent preparation.
@@ -131,12 +129,11 @@ Explicit external permissions or recursive changes need extra care. Run with wri
 ## Dedicated accounts
 
 ```yaml
-setup:
-  accounts:
-    ignition: {uid: 2003}
-    worker: {uid: 2010, gid: 2011}
-  directories:
-    ./worker: {owner: "worker", mode: "0750"}
+accounts:
+  ignition: {uid: 2003}
+  worker: {uid: 2010, gid: 2011}
+directories:
+  ./worker: {owner: "worker", mode: "0750"}
 ```
 
 Use a fixed positive UID. The optional GID defaults to that UID. The group uses the same name. A new system user has a locked password, a non-login shell, no created home, `/nonexistent` as its home path and no added supplementary memberships. A matching dedicated group may be reused. Check both numeric IDs and names on the host. Conflicts, privileged identities and unsuitable existing accounts require manual review. Reset, stack removal and toolkit removal leave accounts in place.

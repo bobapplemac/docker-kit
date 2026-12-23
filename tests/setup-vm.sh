@@ -39,13 +39,12 @@ name: kit-setup-proof
 x-docker-kit:
   environment:
     STORE: {required: true}
-  setup:
-    directories:
-      ./seed: {file_mode: "0640"}
-      ./tree: {file_mode: "0644"}
-      ./data: {symlink: "${STORE}", require_mount: true, canary: .online}
-    files:
-      ./seed/new: {mode: "0600"}
+  directories:
+    ./seed: {file_mode: "0640"}
+    ./tree: {file_mode: "0644"}
+    ./data: {symlink: "${STORE}", require_mount: true, canary: .online}
+  files:
+    ./seed/new: {mode: "0600"}
 
 services:
   app:
@@ -76,7 +75,7 @@ mount -t tmpfs -o size=12m tmpfs "$store"
 mkdir "$store/nested"
 mount --bind "$work/bind" "$store/nested"
 mkdir -p .docker-kit
-echo 'setup: {directories: {./data: {file_mode: "0644"}}}' >.docker-kit/config.yaml
+echo 'directories: {./data: {file_mode: "0644"}}' >.docker-kit/config.yaml
 reject run --yes
 [[ ! -e $store/.online && $(stat -c%a "$store/nested/keep") == 600 ]]
 umount "$store/nested"

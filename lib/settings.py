@@ -17,6 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import yaml
+import backup_policy as policy
 import config
 import disclosure
 import lint
@@ -26,7 +27,7 @@ import show
 from localfiles import LOCAL, private_directory
 
 ENV_FIELDS = ("description", "required", "secret", "generate", "default")
-COMMON = ("owner", "mode", "symlink", "require_mount")
+COMMON = ("owner", "mode", "symlink", "require_mount", "backup")
 DIRECTORY = COMMON + ("recursive_owner", "directory_mode", "file_mode", "canary")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,30}")
 VARIABLE = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]{0,127}")
@@ -41,17 +42,16 @@ def valid_path(text, *, relative=False):
 
 def fields(path):
     if not path:
-        return ("ignore", "lint", "environment", "setup")
+        return ("ignore", "lint", "environment", "accounts", *policy.SCOPE, *policy.DEFAULTS)
+    if path[0] in policy.DEFAULTS:
+        return policy.fields(path)
     if path == ("lint",):
         return ("waivers",)
-    if path == ("setup",):
-        return ("directories", "files", "accounts")
-    if path in (("environment",), ("lint", "waivers")) or path[0] == "setup" and len(path) == 2:
+    if path == ("lint", "waivers") or len(path) == 1 and path[0] in ("environment", "accounts", *policy.SCOPE):
         return ()  # User-defined keys
-    if len(path) == 2 and path[0] == "environment":
-        return ENV_FIELDS
-    if len(path) == 3 and path[0] == "setup":
-        return {"accounts": ("uid", "gid"), "directories": DIRECTORY, "files": COMMON}[path[1]]
+    if len(path) == 2:
+        return {"environment": ENV_FIELDS, "accounts": ("uid", "gid"),
+                "directories": DIRECTORY, "files": COMMON}.get(path[0])
     return None
 
 
@@ -69,7 +69,7 @@ def owner_syntax(text):
 
 
 
-BUILTIN = {"ignore": False, "lint": {"waivers": {}}}
+BUILTIN = {"ignore": False, "lint": {"waivers": {}}, **policy.DEFAULTS}
 LAYERS = ("builtin", "host", "recipe", "local", "cli")
 SELECTOR = re.compile(r"([A-Z]+-\d+)(?:/([a-z0-9-]+))?(?:@([a-zA-Z0-9_.-]+))?")
 
@@ -141,7 +141,7 @@ class Settings:
                 here = (*path, key)
                 entry = dict(source=layer, file=getattr(self, "file", layer),
                              **(locations or {}).get(here, {}))
-                if isinstance(value, dict) and "inherit" not in value:
+                if isinstance(value, dict) and not isinstance(value.get("inherit"), str):
                     if value:
                         apply(dest.setdefault(key, {}), value, here)
                         continue
@@ -179,7 +179,7 @@ class Settings:
             self.problem("Use explicit configuration without tags, aliases or anchors.", node)
             return
         if node.mapping:
-            if "inherit" in node.fields():
+            if "inherit" in node.fields() and not node.fields()["inherit"].mapping:
                 target = node.fields()["inherit"]
                 if (not path or len(node.children) != 2 or target.opaque or target.event.anchor or
                         target.value not in LAYERS[:LAYERS.index(self.layer)] or
@@ -216,7 +216,11 @@ class Settings:
                     if not VARIABLE.fullmatch(key) or key in native.CONTROLS | {"PWD", "LC_ALL"}:
                         self.problem("Use an application variable name without process controls.", k)
                         continue
-                elif path == ("setup", "accounts"):
+                elif path == policy.DEST:
+                    if len(key) > 128 or not policy.NAME.fullmatch(key) or key in ("default", "all"):
+                        self.problem("Use a lowercase kebab-case destination name other than default or all.", k)
+                        continue
+                elif path == ("accounts",):
                     if not ACCOUNT.fullmatch(key) or key in ("root", "nobody"):
                         self.problem("Use a nonprivileged system account name.", k)
                         continue
@@ -232,6 +236,12 @@ class Settings:
             return result
         value = node.value
         plain = not getattr(node.event, "style", None)
+        if path and path[0] in policy.DEFAULTS and fields(path) is None:
+            try:
+                return policy.decode(node, path)
+            except ValueError as error:
+                self.problem(str(error), node)
+                return
         if value is None or plain and value.lower() in ("null", "", "~"):
             self.problem("Supply a value. Lists and null cannot reset settings.", node)
         elif fields(path) is not None:
@@ -271,6 +281,8 @@ class Settings:
                     not value.isprintable() or "$" not in value and prop != "symlink"
                     and not valid_path(value, relative=prop == "canary")):
                 self.problem("Use a valid storage path. Canaries must stay inside the directory.", node)
+            elif prop == "backup" and path[0] in policy.SCOPE and value not in policy.TYPES:
+                self.problem("Choose contents, symlink or mountpoint.", node)
             elif prop == "owner" and "$" not in value and not owner_syntax(value):
                 self.problem("Use a quoted UID, UID:GID, user or user:group.", node)
             else:
@@ -281,14 +293,27 @@ class Settings:
             if "generate" in spec and "default" in spec:
                 self.file = self.winner(("environment", name, "generate"))["file"]
                 self.problem(f"{name} cannot have both generate and default.")
-        setup = self.values.get("setup", {})
-        for account, spec in setup.get("accounts", {}).items():
+        backup = self.values.get("backup")
+        if backup:
+            for name, place in [("staging", backup["staging"]), *backup["destinations"].items()]:
+                path = ("backup", "staging") if place is backup["staging"] else (*policy.DEST, name)
+                self.file = self.winner(path)["file"]
+                if "path" not in place:
+                    self.problem(f"Specify a path for {name}.")
+                elif isinstance(mount := place.get("require_mount"), str) and not Path(place["path"]).is_relative_to(mount):
+                    self.problem(f"Place {name} on its required mount.")
+        for group in policy.SCOPE:
+            for key, spec in self.values.get(group, {}).items():
+                if spec.get("backup") == "mountpoint" and spec.get("symlink"):
+                    self.file = self.winner((group, key, "backup"))["file"]
+                    self.problem("A symlink cannot be archived as a mountpoint.")
+        for account, spec in self.values.get("accounts", {}).items():
             if "uid" not in spec:
-                self.file = self.winner(("setup", "accounts", account))["file"]
+                self.file = self.winner(("accounts", account))["file"]
                 self.problem(f"Specify a uid for {account}.")
-        for key, spec in setup.get("directories", {}).items():
+        for key, spec in self.values.get("directories", {}).items():
             if spec.get("recursive_owner") and "owner" not in spec:
-                self.file = self.winner(("setup", "directories", key, "recursive_owner"))["file"]
+                self.file = self.winner(("directories", key, "recursive_owner"))["file"]
                 self.problem(f"Specify owner before recursive_owner for {key}.")
 
     def interpolate(self, node, path):
@@ -354,6 +379,10 @@ class Settings:
             def mask(value, path, names):
                 if isinstance(value, dict):
                     return {k: mask(v, (*path, k), names) for k, v in value.items()}
+                if isinstance(value, list):
+                    return [mask(item, path, names) for item in value]
+                if path[:1] in (("backup",), ("monitor",)) and self.winner(path)["source"] == "builtin":
+                    return value
                 if isinstance(value, str) and (not self.valid or not self.trusted or path in self.sensitive_paths
                                                 or disclosure.sensitive(path, value, names)):
                     return disclosure.MASK
@@ -458,7 +487,7 @@ def resolve(docs, args, *, replacement=None):
             for node, path, key in show.walk(root):
                 if key or args.stage == "discovery" and path[:1] != ("lint",):
                     continue
-                if layer != "host" or path[:1] in (("setup",), ("environment",)):
+                if layer != "host" or path[:1] and path[0] in (*policy.SCOPE, "environment"):
                     names.update(disclosure.references(node.value or ""))
         except show.Invalid:
             state.problem("Use simple configuration keys and valid Unicode strings.", root)

@@ -90,7 +90,7 @@ class Preferences(unittest.TestCase):
     def test_invalid(self):
         for text in ["ignore:", "ignore: on", "ignore: 'false'", "ignore: '${IGNORE:-false}'",
                      "ignore: {inherit: local}", "lint: {inherit: recipe, waivers: {}}",
-                     "lint: []", "backup: {}", "igonre: true", "ignore: true\nignore: false",
+                     "lint: []", "backup: {unrecognized: true}", "igonre: true", "ignore: true\nignore: false",
                      "lint: {waivers: {IMG-01: null}}", "lint: {waivers: {IMG-01: 123}}",
                      "lint: {waivers: {IMG-01: ' '}}", '? [a,b]\n: true', 'ignore: [',
                      r'lint: {waivers: {IMG-01: "\uD800"}}']:

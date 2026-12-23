@@ -80,9 +80,9 @@ class Project(unittest.TestCase):
         return result.stdout + result.stderr
 
     def test_permission_scope(self):
-        self.recipe("""{setup: {directories: {
+        self.recipe("""{directories: {
   ./link: {symlink: ../outside, mode: "0750", file_mode: "0640", canary: .online},
-  ./explicit: {file_mode: "0640"}}, files: {./explicit/manual.conf: {}}}}""")
+  ./explicit: {file_mode: "0640"}}, files: {./explicit/manual.conf: {}}}""")
         outside = self.base.parent/"outside"
         outside.mkdir()
         (outside/"seed").touch()
@@ -172,7 +172,7 @@ class Project(unittest.TestCase):
         self.assertNotIn("prompt_toolkit", sys.modules)
 
     def test_input_freshness(self):
-        self.recipe("{setup: {directories: {./data: {}}}}", "    env_file: ./app.env\n")
+        self.recipe("{directories: {./data: {}}}", "    env_file: ./app.env\n")
         (self.base/"app.env").write_text("APP=ok\n")
         env, state = setup.read_project(self.args)
         plan = setup.Inspection(env, state, None, None)
@@ -185,7 +185,7 @@ class Project(unittest.TestCase):
         self.assertFalse(self.data.exists())
 
     def test_invalid_native_input(self):
-        self.recipe("{setup: {directories: {./data: {}}}}")
+        self.recipe("{directories: {./data: {}}}")
         env, state = setup.read_project(self.args)
         failure = native.Failure("invalid", "Invalid test project.", "invalid")
         with patch.object(native, "render", side_effect=failure), redirect_stdout(io.StringIO()):
@@ -194,7 +194,7 @@ class Project(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
     def test_safety_independent_of_progress(self):
-        self.recipe("{setup: {directories: {./data: {canary: .online}}}, lint: {waivers: {SET-06: true}}}")
+        self.recipe("{directories: {./data: {canary: .online}}, lint: {waivers: {SET-06: true}}}")
         self.data.mkdir()
         self.state.parent.mkdir()
         self.state.write_text('{"setup":{"completed_at":"previously"}}')
@@ -225,7 +225,7 @@ class Native(unittest.TestCase):
 
     def test_wizard_cycle(self):
         self.recipe("""{environment: {KEY: {generate: 'hex:18'}, PORT: {default: '9400'}},
-  setup: {directories: {./data: {mode: '0700', canary: .online}}}}""",
+  directories: {./data: {mode: '0700', canary: .online}}}""",
                     '\n    environment: {KEY: "${KEY:?supply}"}\n\n    volumes: ["./data:/data"]\n')
         original = self.source.read_bytes()
         self.assertIn("Generate", self.run_cli("--check", code=5))
@@ -248,7 +248,7 @@ class Native(unittest.TestCase):
         (self.data/".online").unlink()
         self.assertEqual(self.report()["readiness"]["setup"], "attention_required")
         self.run_cli("--reset", "--yes")
-        self.recipe("""{setup: {directories: {"app:/data": {canary: ./.online}}}}""", '\n    volumes: ["./data:/data"]\n')
+        self.recipe("""{directories: {"app:/data": {canary: ./.online}}}""", '\n    volumes: ["./data:/data"]\n')
         self.assertIn("ESTABLISHED CANARY MISSING", self.run_cli("--yes", code=5))
         self.assertFalse((self.data/".online").exists())
         (self.data/".online").touch()
@@ -283,7 +283,7 @@ class Native(unittest.TestCase):
 
     def test_partial_no_drift(self):
         self.recipe("""{environment: {KEY: {generate: uuid}, PATH_PART: {required: true}},
-  setup: {directories: {"app:/data": {}, ./local: {}, ./protected: {owner: "${PATH_PART}:999"}}}}""",
+  directories: {"app:/data": {}, ./local: {}, ./protected: {owner: "${PATH_PART}:999"}}}""",
                     '\n    volumes: ["./${PATH_PART}/data:/data"]\n')
         self.env.write_text("KEY=\nPATH_PART=\n")
         text = self.run_cli("--yes", code=3)
@@ -296,7 +296,7 @@ class Native(unittest.TestCase):
         self.assertEqual(self.report()["readiness"]["setup"], "incomplete")
 
     def test_bind_without_evidence(self):
-        self.recipe('{setup: {directories: {"app:/data": {}}}}',
+        self.recipe('{directories: {"app:/data": {}}}',
                     '\n    volumes: ["./${BASE}/data:/data"]\n')
         self.run_cli("--yes", code=3)
         self.assertFalse(self.data.exists())
@@ -327,7 +327,7 @@ class Native(unittest.TestCase):
         self.assertIn("compose pull db", self.run_cli("--yes"))
 
     def test_declaration_boundaries(self):
-        self.recipe("""{setup: {directories: {./data: {owner: "$UNKNOWN"}}}}""",
+        self.recipe("""{directories: {./data: {owner: "$UNKNOWN"}}}""",
                     '\n    volumes: ["./data:/data", "./other:/other"]\n')
         report = self.report(4, "--strict")
         self.assertEqual([r["message"] for r in report["findings"] if r["check"] == "missing-source"],
@@ -379,7 +379,7 @@ class Native(unittest.TestCase):
         self.assertIn("OTHER", self.run_cli("--check", code=5))
 
     def test_profile_bind(self):
-        self.recipe('{environment: {OPTIONAL: {}}, setup: {directories: {"app:/data": {}}}}',
+        self.recipe('{environment: {OPTIONAL: {}}, directories: {"app:/data": {}}}',
                     '    volumes: ["./${ROOT_DIR:-data}:/data"]\n  debug:\n    image: busybox\n    env_file: service.env\n')
         (self.base/"service.env").write_text("ROOT=${ROOT_DIR:?needed}\n")
         override = self.base/"compose.override.yaml"
@@ -419,7 +419,7 @@ class Native(unittest.TestCase):
 
     def test_missing_model_with_storage(self):
         self.recipe("""{environment: {SMTP: {required: true}},
-  setup: {directories: {"app:/data": {require_mount: true}}, files: {./data/seed: {}}}}""",
+  directories: {"app:/data": {require_mount: true}}, files: {./data/seed: {}}}""",
                     '    environment: {SMTP: "${SMTP:?required}"}\n    volumes: ["./data:/data"]\n')
         self.data.mkdir()
         self.assertIn("storage bind", self.run_cli("--yes", code=3))
@@ -436,7 +436,7 @@ class Native(unittest.TestCase):
         self.assertEqual((self.base/"service.env").read_text(), "CODE=already-present\nURL=${HOST:?needed}\n")
 
     def test_no_control_paths(self):
-        self.recipe("""{environment: {CODE: {secret: true}}, setup: {directories: {"app:/data": {}}}}""",
+        self.recipe("""{environment: {CODE: {secret: true}}, directories: {"app:/data": {}}}""",
                     '\n    volumes: ["./${CODE}/dir:/data"]\n')
         self.env.write_text("CODE=privateMarker\n")
         self.assertNotIn("privateMarker", self.run_cli("--yes", code=3))
@@ -444,7 +444,7 @@ class Native(unittest.TestCase):
         self.assertFalse((self.base/"privateMarker").exists())
 
     def test_authoring_vs_preparation(self):
-        self.recipe("""{setup: {directories: {./data: {}}}}""", '\n    volumes: ["./data:/data"]\n')
+        self.recipe("""{directories: {./data: {}}}""", '\n    volumes: ["./data:/data"]\n')
         report = self.report(0, "--strict")
         self.assertEqual(report["setup"]["status"], "not_started")
         self.assertFalse(self.state.exists())

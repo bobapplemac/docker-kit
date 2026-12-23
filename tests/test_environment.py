@@ -57,28 +57,28 @@ class Deployment(unittest.TestCase):
 
     def test_inline_schema(self):
         self.recipe("""{environment: {CODE: {generate: uuid, secret: false}},
-  setup: {accounts: {test: {uid: 3001}}, directories: {./data: {owner: "101:", mode: "0750"}},
-          files: {"app:/etc/x": {}}}}""")
+  accounts: {test: {uid: 3001}}, directories: {./data: {owner: "101:", mode: "0750"}},
+          files: {"app:/etc/x": {}}}""")
         values = self.preferences().values
         self.assertFalse(self.preferences().classified)
-        self.assertEqual(values["setup"]["accounts"], {"test": {"uid": 3001}})
+        self.assertEqual(values["accounts"], {"test": {"uid": 3001}})
         self.recipe("\n" + "\n".join("  " + line for line in yaml.safe_dump(values).splitlines()))
         state = self.preferences()
         self.assertTrue(state.clean, state.problems)
         self.assertEqual(state.values, values)
         self.assertEqual(yaml.safe_load(self.cli("show", "--config", "-v")[0]), values)
         self.local.parent.mkdir()
-        self.local.write_text("""setup:
-  directories:
-    ./data:
-      mode: {inherit: builtin}
-  accounts: {inherit: builtin}
+        self.local.write_text("""
+directories:
+  ./data:
+    mode: {inherit: builtin}
+accounts: {inherit: builtin}
 environment: {CODE: {secret: true}}
 """)
         state = self.preferences()
         self.assertEqual(state.classified, {"CODE"})
-        self.assertNotIn("accounts", state.values["setup"])
-        self.assertEqual(state.values["setup"]["directories"]["./data"], {"owner": "101:"})
+        self.assertNotIn("accounts", state.values)
+        self.assertEqual(state.values["directories"]["./data"], {"owner": "101:"})
 
     def test_invalid_schema(self):
         bad = [
@@ -88,14 +88,14 @@ environment: {CODE: {secret: true}}
             "environment: {BAD: {generate: 'run:whatever'}}", "environment: {BAD: {generate: uuid, default: a}}",
             "environment: {BAD: {prompt: text}}", "environment: {LD_PRELOAD: {}}",
             "environment: {PWD: {}}", "environment: {LC_ALL: {}}",
-            "setup: {directories: {./data: null}}", "setup: {files: {./x: true}}",
-            "setup: {directories: {./data: {recursive_owner: true}}}",
-            "setup: {files: {./x: {canary: marker}}}", "setup: {directories: {./x: {canary: ../marker}}}",
-            "setup: {accounts: {root: {uid: 2300}}}", "setup: {accounts: {test: {}}}",
-            "setup: {accounts: {test: {uid: '12'}}}", "setup: {accounts: {test: {uid: 0}}}",
-            "setup: {files: {./x: {owner: 101}}}", "setup: {directories: {./a/../x: {}}}",
-            "setup: {files: {./x: {mode: 0644}}}", "setup: {files: {./x: {mode: '04777'}}}",
-            "setup: {files: {./x: {create: true}}}", "setup: {accounts: {test: {uid: 2002, shell: x}}}",
+            "directories: {./data: null}", "files: {./x: true}",
+            "directories: {./data: {recursive_owner: true}}",
+            "files: {./x: {canary: marker}}", "directories: {./x: {canary: ../marker}}",
+            "accounts: {root: {uid: 2300}}", "accounts: {test: {}}",
+            "accounts: {test: {uid: '12'}}", "accounts: {test: {uid: 0}}",
+            "files: {./x: {owner: 101}}", "directories: {./a/../x: {}}",
+            "files: {./x: {mode: 0644}}", "files: {./x: {mode: '04777'}}",
+            "files: {./x: {create: true}}", "accounts: {test: {uid: 2002, shell: x}}",
         ]
         for text in bad:
             with self.subTest(text=text):

@@ -396,7 +396,7 @@ def setup_inspection(review, reviews, data, state):
                         row.update(result="info", severity="info")
         return plan
     except (OSError, ValueError, native.Failure, KeyError, TypeError):
-        if state.values.get("setup") or state.values.get("environment"):
+        if any(state.values.get(k) for k in ("accounts", "files", "directories", "environment")):
             data["setup"] = dict(status="unknown", outstanding=[
                 dict(group="inputs", key="Setup inputs", status="unknown", detail="Review state and deployment input access.")])
             data["readiness"]["setup"] = "unknown"

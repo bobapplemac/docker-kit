@@ -97,7 +97,7 @@ class Interview(unittest.TestCase):
     @unittest.skipUnless(NATIVE, "isolated Compose")
     def test_prepare_and_reset(self):
         self.recipe("""{environment: {DOMAIN: {required: true}, CODE: {generate: "hex:14"}, OPTIONAL: {},
-  EMPTY: {}, GENERATED: {generate: uuid}}, setup: {directories: {./data: {}}}}""")
+  EMPTY: {}, GENERATED: {generate: uuid}}, directories: {./data: {}}}""")
         result = self.drive([("DOMAIN", b"testx\x7f"+ENTER), ("CODE", BACK),
                              ("DOMAIN", ENTER), ("CODE", PASTE+ENTER), ("OPTIONAL", ENTER),
                              ("EMPTY", ESC), ("Set explicitly empty", b"2"), ("GENERATED", ENTER),

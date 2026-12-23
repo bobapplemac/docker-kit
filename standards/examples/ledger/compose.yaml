@@ -3,9 +3,8 @@ name: ledger
 x-docker-kit:
   environment:
     POSTGRES_PASSWORD: {generate: "hex:32"}
-  setup:
-    directories:
-      ./database: {owner: "70:", mode: "0700"}
+  directories:
+    ./database: {owner: "70:", mode: "0700"}
 
 services:
   ledger:

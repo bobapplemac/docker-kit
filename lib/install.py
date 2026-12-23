@@ -41,7 +41,7 @@ FIXED = {
 # Minimum command dependencies, not an enumeration of distributed modules.
 CORE = {'lib/' + name + '.py' for name in 'install checks config lint native projects runtime show'.split()}
 ENGINE_PACKAGES = 'jq iproute2 util-linux curl ca-certificates'.split()
-PACKAGES = ENGINE_PACKAGES + ['python3', 'python3-yaml', 'python3-prompt-toolkit', 'acl']
+PACKAGES = ENGINE_PACKAGES + ['python3', 'python3-yaml', 'python3-prompt-toolkit', 'acl', 'pigz']
 MAIN = 'https://codeload.github.com/bobapplemac/docker-kit/tar.gz/refs/heads/main'
 MAX_SIZE = 4 * 1024 * 1024
 

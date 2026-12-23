@@ -171,7 +171,7 @@ class Inspection:
         self.env, self.progress = env, progress
         env.resolved_services(active)
         self.full, self.active = full, active
-        self.fs = filesystem.Plan(env.base, env.state.values.get("setup", {}), None if env.unsafe_bind else full,
+        self.fs = filesystem.Plan(env.base, env.state.values, None if env.unsafe_bind else full,
                                   env.values, env.secrets, progress.history, recursive, admin,
                                   unavailable=env.unavailable, protected=env.inputs)
         self.rows = []

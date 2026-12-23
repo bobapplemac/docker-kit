@@ -47,11 +47,11 @@ x-docker-kit:
       NET-04@caddy: "Use the default TCP protocol"
 ```
 
-Do not put Docker Kit configuration on a service, in labels or in additional sidecars. There is one evolving schema without a version field. Use `ignore` and `lint.waivers` as described here. The [preparation schema](setup.md) defines `environment`, `setup.accounts`, `setup.directories` and `setup.files`. Leave future `backup` and `monitor` stack sections absent. Unknown settings are errors. Review diagnostics before migrating renamed settings.
+Do not put Docker Kit configuration on a service, in labels or in additional sidecars. There is one evolving schema without a version field. Use `ignore` and `lint.waivers` as described here. The [preparation schema](setup.md) defines `environment`, `accounts`, `directories` and `files`. The [backup contract](../docs/backup-restore.md) defines `backup` and `monitor.backup` in the same layers. Unknown settings are errors. Review diagnostics before migrating renamed settings.
 
 ## Inheritance before matching
 
-Scalars replace earlier values. Mappings merge recursively. An empty mapping introduces a declaration without changing inherited properties. No current property accepts a list. Omission keeps the inherited value. YAML null, including an unfinished `ignore:`, is invalid.
+Scalars replace earlier values. Mappings merge recursively. An empty mapping introduces a declaration without changing inherited properties. Lists (backup tags and targets) replace the entire inherited list. Omission keeps the inherited value. YAML null, including an unfinished `ignore:`, is invalid.
 
 A standalone `{inherit: builtin}`, `{inherit: host}` or `{inherit: recipe}` selects that earlier **effective** layer at the same path. Use only a lower layer. Host defaults can select builtin, a recipe can also select host, and local preferences can select any of the three. Do not combine `inherit` with siblings. If the selected layer has no such preference, that entry disappears.
 
@@ -77,9 +77,8 @@ Selected Compose files contribute in order, base first. Each extension contribut
 For a local deployment that prepares its own database path, withdraw that exact declaration. Other recipe requirements still apply. A lint waiver never performs this withdrawal.
 
 ```yaml
-setup:
-  directories:
-    ./database/data: {inherit: builtin}
+directories:
+  ./database/data: {inherit: builtin}
 ```
 
 ## Exact selectors

@@ -2,6 +2,10 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r19 · 2026-12-23
+
+- Share `accounts`, `directories` and `files` directly in each [configuration layer](standards/settings.md). Remove the setup wrapper from those declarations. Existing wizard history and permission review stay intact.
+
 ## r18 · 2026-12-20
 
 - Correct the [setup plan](docs/setup.md) and permission prompts. Count only changed descendants as recursive work. Distinguish an explicit file inheriting a parent rule from changes beneath a directory. Keep the same default-No confirmations and expose both scopes in lint JSON.

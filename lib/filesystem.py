@@ -232,6 +232,19 @@ def resource(base, group, key, spec, model):
         if target.is_relative_to(path) or path.is_relative_to(target):
             raise ValueError("Refusing a circular link.")
     mount = spec.get("require_mount")
+    if spec.get("backup") == "mountpoint":
+        if mount and mount is not True and base/mount != target:
+            raise ValueError("A mountpoint policy requires the object itself to be mounted.")
+        mount = True
+    if spec.get("backup") == "symlink" and not spec.get("symlink"):
+        # Inspect an existing link without acquiring permission to manufacture one.
+        obj = probe(path)
+        if not obj or obj.identity.kind != stat.S_IFLNK:
+            raise ValueError("Expected an existing link. Declare its target before preparation.")
+        with opened(path) as (fd, current):
+            if obj != current:
+                raise ValueError("Link changed during inspection.")
+            return resource(base, group, key, {**spec, "symlink": os.readlink("", dir_fd=fd)}, model)
     if mount is True:
         mount = target
     elif mount:
@@ -776,8 +789,10 @@ def declared_storage(base, model, state, destination=None):
         raise Incomplete("Cannot verify storage declarations. Review stack configuration.")
     result = []
     for group in ("directories", "files"):
-        for key, spec in state.values.get("setup", {}).get(group, {}).items():
+        for key, spec in state.values.get(group, {}).items():
             fields = {k: v for k, v in spec.items() if k in ("symlink", "require_mount", "canary")}
+            if spec.get("backup") in ("symlink", "mountpoint"):
+                fields["backup"] = spec["backup"]
             if not fields:
                 continue
             if state.env is None and any(disclosure.references(str(v)) for v in fields.values()):
