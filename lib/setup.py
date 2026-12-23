@@ -296,8 +296,10 @@ def display(plan, summary=False):
                 line += f" → {obj.target}"
             if item.description:
                 line += "  " + item.description.strip()
-            if item.recursive:
-                line += f" · recursive ({len(item.actions)} changes)"
+            if item.inherited_change:
+                line += " · inherited attributes"
+            if count := item.descendant_changes:
+                line += f" · recursive ({count} descendant{'s' if count != 1 else ''})"
             if item.external and not item.recreate:
                 line += " · external modification"
             if item.privileged:
@@ -587,8 +589,10 @@ def approve(plan, scope):
             continue
         if item.group == "accounts" and not confirm(f"Create locked system identity {key} · {item.description}?"):
             continue
-        if item.recursive and not confirm(f"Apply recursive changes under {key} · {item.description.strip()}?"):
-            continue
+        if item.descendant_changes or item.inherited_change:
+            prompt = "Apply recursive changes under" if item.descendant_changes else "Apply inherited attributes to"
+            if not confirm(f"{prompt} {key} · {item.description.strip()}?"):
+                continue
         if item.external and not confirm(f"Modify external storage at {item.resource.target}?"):
             continue
         if action == "review" and not confirm(f"Apply {key} · {item.description or item.status}?"):

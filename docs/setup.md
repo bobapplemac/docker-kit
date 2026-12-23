@@ -53,7 +53,7 @@ Use regular single-link files. The wizard uses native Compose readback for accep
 
 ## Review and apply
 
-The plan marks verified entries with `✓`, additions with `+`, changes with `~`, missing evidence with `?` and conflicts with `!`. Review the host path, target, identity, mode and scope. Select the whole plan or review individual changes. Accounts, populated recursive changes and external modifications have additional default-No confirmations. A missing mount blocks dependent work. A missing SMTP password need not prevent a local directory from being prepared.
+The plan marks verified entries with `✓`, additions with `+`, changes with `~`, missing evidence with `?` and conflicts with `!`. Review the host path, target, identity, mode and scope. Select the whole plan or review individual changes. The recursive count covers changed descendants only. A declared file can inherit attributes from a parent without any traversal beneath it. Accounts, changes from recursive rules (including inherited attributes) and external modifications have additional default-No confirmations. A missing mount blocks dependent work. A missing SMTP password need not prevent a local directory from being prepared.
 
 - Setup checks external networks. Use `docker-kit doctor` for host profile or `docker-internal` issues. Prepare other external networks separately. Compose creates its own project networks.
 - If an existing object has the wrong type, inspect its contents and resolve the conflict manually. Setup never empties or moves it. Treat a wrong symlink as a deliberate correction and verify its target first.

@@ -287,7 +287,8 @@ class Item:
     resource: Resource | None = None
     actions: list = field(default_factory=list)
     external: bool = False
-    recursive: bool = False
+    descendant_changes: int = 0
+    inherited_change: bool = False
     recreate: bool = False
     privileged: bool = False
     established: bool = False
@@ -300,6 +301,8 @@ class Item:
     def block(self, reason, status="blocked"):
         self.status, self.description = status, reason
         self.actions.clear()
+        self.descendant_changes = 0
+        self.inherited_change = False
 
     def report(self):
         row = dict(group=self.group, key=self.key, status=self.status, detail=self.description)
@@ -307,7 +310,8 @@ class Item:
             row.update(path=str(self.resource.path), target=str(self.resource.target))
         if self.actions:
             row.update(changes=len(self.actions), privileged=self.privileged,
-                       external=self.external, recursive=self.recursive)
+                       external=self.external, recursive=bool(self.descendant_changes),
+                       descendantChanges=self.descendant_changes, inheritedChange=self.inherited_change)
         return row
 
 
@@ -609,9 +613,11 @@ class Plan:
             if self.recursive and obj:
                 if self.unlocated:
                     raise Incomplete("Resolve all resource locations before applying recursive changes.")
+                # Count only the scan. The root, link and marker are separate actions.
+                before = len(item.actions)
                 self.children(item, path, obj, item.descendants)
-                item.recursive = bool(item.actions)
-                if item.recursive:
+                item.descendant_changes = len(item.actions) - before
+                if item.descendant_changes:
                     rules = item.descendants
                     for key, label in (("owner", "tree owner"), ("directory_mode", "directories"), ("file_mode", "files")):
                         if key in rules and (key != "owner" or rules.get("recursive_owner")):
@@ -631,7 +637,7 @@ class Plan:
                     item.description += " · establish " + spec["canary"]
         self.propose(item, path, obj, res.directory, spec)
         if obj and inherited_rule and changes(obj, *attributes(inherited_rule, self.accounts)):
-            item.recursive = True
+            item.inherited_change = True
         if res.canary and not item.established:
             if res.canary.parent != path:
                 self.parents_for(item, res.canary, obj.identity.mount if obj else self.base_id.mount,

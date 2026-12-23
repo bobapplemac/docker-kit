@@ -2,6 +2,10 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r18 · 2026-12-20
+
+- Correct the [setup plan](docs/setup.md) and permission prompts. Count only changed descendants as recursive work. Distinguish an explicit file inheriting a parent rule from changes beneath a directory. Keep the same default-No confirmations and expose both scopes in lint JSON.
+
 ## r17 · 2026-12-20
 
 - Add [docker-kit setup](docs/setup.md) for guided or unattended preparation of one Compose stack. Inspect plans with `--check`, resume accepted answers, reconcile resources and leave application deployment to Compose.

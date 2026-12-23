@@ -79,6 +79,47 @@ class Project(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_permission_scope(self):
+        self.recipe("""{setup: {directories: {
+  ./link: {symlink: ../outside, mode: "0750", file_mode: "0640", canary: .online},
+  ./explicit: {file_mode: "0640"}}, files: {./explicit/manual.conf: {}}}}""")
+        outside = self.base.parent/"outside"
+        outside.mkdir()
+        (outside/"seed").touch()
+        (self.base/"explicit").mkdir()
+        (self.base/"explicit/manual.conf").touch()
+        env, progress = setup.read_project(self.args)
+        plan = setup.Inspection(env, progress, {}, None, recursive=True)
+        link, _, file = plan.fs.items
+        self.assertEqual(link.report()["changes"], 4)  # seed, directory, marker and link
+        self.assertEqual(link.report()["descendantChanges"], 1)
+        self.assertTrue(link.report()["recursive"])
+        self.assertTrue(file.report()["inheritedChange"])
+        self.assertFalse(file.report()["recursive"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            setup.display(plan)
+        self.assertIn("recursive (1 descendant)", out.getvalue())
+        self.assertIn("./explicit/manual.conf  0640 · inherited attributes", out.getvalue())
+        prompts = []
+        controls = argparse.Namespace(menu=lambda *a, **kw:"apply", Finished=Exception,
+                                      confirm=lambda question:prompts.append(question) or True)
+        with patch.dict(sys.modules, {"terminal":controls}):
+            self.assertEqual(setup.approve(plan, "full"), [link, file])
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("recursive changes under ./link", prompts[0])
+            self.assertIn("Modify external storage", prompts[1])
+            self.assertIn("inherited attributes to ./explicit/manual.conf", prompts[2])
+            controls.confirm = lambda question:False
+            self.assertEqual(setup.approve(plan, "full"), [])
+        (outside/"second").touch()
+        plan = setup.Inspection(env, progress, {}, None, recursive=True)
+        with redirect_stdout(out):
+            setup.display(plan)
+        self.assertIn("recursive (2 descendants)", out.getvalue())
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+        self.assertFalse((outside/".online").exists())
+
     def test_network_evidence(self):
         model = {"services":{"app":{"networks":{"bridge":{}}}},
                  "networks":{"bridge":{"external":True,"name":"docker-internal"}}}
