@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import socket
@@ -245,7 +246,7 @@ class Stage:
         with fs.descend(root, [name], secure=True) as fd:
             require(fs.identity(fd) == receipt["identity"], "Staging replaced. Review prior work manually.")
             names = set(os.listdir(fd))
-            require(names <= self.FILES, "Unrecognized staging data. Review manually.")
+            require(all(n in self.FILES or re.fullmatch(r"empty-[0-9]+", n) for n in names), "Unrecognized staging data. Review manually.")
             for item in names:
                 with fs.reading(fd, item):
                     pass
@@ -256,6 +257,7 @@ class Stage:
     def use(self):
         with fs.provision(self.root, self.before) as root:
             actual = fs.facts(root, self.root, self.required)
+            self.before = actual
             self.cleanup(root, local(self.record))
             name = ".docker-kit-" + uuid.uuid4().hex
             os.mkdir(name, 0o700, dir_fd=root)

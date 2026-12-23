@@ -1,0 +1,211 @@
+# File:        lib/storage.py
+# Author:      Andrew J. Moore
+# Repository:  https://github.com/bobapplemac/docker-kit/
+# Description: Identify significant archive boundaries and required startup storage.
+# SPDX-License-Identifier: 0BSD
+"""Resolve storage from current observations. Never use a setup result or lint waiver."""
+import os
+from pathlib import Path
+import stat
+
+import filesystem
+import receiver as fs
+import repository
+from receiver import Refusal, require
+
+
+def clean(text):
+    require(text and text.isprintable() and len(text) <= 4096, "Unsupported path or link text.")
+    return text
+
+
+def relative(path, root):
+    return "./" + str(path.relative_to(root))
+
+
+def kind(info):
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    raise Refusal("Expected a regular file or directory.")
+
+
+def sources(model):
+    for service, spec in model.get("services", {}).items():
+        for mount in spec.get("volumes", []):
+            if mount["type"] == "bind":
+                yield service, Path(mount["source"]), bool(mount.get("read_only") and
+                    mount.get("bind", {}).get("create_host_path") is False)
+        for section in ("secrets", "configs"):
+            for item in spec.get(section, []):
+                if file := model.get(section, {}).get(item["source"], {}).get("file"):
+                    yield service, Path(file), False
+
+
+def snapshot(path, table):
+    """Include link bytes and the actual object, independent of archive inclusion."""
+    actual = path.resolve(strict=True)
+    fd = os.open(path, os.O_PATH)
+    try:
+        require(os.readlink(f"/proc/self/fd/{fd}") == str(actual), "Storage moved during inspection.")
+        evidence = fs.identity(fd, table)
+        require(evidence[-1][1] is not None, "Linux 6.8+ unique mount evidence required for safe recovery.")
+        link = (os.readlink(path), fs.token(path.lstat())) if path.is_symlink() else None
+        return (actual, *evidence, kind(os.fstat(fd)), link)
+    finally:
+        os.close(fd)
+
+
+def physical(path, table):
+    with filesystem.opened(path) as (fd, _):
+        mount = table[fs.mount_id(fd)]
+        return dict(identity=fs.identity(fd, table),
+                    backing=str(Path(mount["root"])/path.relative_to(mount["point"])))
+
+
+class Layout:
+    """Inspect only declared resources, mounts, bind components and first-level links."""
+    def __init__(self, base, model=None, state=None, binds=()):
+        self.base = base
+        require(base.resolve(strict=True) == base and base.is_dir(), "Use a real stack directory.")
+        self.table = fs.mounts()
+        self.required = {base, *binds}
+        self.declared = {}
+        self.canaries = set()
+        self.excluded = set()
+        self.uses = {}
+        self.review = set()
+        self.records = {}
+        self.roots = {base:base}
+        self.domains = [physical(base, self.table)]
+        if state is not None:
+            resources = filesystem.declarations(base, model, state, complete=True)
+            filesystem.storage_identity(resources)
+            seen = set()
+            for item in resources:
+                path = item.path
+                observed = snapshot(path, self.table)
+                require((observed[5] == "directory") == item.directory, "Declared storage has the wrong type.")
+                require(observed[2:4] not in seen, "Duplicate resolved resource. Use one authoritative declaration.")
+                seen.add(observed[2:4])
+                self.declared[path] = item
+                self.required.add(path)
+                if item.canary:
+                    self.canaries.add(item.canary)
+                    self.required.add(item.canary)
+                if item.mount:
+                    self.required.add(item.mount)
+                if not path.is_relative_to(base) and "backup" in item.spec:
+                    raise ValueError("Apply backup policy at a stack-relative path. External binds are excluded.")
+        for service, path, possible_canary in sources(model or {}):
+            require(path.anchor == "/" and ".." not in path.parts, "Unresolved bind source.")
+            self.required.add(path)
+            self.uses.setdefault(path, set()).add(service)
+            if possible_canary and path.is_file():
+                self.canaries.add(path)
+            if not path.is_relative_to(base):
+                self.excluded.add(clean(str(path)))
+        # Include parents of deep binds, even if several services share a link.
+        links = set()
+        for path in sorted(self.required):
+            if path.is_relative_to(base):
+                for part in path.relative_to(base).parents:
+                    parent = base/part
+                    if parent.is_symlink():
+                        links.add(parent)
+                if path.is_symlink():
+                    links.add(path)
+        with os.scandir(base) as children:
+            for entry in children:
+                if entry.is_symlink() and not Path(entry.path).resolve().is_relative_to(base):
+                    links.add(Path(entry.path))
+        for path in sorted(links):
+            target = clean(os.readlink(path))
+            obj = self.declared.get(path)
+            if obj and not obj.link and "backup" not in obj.spec:
+                raise Refusal("Unexpected link at a declared resource. Review its target.")
+            mode = self.define(path, "symlink", target=target)
+            if mode == "contents":
+                real = path.resolve(strict=True)
+                filesystem.allowed(real, base)
+                require(not real.is_relative_to(base), "Materializing an internal link would duplicate stack data.")
+                self.add_root(path, real)
+        # A link targeting a mount is still a link. Only descendant mounts are new boundaries.
+        mounts = {}
+        for logical, real in list(self.roots.items()):
+            for row in self.table.values():
+                point = Path(row["point"])
+                if point != real and point.is_relative_to(real):
+                    location = logical/point.relative_to(real)
+                    require(location not in mounts, "Overlaid mounts need manual review.")
+                    mounts[location] = point
+        for path in sorted(mounts):
+            if self.covered(path):
+                real = mounts[path]
+                with filesystem.opened(real) as (fd, _):
+                    require(self.table[fs.mount_id(fd)]["point"] == str(real), "Ambiguous mount boundary.")
+                mode = self.define(path, "mountpoint", source=str(real))
+                if mode == "contents":
+                    self.add_root(path, real)
+                elif real in self.canaries:
+                    self.records[path]["omitted"] = True
+        for path, obj in self.declared.items():
+            if not path.is_relative_to(base):
+                continue
+            if path not in self.records and obj.spec.get("backup", "contents") != "contents":
+                raise ValueError("Storage policy does not match the observed resource.")
+            if "backup" in obj.spec and not self.covered(path):
+                raise ValueError("An excluded ancestor prevents the selected backup policy.")
+            if path not in self.records and (obj.canary or obj.mount or "backup" in obj.spec):
+                self.define(path, "contents")
+        for path, item in self.records.items():
+            if item["backup"] == "contents":
+                self.required.add(path)
+            if obj := self.declared.get(path):
+                for key in ("canary", "require_mount"):
+                    if key in obj.spec:
+                        item[key] = obj.spec[key]
+            if uses := sorted({service for p, services in self.uses.items()
+                                if p.is_relative_to(path) for service in services}):
+                item["services"] = uses
+        self.proof = self.evidence(self.table)
+
+    def add_root(self, logical, real):
+        ids = physical(real, self.table)
+        require(not any(repository.overlap(ids, prev) for prev in self.domains),
+                "Archive roots overlap or alias one another. Review backup inclusion.")
+        self.domains.append(ids)
+        self.roots[logical] = real
+
+    def covered(self, path):
+        return all(self.records[parent]["backup"] == "contents"
+                   for parent in path.parents if parent in self.records)
+
+    def define(self, path, category, **info):
+        spec = self.declared[path].spec if path in self.declared else {}
+        mode = spec.get("backup", category)
+        if mode not in (category, "contents"):
+            raise ValueError("Backup policy does not match the observed resource.")
+        if category != "contents" and "backup" not in spec:
+            self.review.add(path)
+        clean(str(path))
+        if category != "symlink" or mode == "contents" or path in self.required:
+            info["kind"] = kind(path.stat())
+            self.required.add(path)
+        self.records[path] = dict(type=category, backup=mode, **info)
+        return mode
+
+    def evidence(self, table):
+        boundaries = {mid:row["signature"] for mid, row in table.items()
+                      if any(Path(row["point"]).is_relative_to(root) for root in self.roots.values())}
+        return ({path:snapshot(path, table) for path in self.required}, boundaries,
+                {p:os.readlink(p) for p, rec in self.records.items() if rec["type"] == "symlink"})
+
+    def check(self):
+        require(self.proof == self.evidence(fs.mounts()),
+                "Required storage changed. Check links, canaries, filesystems and bind sources.")
+
+    def separate(self, info):
+        require(not any(repository.overlap(info, domain) for domain in self.domains),
+                "Staging or repository storage overlaps archived data.")

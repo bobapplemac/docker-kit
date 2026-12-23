@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import struct
 import sys
 
 MARKER = ".docker-kit.json"
@@ -75,12 +76,26 @@ def mounts():
     return table
 
 
+def generation(fd):
+    # Linux UAPI <linux/stat.h>, struct statx. Unlike the fdinfo ID, the
+    # extended mount ID (Linux 6.8+) cannot be reused before reboot.
+    record = ctypes.create_string_buffer(256)
+    unique, btime, empty_path = 0x4000, 0x800, 0x1000
+    if ctypes.CDLL(None, use_errno=True).statx(fd, b"", empty_path, unique | btime, record):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    mask, = struct.unpack_from("=I", record)
+    identifier = struct.unpack_from("=Q", record, 0x90)[0] if mask & unique else None
+    born = list(struct.unpack_from("=qI", record, 0x50)) if mask & btime else None
+    return [identifier, born]
+
+
 def identity(fd, table=None):
     info = os.fstat(fd)
     mid = mount_id(fd)
     mount = (mounts() if table is None else table).get(mid)
     require(mount, "Cannot establish mounted storage identity.")
-    return [mid, info.st_dev, info.st_ino, mount["signature"]]
+    return [mid, info.st_dev, info.st_ino, [mount["signature"], *generation(fd)]]
 
 
 def trusted(fd, *, final=False):

@@ -783,7 +783,7 @@ class Plan:
                 os.close(fd)
 
 
-def declared_storage(base, model, state, destination=None):
+def declarations(base, model, state, destination=None, *, complete=False):
     """Resolve only storage prerequisites. Never import setup progress or evaluate waivers."""
     if state.ambiguous or any(p["result"] in ("invalid", "failed") for p in state.problems):
         raise Incomplete("Cannot verify storage declarations. Review stack configuration.")
@@ -791,9 +791,9 @@ def declared_storage(base, model, state, destination=None):
     for group in ("directories", "files"):
         for key, spec in state.values.get(group, {}).items():
             fields = {k: v for k, v in spec.items() if k in ("symlink", "require_mount", "canary")}
-            if spec.get("backup") in ("symlink", "mountpoint"):
+            if spec.get("backup") in ("symlink", "mountpoint") or complete and "backup" in spec:
                 fields["backup"] = spec["backup"]
-            if not fields:
+            if not fields and not complete:
                 continue
             if state.env is None and any(disclosure.references(str(v)) for v in fields.values()):
                 raise Incomplete("Cannot verify storage interpolation inputs.")
@@ -828,7 +828,11 @@ def declared_storage(base, model, state, destination=None):
             else:
                 item = resource(base, group, key, attrs, model)
             result.append(item)
-    return storage_identity(result)
+    return result
+
+
+def declared_storage(base, model, state, destination=None):
+    return storage_identity(declarations(base, model, state, destination))
 
 
 def operational_state(base):
