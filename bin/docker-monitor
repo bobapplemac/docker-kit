@@ -44,7 +44,7 @@ Usage: docker-monitor health [--config FILE]
        docker-monitor outdated
 
 Health checks local Compose projects under the configured root (default /opt) and sends configured Kuma pushes.
-Health includes backup outcomes and freshness for enrolled stacks.
+Health checks backup outcomes, repository integrity and expected cron starts.
 Status shows the same checks without pushing or updating saved expectations.
 Updates checks registry metadata and can discover release tags and send mail.
 Outdated reads the last update check without using Docker or the network.

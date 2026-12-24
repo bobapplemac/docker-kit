@@ -4,7 +4,7 @@
 # Description: One-stack setup, native defaults, protected state and operational separation.
 # SPDX-License-Identifier: 0BSD
 import argparse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
 import json
 import os
@@ -102,7 +102,7 @@ class Project(unittest.TestCase):
         self.assertIn("recursive (1 descendant)", out.getvalue())
         self.assertIn("./explicit/manual.conf  0640 · inherited attributes", out.getvalue())
         prompts = []
-        controls = argparse.Namespace(menu=lambda *a, **kw:"apply", Finished=Exception,
+        controls = argparse.Namespace(menu=lambda *a, **kw:"apply", Finished=Exception, screen=nullcontext,
                                       confirm=lambda question:prompts.append(question) or True)
         with patch.dict(sys.modules, {"terminal":controls}):
             self.assertEqual(setup.approve(plan, "full"), [link, file])

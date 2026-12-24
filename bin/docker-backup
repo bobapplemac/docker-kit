@@ -36,9 +36,17 @@ Usage: docker-backup [STACK | --all | --tag TAG ...] [--cold] [--max-size 50G]
        docker-backup setup [STACK | --host | --cron]
        docker-backup prune [STACK] [--gc] [--target NAME ...] [--dry-run]
        docker-backup gc [--target NAME ...] [--dry-run]
-       docker-backup verify [STACK] [--older-than 30d] [--target NAME ...] [--dry-run]
-       docker-backup list [STACK] [--images] [--target NAME ...] [--json]
+       docker-backup verify [STACK | MANIFEST.json] [--older-than 30d] [--target NAME ...] [--dry-run]
+       docker-backup list [STACK | --all] [--images] [--target NAME ...] [--plain | --json]
+       docker-backup protect|unprotect MANIFEST.json
+       docker-backup note MANIFEST.json TEXT
+       docker-backup delete MANIFEST.json [--yes]
        docker-backup status [STACK] [--target NAME ...] [--json]
+
+Use -v for inventory, status and maintenance details. Verify --dry-run
+previews work without reading archive data. Prune --gc runs GC across each
+entire destination. Interactive deletion requires typing the stack name.
+Unattended deletion needs --yes. Unprotect first. Images are GC-only.
 
 An explicit stack name, . or path allows a one-off capture. With no selector,
 back up only the enrolled current stack. Cold by default. Size authorizes

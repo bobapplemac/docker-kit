@@ -66,9 +66,11 @@ Setup uses the invoking administrator's identity for ordinary new resources. Dir
 
 ## Maintenance and recovery
 
-Run `docker-kit setup` again. Exit is preselected when there are no discrepancies. Resolve outstanding items, revisit selected variables, inspect local or external resources, review the full setup including recursive rules, or reset. Routine reinspection verifies declared roots and explicit objects without scanning entire application data trees again. The report identifies skipped descendants. Use the dedicated maintenance reviews for a fresh recursive pass. Avoid recursive rules on live databases.
+Run `docker-kit setup` again. Exit is preselected when there are no discrepancies. Resolve outstanding items, revisit selected variables, inspect local or external resources, review the full setup including recursive rules, or reset. Press **V** on review screens for details and Page Up or Page Down to scroll. Routine reinspection verifies declared roots and explicit objects without scanning entire application data trees again. The report identifies skipped descendants. Use the dedicated maintenance reviews for a fresh recursive pass. Avoid recursive rules on live databases.
 
 `accounts`, `directories` and `files` are shared top-level declarations in each preference layer. Keep ownership and permission fields alongside any [backup policy](../standards/backup.md#shared-resources). `docker-backup setup` handles enrollment and archive choices independently. A pending restore marker requires [manual review](backup-restore.md#failed-or-interrupted-restore) before preparation.
+
+A backup-only link or mountpoint is inspected in place. Enrollment alone cannot create a missing link, mount storage or authorize recursive permission changes there. Add setup responsibilities explicitly when needed. Restored state can also record the original filenames of reviewed image pins.
 
 `.docker-kit/config.yaml` is optional operator configuration. `.docker-kit/state.json` records completion time, outstanding choices, inherited defaults, deliberate omissions and established canaries. State contains no credential values, cached permissions or saved plan. The wizard writes private files with mode `0600` and creates `.docker-kit/` with `0700`. Existing deployment data, local config, accounts and unrelated state namespaces survive reset. Ordinary cold backups include the private files. Protect the archive accordingly.
 

@@ -27,12 +27,49 @@ ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 NATIVE = os.environ.get("KIT_NATIVE_TESTS") == "1"
 
 
+BACKUP = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import backup
+import backup_inventory
+import backup_setup
+import config
+import repository
+import terminal
+
+root = Path.cwd().parent
+config.HOST = root/"host.yaml"
+config.load = lambda: dict(stack_root=str(root))
+backup_setup.schedule.CRON = root/"cron"
+repository.OWNERS = root/"owners"
+repository.STATE = root/"state"
+def refuse(*a,**kw):
+    raise AssertionError("unexpected live evidence")
+backup.native.run = refuse
+backup.run.Stack.models = lambda self: ({"services":{}},None)
+if sys.argv[1] == "list":
+    sys.path.insert(0, str(Path(backup.__file__).resolve().parents[1]/"tests"))
+    from test_manifests import ARCHIVE, FACTS, FIRST, point, publish
+    import manifests
+    here = root/"repo"
+    dest = repository.Repository(dict(path=str(here)))
+    dest.initialize(dest.describe())
+    publish(dest,root,manifests.image_record(FIRST,ARCHIVE,FACTS))
+    publish(dest,root,point())
+    publish(dest,root,point("2026-02-01T06:00:01Z"))
+    config.HOST.write_text("defaults: {backup: {destinations: {primary: {path: "+str(here)+", default: true}}}}")
+    sys.exit(backup_inventory.main(root,backup.arguments(sys.argv[1:])))
+sys.exit(backup_setup.main(root,backup.arguments(sys.argv[1:])))
+"""
+
+
 @unittest.skipUnless(find_spec("prompt_toolkit"), "Debian python3-prompt-toolkit")
 class Interview(unittest.TestCase):
     setUp = fixtures.Project.setUp
     recipe = fixtures.Project.recipe
 
-    def drive(self, steps, *options, status=0, term="xterm", width=84):
+    def drive(self, steps, *options, status=0, term="xterm", width=84, driver=fixtures.DRIVER):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -48,7 +85,7 @@ class Interview(unittest.TestCase):
                 return True
             return False
 
-        with subprocess.Popen([sys.executable, "-I", "-B", "-c", fixtures.DRIVER, fixtures.ROOT/"lib", *options],
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", driver, fixtures.ROOT/"lib", *options],
                               cwd=self.base, stdin=slave, stdout=slave, stderr=slave,
                               env=dict(PATH="/usr/bin:/bin", TERM=term, LANG="C.UTF-8")) as proc:
             try:
@@ -78,6 +115,28 @@ class Interview(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(slave), before)
         self.assertNotIn(b"syntheticPrivate", output)
         return ANSI.sub(b"", output).decode()
+
+    def test_backup_controls(self):
+        self.drive([("Destination name",ENTER),("Storage type",b"2"),("SSH destination",b"remote"+ENTER),
+                    ("4 of 4",ESC),("Review backup settings",ESC)],"setup","--host",driver=BACKUP)
+        self.assertFalse((self.base.parent/"host.yaml").exists())
+        text = self.drive([("Review backup settings",b"v"),("Compact",ESC+b"[6~"),
+                           ("Retention",ENTER)],"setup",".",driver=BACKUP,width=56)
+        self.assertIn("Stack enrolled", text)
+        self.assertIn("No matching schedule",text)
+        self.assertEqual(self.config.read_text(),"backup:\n  enabled: true\n")
+        text = self.drive([("Review backup settings",ENTER)],"setup",".",driver=BACKUP)
+        self.assertIn("Settings unchanged",text)
+
+    def test_read_only_browser(self):
+        text = self.drive([("Stacks",ENTER),("Recovery points",ENTER),("Print restore",b"v"),
+                           ("Compact",b"p")],"list",driver=BACKUP)
+        self.assertIn("docker-restore ", text)
+        self.assertIn("/stacks/app/app-20260201-060001Z.json",text)
+        for second in ("00","01"):
+            self.assertRegex(text,rf"\d\d:\d\d:{second}[-+]\d\d:\d\d")
+        self.assertNotIn("Proceed with restoration",text)
+        self.assertFalse(self.state.exists())
 
     def test_interrupt(self):
         self.recipe("{environment: {ACCOUNT: {required: true}, TOKEN: {generate: uuid}}}")

@@ -126,6 +126,9 @@ protect_stacks() {
     local stack compose_file rendered reference
     [[ -d $stack_root && -r $stack_root && -x $stack_root ]] || die 'Could not read the configured stack root.'
     for stack in "$stack_root"/* "$stack_root"/.[!.]* "$stack_root"/..?*; do
+        if [[ -e $stack/.docker-kit/restore-incomplete.json || -L $stack/.docker-kit/restore-incomplete.json ]]; then
+            die "Incomplete restoration in $stack. Reconcile it before image cleanup."
+        fi
         compose_file=$stack/compose.yaml
         [[ -e $compose_file || -L $compose_file ]] || continue
         [[ ! -L $stack && ! -L $compose_file && -f $compose_file && -r $compose_file ]] || die "Could not read $compose_file."
@@ -139,6 +142,26 @@ protect_stacks() {
             [[ -n $reference ]] || continue
             protect_reference "$reference" "$compose_file"
         done <<< "$rendered"
+    done
+}
+
+protect_pending() {
+    # A restore outside the stack root may also be awaiting reconciliation.
+    local directory=/var/lib/docker-kit/backup/pending receipt ids id
+    [[ -e $directory || -L $directory ]] || return 0
+    [[ -d $directory && ! -L $directory && -r $directory ]] || die 'Cannot inspect pending recoveries.'
+    for receipt in "$directory"/*.json; do
+        [[ -e $receipt || -L $receipt ]] || continue
+        [[ -f $receipt && ! -L $receipt ]] || die 'Unsafe pending recovery record.'
+        ids=$(jq -er '
+            if (.images|type)=="array" and (.images|length)>0
+               and all(.images[]; type=="string" and test("^sha256:[a-f0-9]{64}$"))
+            then .images[] else error("invalid recovery") end' "$receipt") ||
+            die 'Cannot read a pending recovery. Resolve before cleanup.'
+        while IFS= read -r id; do
+            image_id "$id" || die 'Invalid pending image ID.'
+            protected[$id]=1
+        done <<< "$ids"
     done
 }
 
@@ -156,6 +179,7 @@ discover_protected_images() {
         protected[$id]=1
     done <<< "$containers"
     protect_stacks
+    protect_pending
     for reference in "${keep[@]}"; do protect_reference "$reference" --keep; done
 }
 

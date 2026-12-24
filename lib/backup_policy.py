@@ -18,8 +18,7 @@ DEFAULTS = {
                    staging=dict(path="/var/tmp/docker-backup", min_free_space=RESERVE),
                    compression=dict(level=3, threads="auto", nice=10),
                    destinations={}, retention=RETENTION),
-    "monitor": {"backup": dict(max_age="48h", max_verification_age="45d",
-                               max_prune_age="7d", max_gc_age="7d")},
+    "monitor": {"backup": dict(grace_period="5m")},
 }
 DEST = ("backup", "destinations")
 SCOPE = ("directories", "files")
@@ -67,7 +66,7 @@ def seconds(value):
         return 0
     if match := re.fullmatch(r"([1-9][0-9]{0,5})([smhdw])", value):
         return int(match[1]) * dict(s=1, m=60, h=3600, d=86400, w=604800)[match[2]]
-    raise ValueError("Use a duration such as 48h, 7d or 0 to disable.")
+    raise ValueError("Use a duration such as 5m, 7d or 0.")
 
 
 def names(node, key):

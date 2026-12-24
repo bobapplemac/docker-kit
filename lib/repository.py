@@ -126,6 +126,19 @@ def call(host, request, src=None):
     return fs.decode(raw)
 
 
+def manifest_address(address):
+    """Parse an explicit local or SSH manifest location without following path components."""
+    alias, separator, path = address.partition(":")
+    if separator and "/" not in alias:
+        require(policy.SSH.fullmatch(alias) and policy.literal(path), "Use SSH-ALIAS:/absolute/path.json.")
+        host, name = alias, Path(path)
+    else:
+        host, name = "", Path(address).absolute()
+    require(address.isprintable() and 0 < len(address) <= 8192 and name.suffix == ".json"
+            and ".." not in name.parts, "Select a portable JSON manifest. Legacy tarballs require manual review.")
+    return host, name
+
+
 def location(spec):
     return (spec.get("ssh", ""), spec["path"])
 
@@ -164,6 +177,8 @@ class Repository:
         self.info = None
 
     def request(self, op, src=None, **details):
+        if op in ("remove","edit","checked","publish"):
+            require(self.owner and self.owner == local(self.ledger), "Destination ownership changed. Review again.")
         options = dict(path=self.path, require_mount=self.spec.get("require_mount"),
                        identity=self.identity, owner=self.owner, op=op, **details)
         return call(self.host, options, src)
@@ -212,15 +227,16 @@ class Repository:
             return self.request("publish", src=src, name=name,
                          transfer={k: archive[k] for k in ("size", "sha256")})
 
-    def edit(self, name, data, previous=None, *, proofs=None):
-        self.request("edit", name=name, data=data, previous=previous, proofs=proofs or {})
+    def edit(self, name, data, previous=None, *, proofs=None, stamp=None):
+        self.request("edit", name=name, data=data, previous=previous, proofs=proofs or {},
+                     **({"publication":stamp} if stamp is not None else {}))
 
     def commit_pair(self, name, data, stamp, proofs=None):
         require(stamp and stamp[-1] == data["archive"]["size"], "Receiver did not confirm archive publication.")
         self.request("edit", name=name+".json", data=data, previous=None, publication=stamp, proofs=proofs or {})
 
     def checked(self, pair, verification):
-        self.request("checked", name=pair.name+".json", previous=pair.previous,
+        return self.request("checked", name=pair.name+".json", previous=pair.previous,
                      before=pair.data, stamp=pair.stamp, verification=verification)
 
     def verify(self, name, stamp):

@@ -265,18 +265,27 @@ def inspect(env, progress, recursive, admin=None):
     return result
 
 
-def display(plan, summary=False):
+def notices(env):
+    if env.conflicts:
+        yield "    ! Different shell inputs ignored · " + ", ".join(env.conflicts)
+    for note in env.notes:
+        yield "    ! " + note
+
+
+def details(plan, summary=False, *, review=False):
+    lines = []
     env = plan.env
     count = len(env.variables)
     if count:
         ready = sum(answered(v, plan.progress.answers) for v in env.variables.values())
-        print(f"\n  Environment · {ready} of {count} configured" + (f" · {len(plan.new)} new" if plan.new else ""))
+        lines.append(f"\n  Environment · {ready} of {count} configured" + (f" · {len(plan.new)} new" if plan.new else ""))
+    if review and not summary:
+        for name, variable in env.variables.items():
+            source = "deployment file" if variable.present else plan.progress.answers.get(name, "not set")
+            lines.append(f"    {name:<18} {source}" + (" · secret" if variable.secret else ""))
     if plan.proposed:
-        print("    + Proposed deployment values · " + ", ".join(plan.proposed))
-    if env.conflicts:
-        print("    ! Different shell inputs ignored · " + ", ".join(env.conflicts))
-    for note in env.notes:
-        print("    ! " + note)
+        lines.append("    + Proposed deployment values · " + ", ".join(plan.proposed))
+    lines.extend(notices(env))
     symbols = {"ready":"✓", "create":"+", "change":"~", "unknown":"?"}
     for group, title in LABELS.items():
         items = [i for i in plan.rows if i.group == group]
@@ -284,7 +293,7 @@ def display(plan, summary=False):
             continue
         if group != "environment":
             ready = sum(i.status == OK for i in items)
-            print(f"\n  {title}" + (f" · {ready} of {len(items)} verified" if summary else ""))
+            lines.append(f"\n  {title}" + (f" · {ready} of {len(items)} verified" if summary else ""))
         for item in items:
             if summary and item.status == OK:
                 continue
@@ -304,22 +313,36 @@ def display(plan, summary=False):
                 line += " · external modification"
             if item.privileged:
                 line += " · requires root"
+            if review and not summary:
+                section = "directories" if obj and obj.directory else "files" if obj else group
+                provenance = {v["source"] for path,v in env.state.origins.items() if path[:2] == (section,item.key)}
+                if provenance:
+                    line += " · " + ", ".join(sorted(provenance))
             line = lint.safe(line)
-            if sys.stdout.isatty():
+            if not review and sys.stdout.isatty():
                 line = textwrap.fill(line, width=max(30, shutil.get_terminal_size().columns-1),
                                      subsequent_indent="      ", break_on_hyphens=False, break_long_words=False,
                                      replace_whitespace=False)
-            print(line)
+            lines.append(line)
     if plan.fs.skipped:
-        print("  Descendant contents not inspected. Use full setup for recursive review.")
+        lines.append("  Descendant contents not inspected. Use full setup for recursive review.")
     if plan.issues:
         n = len(plan.issues)
-        print(f"\n  {n} item{'s' if n != 1 else ''} require{'s' if n == 1 else ''} attention.")
-    print()
+        lines.append(f"\n  {n} item{'s' if n != 1 else ''} require{'s' if n == 1 else ''} attention.")
+    return "\n".join(lines)
+
+
+def display(plan, summary=False):
+    print(details(plan,summary)+"\n")
+
+
+def review_screen(plan):
+    return lambda verbose: details(plan, not verbose, review=True).strip("\n")
 
 
 def heading(env):
-    print("Docker Kit · Stack Setup\n\n  " + lint.safe(env.project or env.base.name) + " · " + lint.safe(str(env.base)))
+    return ("Docker Kit · Stack Setup\n\n  STACK · " + lint.safe(env.project or env.base.name)
+            + " · " + lint.safe(str(env.base/localfiles.LOCAL)))
 
 
 def guidance(plan):
@@ -382,7 +405,7 @@ def suggest(var, values):
 
 
 def ask(var, progress, env):
-    from terminal import question, menu, confirm
+    from terminal import question, menu, confirm, screen
     labels = [("ansiyellow","Required") if var.required else ("","Optional"),
               ("ansimagenta","Secret") if var.secret else ("","Plain text")]
     default, value, text = suggest(var, env.values)
@@ -398,8 +421,9 @@ def ask(var, progress, env):
     if var.present and not var.secret:
         description += " Current value · " + lint.excerpt(env.values[var.name].replace("$$", "$"))
     while True:
-        action, typed = question(var.name, progress, labels, description.strip(), text, secret=var.secret,
-                                 require_value=var.required)
+        with screen(heading(env)):
+            action, typed = question(var.name, progress, labels, description.strip(), text,
+                                     secret=var.secret, require_value=var.required)
         if action == "options":
             choices = []
             if "generate" in var.spec:
@@ -548,8 +572,7 @@ def reset(progress, automatic):
 
 
 def maintenance(plan):
-    from terminal import menu
-    display(plan, summary=True)
+    from terminal import menu, screen
     options = []
     if plan.issues or plan.new:
         options.append(("resolve", "Resolve outstanding items" if plan.issues else "Review new questions"))
@@ -561,7 +584,9 @@ def maintenance(plan):
         options.append(("storage", "Review external storage"))
     options.extend([("full","Run full setup with recursive inspection"),
                     ("reset","Reset setup progress"), ("exit","Exit")])
-    return menu("Maintenance", options, 0 if plan.issues else len(options)-1, cancel="exit")
+    with screen(heading(plan.env)):
+        return menu("Maintenance", options, 0 if plan.issues else len(options)-1, cancel="exit",
+                    review=review_screen(plan))
 
 
 def in_scope(item, scope):
@@ -573,13 +598,14 @@ def in_scope(item, scope):
 
 
 def approve(plan, scope):
-    from terminal import Finished, menu, confirm
+    from terminal import Finished, menu, confirm, screen
     candidates = [i for i in plan.fs.items if in_scope(i, scope) and not i.privileged
                   and (i.actions or i.group == "accounts" and i.status == "create")]
     if not candidates:
         return []
-    action = menu("Preparation plan", [("apply","Apply planned changes"), ("review","Review individual changes"),
-                                      ("exit","Save and exit")], cancel="exit")
+    with screen(heading(plan.env)):
+        action = menu("Preparation plan", [("apply","Apply planned changes"), ("review","Review individual changes"),
+                                           ("exit","Save and exit")], cancel="exit", review=review_screen(plan))
     if action == "exit":
         raise Finished
     accepted = []
@@ -705,8 +731,10 @@ def prepare(args, env, progress, scope, admin=None):
     recursive = not progress.complete or scope in ("full", "local", "storage")
     while True:
         plan = inspect(env, progress, recursive, admin)
-        display(plan)
-        if any(row.status == "invalid" for row in plan.rows):
+        invalid = any(row.status == "invalid" for row in plan.rows)
+        if invalid or automatic:
+            display(plan)
+        if invalid:
             return 1
         stable(plan, admin)
         with administrator(admin):
@@ -714,9 +742,10 @@ def prepare(args, env, progress, scope, admin=None):
             progress.save()
         privileged = any(i.privileged and in_scope(i, scope) for i in plan.rows)
         if privileged and not automatic:
-            from terminal import confirm
-            if confirm("Reinspect and prepare privileged resources using sudo?"):
-                return elevate(args, env, progress, scope)
+            from terminal import confirm, screen
+            with screen(heading(env)):
+                if confirm("Reinspect and prepare privileged resources using sudo?", review=review_screen(plan)):
+                    return elevate(args, env, progress, scope)
         if automatic:
             # Finish safe local work even on hosts without noninteractive sudo.
             selected = [i for i in plan.fs.items if not i.privileged and i.status in ("change", "create")]
@@ -733,10 +762,15 @@ def prepare(args, env, progress, scope, admin=None):
         if not final.issues and not progress.complete:
             progress.setup["completed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         progress.save()
+        if not automatic:
+            print(heading(env)+"\n")
         if final.issues:
             display(final, summary=True)
             print("  Setup incomplete. Resolve outstanding items and run docker-kit setup again.")
         else:
+            if not automatic:
+                for note in notices(env):
+                    print(note)
             print("  ✓ Setup complete")
             if final.active and final.active.get("services"):
                 print("  ✓ Inspected deployment prerequisites satisfied\n")
@@ -830,7 +864,8 @@ def run():
             if fingerprint(env, progress) != expected:
                 raise ValueError("The deployment changed across privilege elevation. Reinspect locally.")
         else:
-            heading(env)
+            if args.check or args.yes:
+                print(heading(env))
             if args.check:
                 plan = inspect(env, progress, not progress.complete)
                 display(plan)

@@ -235,6 +235,7 @@ class Pair:
     data: dict
     previous: str
     stamp: list | None
+    access_error: bool = False
 
     @property
     def verification(self):
@@ -251,6 +252,19 @@ class Pair:
     @property
     def usable(self):
         return self.complete and not self.failure
+
+    @property
+    def integrity(self):
+        if self.stamp is None:
+            return "incomplete"
+        if self.failure or not self.complete:
+            return "failed"
+        return "verified" if self.verification.get("result") == "passed" else "unverified"
+
+    def component(self):
+        return dict(archive=self.name+".tar.gz", integrity=self.integrity,
+                    size=self.data["archive"]["size"], sha256=self.data["archive"]["sha256"],
+                    verification=self.verification)
 
     def proof(self):
         require(self.usable, "Required recovery pair is incomplete or damaged.")
@@ -281,6 +295,7 @@ class Catalog:
         self.affected = set()
         self.entries = set(raw)
         self.version = None if any("error" in v for v in raw.values()) else fs.stack_version(raw)
+        self.reviewed = fs.inventory_version(raw) if self.version else None
         for key, row in sorted(raw.items()):
             if "error" in row:
                 self.errors[key] = row["error"]
@@ -295,8 +310,9 @@ class Catalog:
             except ValueError:
                 self.errors[key] = "Invalid or unsupported manifest."
                 continue
-            pair = Pair(name, row["data"], row["sha256"], raw.get(name+".tar.gz", {}).get("stamp"))
-            if not pair.complete:
+            archive = raw.get(name+".tar.gz", {})
+            pair = Pair(name, row["data"], row["sha256"], archive.get("stamp"), "error" in archive)
+            if not pair.complete and not pair.access_error:
                 self.errors[key] = "Missing archive or size mismatch."
             if pair.data["schema"] == IMAGE:
                 self.images[pair.data["image_id"]] = pair
@@ -329,3 +345,45 @@ class Catalog:
     def latest(self, stack):
         return next((p for p in self.stacks.get(stack, ()) if p.usable and confirmed(p.data)
                      and p.name+".json" not in self.errors), None)
+
+    def references(self, excluding=()):
+        """Count points, not replicas. Include historical references and unmanaged stacks."""
+        refs = defaultdict(list)
+        for series in self.stacks.values():
+            for pair in series:
+                if pair.name not in excluding:
+                    for ident in pair.data["images"]:
+                        refs[ident].append(pair)
+        return refs
+
+    def integrity(self, point):
+        """Derive integrity from this destination. Coverage and application recovery are separate."""
+        components = [dict(point.component(), required=True)]
+        limits = []
+        if not confirmed(point.data):
+            limits.append("Historical image evidence only" if point.data["images"] else "Files only")
+        for service, spec in point.data["services"].items():
+            if not spec["replicas"] and point.data["images"]:
+                limits.append(f"No observed image for {service}")
+            elif len({row["image_id"] for row in spec["replicas"]}) > 1:
+                limits.append(f"Mixed replicas for {service}")
+        for ident, record in sorted(point.data["images"].items()):
+            pair = self.images.get(ident)
+            required = record["archived"]
+            if not required:
+                limits.append(f"Image {ident[7:19]} was not archived at capture")
+            if pair:
+                component = pair.component()
+                if record.get("platform", pair.data["platform"]) != pair.data["platform"]:
+                    component["problem"] = "Image platform mismatch"
+                    if pair.stamp is not None:
+                        component["integrity"] = "failed"
+            else:
+                component = dict(archive=library(ident)+".tar.gz", verification={},
+                                 integrity="incomplete" if required else "unavailable")
+            components.append(dict(component, image_id=ident, required=required))
+        needed = [item for item in components if item["required"]]
+        states = {item["integrity"] for item in needed}
+        overall = next(k for k in ("incomplete", "failed", "unverified", "verified") if k in states)
+        at = min(item["verification"]["last_success"] for item in needed) if overall == "verified" else None
+        return dict(integrity=overall, last_verified=at, components=components, limitations=limits)

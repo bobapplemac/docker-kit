@@ -480,10 +480,7 @@
       },
       "monitor": {
         "backup": {
-          "max_age": "48h",
-          "max_verification_age": "45d",
-          "max_prune_age": "7d",
-          "max_gc_age": "7d"
+          "grace_period": "5m"
         }
       }
     },

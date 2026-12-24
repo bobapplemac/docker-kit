@@ -16,13 +16,35 @@ Health and status use the shared Compose model checks in [checks.py](checks.md).
 
 ## Backup health
 
-Check `sudo docker-backup status` for recorded operations and `sudo docker-backup list` for actual manifests. Health cycles evaluate backup outcomes and notify through the existing monitor path. Status inspects without saving transitions. A remaining restore marker reports an incomplete recovery even with no Compose file.
+Run `sudo docker-backup status -v` to review starts, results and the recognized jobs. Use `sudo docker-backup list` for a live repository inventory. `docker-monitor health` records expectations and reports changes through the existing notification path. `docker-monitor status` inspects without advancing that baseline. Neither command runs backup jobs.
 
-For each enrolled stack and applicable destination the [inheritable thresholds](../standards/backup.md#settings) default to 48 hours since successful capture, 45 days for retained verification evidence, seven days for prune and seven days for image GC. Set an individual duration to zero to disable that age check. Known failures, partial results, interruptions and damaged or unavailable repositories remain actionable. Use local and host defaults under `monitor.backup` and `defaults.monitor.backup` respectively. The host's top-level monitor service settings remain separate.
+### Did the job start?
 
-The next health cycle checks local outcomes, including failures at omitted targets and orphan observations from maintenance. The monitor emits changes and recoveries, while Push monitors still receive scheduled heartbeats. Manifest summaries are cached for up to ten minutes and refreshed on changes to applicable results. Verification uses actual manifest timestamps, including those of required images. Missing evidence and an unreachable destination need separate investigation. A failed scan cannot prove recovery. Inspect the underlying repository before acting.
+The only source of automatic expectations is [`/etc/cron.d/docker-kit-backup`](backup-restore.md#scheduling). Keep commands direct. For example, these three entries are independently recognized.
 
-Health can keep last-observed image IDs and original observation times for enrolled deployments. Absence does not erase them. Monitoring is optional for capture and never runs a backup or infers scheduling from cron. Align freshness with the [actual jobs](backup-restore.md#scheduling).
+```cron
+0 2 * * * root docker-backup --all
+15 */6 * * * root /usr/local/bin/docker-backup --tag critical --target primary >> /var/log/backup.log 2>&1
+0 9 * * 0 root docker-backup verify --older-than 30d
+```
+
+The monitor reads jobs as data. It never executes them. It recognizes `root` entries for backup, prune, GC and verification, including `prune --gc`. Use names, absolute stack paths, tags or `--all` for captures. Use ordinary five-field numeric expressions, ranges, lists, wildcard or range steps, single three-letter month or weekday names, or calendar aliases such as `@daily`. Comments, blanks and environment assignments set no expectations. Wrappers, pipelines, variables, relative stack paths, `@reboot`, shell programs and other unsupported entries are informational. A monitored command can still fail to run. Check cron itself and its logs.
+
+The clock is the host's `/etc/localtime`. Two restricted day fields match either day. For ordinary daylight-saving changes, fixed-time jobs in a skipped interval fall due immediately after the jump and execute once in a repeated interval. Wildcard minute or hour jobs follow the displayed clock. See Debian [cron(8)](https://manpages.debian.org/trixie/cron/cron.8.en.html) and [crontab(5)](https://manpages.debian.org/trixie/cron/crontab.5.en.html). Docker Kit cannot reconstruct clock changes, daemon outages or schedule edits that it never observed.
+
+Allow five minutes by default from the expected start. Set [`monitor.backup.grace_period`](../standards/backup.md#settings) in stack settings for named jobs. Use `defaults.monitor.backup.grace_period` for the host and batches. Zero makes the check due immediately. A batch has one start, regardless of queue length or when a stack was enrolled. A manual invocation with matching operation, selectors and meaningful options counts. Order of repeated names, verbosity, public notes and ordinary trailing redirection do not affect matching. Prefer repeating the exact selection. A preview never counts.
+
+Only occurrences after the first observed job definition are due. After monitor downtime the latest elapsed window is checked. New or changed jobs get a new baseline. Removing or commenting a job drops that expectation. The whole file disappearing after it has been seen raises a separate warning. Leave the file with an explanatory comment to deliberately disable every job. An unreadable file cannot clear a known miss. No matching schedule is informational. No age-based backup or maintenance alarms are generated.
+
+### Did the operation succeed?
+
+Failures, degraded destinations, interruptions and lock contention remain actionable even if a previous run succeeded or the command was manual. A matching start resolves a missed-start condition independently of the result. Inspect the reason before retrying. The managed entry point may refuse to start during a toolkit upgrade before recording is possible. Check cron logs in that case. There is no automatic retry.
+
+A full verification can clear narrower failed checks it covers. An age-limited pass can clear a known repair in the same scope when it actually rechecks the failed bytes. Skipping recent archives cannot establish recovery for unknown work or all narrower checks. If an earlier issue remains, repeat the individual check or run `sudo docker-backup verify --target NAME` without an age limit. A prior interruption, disappearance or failure of the storage itself requires investigation.
+
+The monitor emits alerts on changes and notices on recovery. Push monitors continue to receive scheduled heartbeats. Repository evidence can be cached for ten minutes and is refreshed when applicable results change. Incomplete restoration markers, integrity failures, unreadable policy and unavailable repositories are actionable. Retaining an unmanaged point alone is informational. Monitoring does not rehash payloads. Inspect actual verification times in `docker-backup list -v`.
+
+Health can keep last-observed image IDs and original observation times for enrolled deployments. Absence does not erase them. Monitoring is optional for capture. It never establishes storage safety or permission to delete.
 
 ## Expected services
 

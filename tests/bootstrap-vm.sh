@@ -15,7 +15,7 @@ if [[ $# != 1 || $1 != --disposable-vm || $EUID != 0 ]] || ! systemd-detect-virt
 fi
 
 tools=(docker-kit docker-cleanup docker-backup docker-restore docker-monitor)
-packages=(jq iproute2 util-linux curl ca-certificates python3 python3-yaml python3-prompt-toolkit acl pigz)
+packages=(jq iproute2 util-linux curl ca-certificates python3 python3-yaml python3-prompt-toolkit python3-croniter acl pigz)
 destination=/usr/local/bin
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -304,8 +304,10 @@ reject script -qec 'cat install.sh | bash -s -- --tools-only' /dev/null <<< ''
 cmp "$conflict" "$work/local-edit"
 printf 'y\ny\n' | script -qec 'cat install.sh | bash -s -- --tools-only' /dev/null
 assert_tools_installed
-dpkg --remove acl pigz
+dpkg --remove acl pigz python3-croniter
 reject docker-kit doctor --check
+reject docker-kit doctor --json > "$work/without-calendar"
+jq -e '(.healthy == false) and (.missing_packages | index("python3-croniter") != null)' "$work/without-calendar"
 docker-kit doctor --repair --yes
 rm "$destination/docker-monitor"
 reject docker-kit doctor --check

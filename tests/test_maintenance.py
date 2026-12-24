@@ -140,6 +140,17 @@ class Maintenance(Temp):
         self.assertIn("missing · retained",self.action("prune app --gc"))
         self.assertEqual(len(meta.Catalog(self.dest).stacks["missing"]),1)
 
+    def test_scoped_gc_recognizes_retired_directory(self):
+        self.put(stack="retired")
+        scope = ops.Selection(self.base,backup.arguments(["prune","app","--gc","--dry-run"]))
+        retired = self.base/"retired"
+        retired.mkdir()
+        points = meta.Catalog(self.dest).stacks["retired"]
+        with patch.object(run,"Stack",side_effect=ValueError("bad inputs")):
+            self.assertEqual(scope.eligible("retired",self.dest,points),(None,"stack not discovered"))
+            (retired/"compose.yaml").touch()
+            self.assertRaisesRegex(ValueError,"bad inputs",scope.eligible,"retired",self.dest,points)
+
     def test_freeze(self):
         self.put()
         self.put(2)
@@ -148,14 +159,56 @@ class Maintenance(Temp):
             self.policy.update(enabled=what != "disabled", targets=["elsewhere"] if what == "detached" else ["default"])
             self.stack.models.side_effect = ValueError() if what == "invalid" else None
             with patch.object(run,"discover", return_value=[] if what == "gone" else [self.stack.base]):
-                text = self.action("prune --gc")
-            self.assertIn("2 orphaned", text)
+                problem = what in ("invalid", "detached")
+                text = self.action("prune --gc", 5 if problem else 0)
+            self.assertIn("retained 2 points", text)
+            self.assertIn("suspended" if problem else "unmanaged", text)
+            if not problem:
+                self.assertNotIn("WARN", text)
             self.assertEqual(len(meta.Catalog(self.dest).stacks["app"]),2)
         self.assertEqual(set(meta.Catalog(self.dest).images), {FIRST})
         self.policy["targets"] = ["default"]
         self.layout.side_effect = fs.Refusal("storage unavailable")
-        self.assertIn("2 orphaned",self.action("prune"))
+        self.assertIn("storage unavailable",self.action("prune",5))
         self.layout.assert_called()
+
+    def test_preview_and_reasons(self):
+        self.put()
+        self.put(2)
+        self.put(3,protected=True)
+        log = self.action("prune app --gc --dry-run -v")
+        for phrase in ("Pruning scope       app", "Entire destination", "protected",
+                       "keep_last=1", "outside all retention periods", "latest confirmed",
+                       "Estimated reclaimable space"):
+            self.assertIn(phrase, log)
+        self.assertIn("12 B", log)
+        original = fs.reading
+
+        def read_metadata(fd, name, *args):
+            self.assertFalse(name.endswith(".tar.gz"), "Opened payload for reading")
+            return original(fd, name, *args)
+
+        with patch.object(repo.Repository, "verify", side_effect=AssertionError("hashed archive")), \
+                patch.object(fs, "reading", side_effect=read_metadata):
+            self.assertIn("4 eligible · 48 B", self.action("verify -v --dry-run"))
+            text = self.action("verify --older-than 99999d --dry-run --verbose")
+            self.assertIn("4 skipped", text)
+            self.assertIn("recent verification", text)
+        self.assertFalse(repo.STATE.exists())
+
+    def test_summary(self):
+        self.put()
+        self.put(2)
+        self.put(2,stack="other")
+        archive = self.root/(self.library+".tar.gz")
+        archive.write_bytes(b"x"*len(archive.read_bytes()))
+        text = self.action("verify app -v", 3)
+        for phrase in ("3 affected recovery points across 2 stacks", "Affected · stacks/other",
+                       "Expected", "Observed", "2 verified · 1 failed · 0 interrupted", "36 B read"):
+            self.assertIn(phrase, text)
+        with patch.object(repo.Repository, "verify", side_effect=OSError("unavailable")):
+            self.assertIn("0 failed · 3 interrupted", self.action("verify app", 1))
+        self.assertTrue(meta.Catalog(self.dest).images[FIRST].failure)
 
     def test_shared_and_missing(self):
         for name in ("app","other"):
@@ -172,7 +225,8 @@ class Maintenance(Temp):
         self.assertEqual(catalog.affected, {"app","other"})
         self.assertIn("suspended",self.action("prune",5))
         image.write_bytes(data)
-        self.action("verify --older-than 10d")
+        self.assertIn("4 skipped",self.action("verify --older-than 10d"))
+        self.assertIsNone(ops.status.problem(ops.status.latest("verify",None,self.dest.label)))
         self.assertFalse(meta.Catalog(self.dest).affected)
         image.unlink()
         self.action("verify",3)
@@ -270,11 +324,50 @@ class Maintenance(Temp):
             self.action("prune",5)
         self.assertFalse(meta.Catalog(self.dest).vacant(old))
 
+    def test_suspended_explanations(self):
+        first = self.put()
+        second = self.put(2,protected=True)
+        path = self.root/(first+".json")
+        path.write_bytes(fs.encode(dict(fs.decode(path.read_bytes()), verification=meta.verification(TIME,reason="failed"))))
+        log = self.action("prune --dry-run -v",5)
+        self.assertIn(first+" · integrity suspension · failed",log)
+        self.assertIn(second+" · integrity suspension · verified · protected",log)
+        self.assertIn("integrity failure",self.action("gc -v --dry-run",5))
+
+    def test_inventory_read_error(self):
+        self.put()
+        original = repo.Repository.inventory
+        def unavailable(dest):
+            data = original(dest)
+            data[self.library+".tar.gz"] = dict(error="Storage access error")
+            return data
+        with patch.object(repo.Repository, "inventory", unavailable):
+            log = self.action("verify -v", 3)
+            self.assertIn("0 failed · 1 interrupted", log)
+            self.assertIn("not inspectable", log)
+            self.assertNotIn(" · missing", log)
+        self.assertEqual(meta.Catalog(self.dest).images[FIRST].integrity, "verified")
+
+    def test_changed_image_is_confirmed_failure(self):
+        self.put()
+        image = self.root/(self.library+".tar.gz")
+        original = repo.Repository.verify
+        def raced(dest,name,stamp):
+            data = original(dest,name,stamp)
+            if name == self.library+".tar.gz":
+                image.write_bytes(b"!"*stamp[-1])
+            return data
+        with patch.object(repo.Repository,"verify",raced):
+            log = self.action("verify",3)
+            self.assertIn("1 failed · 0 interrupted",log)
+            self.assertIn("affected recovery",log)
+        self.assertTrue(meta.Catalog(self.dest).images[FIRST].failure)
+
     def test_ignored_and_mount_alias(self):
         old = self.put(1)
         self.put(2)
         self.stack.state.values["ignore"] = True
-        self.assertIn("orphaned",self.action("prune"))
+        self.assertIn("unmanaged",self.action("prune"))
         self.stack.state.values["ignore"] = False
         self.policy["destinations"]["alias"] = dict(self.primary, require_mount=True)
         for name in ("main","alias"):

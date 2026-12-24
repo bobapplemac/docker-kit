@@ -64,7 +64,6 @@ class Distribution:
         self.args = args
         self.attempt = attempt
         self.name = meta.point(stack.base.name, attempt.data["started"])
-        self.stage = repo.Stage(stack.policy["staging"])
         self.targets = []
         selected = policy.targets(stack.policy, args.target)
         locations = {repo.location(spec) for spec in selected.values()}
@@ -74,6 +73,7 @@ class Distribution:
             print(f"  {name} · {dest.label}")
             self.targets.append(Target(name, dest, status.Attempt("backup", args.dry_run, stack.base.name,
                                                                 dest, names=name.split(", "))))
+        attempt.data["destinations"] = [target.dest.label for target in self.targets]
 
     @property
     def viable(self):
@@ -86,6 +86,9 @@ class Distribution:
         return status.combine([item.result.result for item in self.targets])
 
     def preflight(self, layout):
+        # Staging is common to all selected targets. Record its failures on each
+        # attempt, including when a previous run to that target succeeded.
+        self.stage = repo.Stage(self.stack.policy["staging"])
         info = self.stage.before
         layout.separate(info)
         # Staging never grants authority to create or write a destination, including an
@@ -166,14 +169,16 @@ class Distribution:
                         self.attempt.warn(f"Historical image unavailable: {ident}. Filesystem backup only for this image.")
         require(self.viable, "Cannot safely archive deployed images at any destination.")
 
-    def capacity(self, inventory, before_images=False):
+    def capacity(self, inventory, before_images=False, *, report=print):
         # Charge every destination on a filesystem, the largest simultaneous stage
         # artifact and the strictest reserve. A failed target does not consume space.
         staged = self.stage.inspect() if before_images else self.stage.check()
         reserve = policy.reserve(self.stage.spec["min_free_space"], staged["total"])
         stage_key = ("", staged["identity"][1])
         need = inventory.estimate
-        require(need + reserve <= staged["available"], "Insufficient staging space including reserve.")
+        require(need + reserve <= staged["available"],
+                f"Insufficient staging space. Need {status.size(need)} plus {status.size(reserve)} reserve,"
+                f" {status.size(staged['available'])} available.")
         ledger = {stage_key:(0, reserve)}
         # Add a target's missing-image cost only if accepting that target. Otherwise
         # one oversized image could disqualify an independent, complete library.
@@ -197,14 +202,18 @@ class Distribution:
                     item.needed.clear()
                     total, peak = inventory.estimate, need
                 if before_images:
-                    print(f"  {item.name} · {iec(total)} estimated · {iec(info['available'])} available · {iec(limit)} reserve")
+                    count = len(item.needed)
+                    report(f"  {item.name} · {status.size(total)} estimated · {status.size(info['available'])} available"
+                           f" · {status.size(limit)} reserve · {count} image{'s' if count != 1 else ''} to add"
+                           f" ({status.size(sum(item.needed.values()))})")
                 require(fits(total, peak), "Insufficient combined space including reserves.")
                 ledger[key] = used+total, limit
                 need = peak
             except (OSError, ValueError) as error:
                 item.fail(error)
         if before_images:
-            print(f"  Staging · {iec(need)} estimated · {iec(staged['available'])} available · {iec(ledger[stage_key][1])} reserve")
+            report(f"  Staging · {status.size(need)} estimated · {status.size(staged['available'])} available"
+                   f" · {status.size(ledger[stage_key][1])} reserve")
         require(self.viable, "No destination has sufficient verified space.")
 
     def minimum(self, host, info):

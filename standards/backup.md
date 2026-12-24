@@ -44,10 +44,7 @@ defaults:
       keep_yearly: 0
   monitor:
     backup:
-      max_age: 48h
-      max_verification_age: 45d
-      max_prune_age: 7d
-      max_gc_age: 7d
+      grace_period: 5m
 ```
 
 | Property | Meaning |
@@ -63,7 +60,7 @@ defaults:
 | `require_mount` | `true` for the path itself or the exact absolute containing mount. Omit for ordinary unmounted directories. |
 | `compression` | pigz `level` 1–9, positive integer `threads` or `auto` (half the available logical processors rounded down, minimum one), `nice` 0–19 applied only to compression. |
 | `retention` | Nonnegative integer counts. See [retention](#retention). |
-| `monitor.backup` | Independent freshness durations using `s`, `m`, `h`, `d` or `w`. Zero disables the individual age check. |
+| `monitor.backup.grace_period` | Allow a scheduled invocation this long to start (default `5m`). Use `s`, `m`, `h`, `d` or `w`. Zero means due immediately. |
 
 Tag and destination names match `^[a-z0-9]+(-[a-z0-9]+)*$`. Only destination names reserve `all` and `default`. Quote strings resembling numbers or booleans. Paths have no interpolation, traversal or trailing slash. Use the SSH alias separately from its path. Recheck inherited aliases and mount requirements when changing paths.
 
@@ -97,7 +94,17 @@ directories:
   ./app/data: {backup: contents}
 ```
 
-Use the same [resource keys](setup.md) for preparation and backup. `"postgres:/var/lib/postgresql/data"` names a container target by service key. Do not declare another key resolving to the same resource. Adding `backup` preserves preparation semantics. `backup: symlink` expects a link. Without a target, preparation cannot create a missing link. `backup: mountpoint` requires a real mount. An absent mount must never become an ordinary directory. `backup: contents` includes data and does not by itself assert that the path must be mounted. Declare any required identity and canary separately.
+Use the same [resource keys](setup.md) for preparation and backup. `"postgres:/var/lib/postgresql/data"` names a container target by service key. Do not declare another key resolving to the same resource. Adding `backup` preserves preparation semantics. A minimal installation policy can retain existing boundaries without authorizing setup to create their targets.
+
+```yaml
+directories:
+  ./sessions:
+    backup: symlink
+  ./media:
+    backup: mountpoint
+```
+
+`backup: symlink` expects a link. Without a target, preparation cannot create a missing link. `backup: mountpoint` requires a real mount. An absent mount must never become an ordinary directory. `backup: contents` includes data and does not by itself assert that the path must be mounted. Declare required identity and canary separately. The backup wizard needs explicit permission to introduce shared preparation properties.
 
 An ordinary file or directory includes its contents. A symlink normally preserves only the link. A direct mounted file or directory normally becomes an empty placeholder unless that could simulate a known canary. Use `contents` explicitly to materialize an external link target or mounted subtree. Review its full size. This decision covers the target filesystem, leaving further mounts and links independently classified. Incidental links remain links. Direct external binds stay outside the archive. Shared prerequisites still apply to excluded storage.
 
@@ -140,6 +147,19 @@ The UUID is generated per initialization. Writes require the corresponding host-
 - `schema` selects `docker-kit.backup/1` or `docker-kit.image/1`. `docker_kit_revision` is the integer revision. `hostname` identifies the source. `timezone` records its zone. Authoritative UTC timestamps have second precision, for example `2026-12-23T07:00:00Z`. Companion local timestamps carry the UTC offset.
 - `archive.filename` is the canonical sibling basename. Require the exact expected name, never a path from the manifest. `archive.size` is compressed bytes and `archive.sha256` is the full lowercase hexadecimal digest of those bytes. Validate length and checksum before trusting contents. A pair becomes visible for recovery when its manifest has been published.
 - `verification` records UTC `last_attempt`, `last_success` when available, `result` (`passed`, `failed` or `interrupted`) and an optional sanitized `reason`. Never infer a successful verification from a missing record. Failure preserves the previous success. Interruption does not clear a known failure. Successful verification clears the failure reason. Verification is independent per pair and destination.
+
+### Recovery point integrity
+
+Compute this view within one destination. Require the stack pair and each image whose stack entry says `archived: true`. Keep artifact identities and independent results. Never persist an aggregate verdict that can go stale when a shared image changes.
+
+| First applicable condition | Report |
+|---|---|
+| A required artifact cannot be located | Incomplete |
+| A required artifact has known damage, a recorded failure or a conflicting platform | Failed |
+| Current successful evidence is missing for any required component | Unverified |
+| All required artifacts passed | Verified at the oldest required successful check |
+
+Report missing historical bytes separately as unavailable. Mark files-only, historical, mixed-replica or unobserved coverage limitations explicitly. A verified archive may still be a limited recovery point. No checksum proves that a database or application will recover. Use the [browser and verification commands](../docs/backup-restore.md#browse-and-manage-points) to inspect components, references, ages and affected stacks.
 
 ### Stack manifest
 

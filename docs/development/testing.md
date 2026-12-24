@@ -1,6 +1,6 @@
 # Testing and publication
 
-Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml, python3-prompt-toolkit, acl, pigz and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
+Start in a clean trusted checkout on Debian with Bash, GNU utilities, util-linux, jq, Python 3, python3-yaml, python3-prompt-toolkit, python3-croniter, acl, pigz and ShellCheck. Use the repository runner as an ordinary user. It is not installed on hosts.
 
 ```bash
 ./tests/run.sh
@@ -22,7 +22,7 @@ Expect successful exits. Investigate skipped tests separately. Recovery fixtures
 
 Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_show.py -v` with a local Compose plugin and usable isolated network namespaces. Compare native models under the same directory, interpolation file and all profiles for both the original sources and a plain preview. Use synthetic inputs only. Test redirected, terminal and redacted output separately. In a disposable VM verify that removed overrides warn on stderr without changing the saved preview, then repeat with `--no-runtime`.
 
-Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_terminal.py -v` with the Debian terminal library. Actual pseudo-terminals exercise paste masking, deferred questions, interruption and resumption, range selection, resize, maintenance and reset. Check unchanged terminal attributes and inspect real screens in a disposable guest. The native fixture driver refuses deployment or privileged execution. Compare default disclosure with `--show-secrets` using only synthetic inputs.
+Run `KIT_NATIVE_TESTS=1 python3 -B tests/test_terminal.py -v` with the Debian terminal library. Actual pseudo-terminals exercise paste masking, deferred questions, interruption and resumption, range selection, resize, maintenance, reset, enrollment and read-only repository navigation. Check unchanged terminal attributes and inspect real screens in a disposable guest. The native fixture driver refuses deployment or privileged execution. Compare default disclosure with `--show-secrets` using only synthetic inputs.
 
 ## Integration
 
@@ -50,13 +50,21 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 | Regular Engine, docker-internal, OpenSSL, jq, curl, available port 18080 and unused /opt/miniflux | `sudo tests/miniflux-vm.sh --disposable-vm` | Native deployment, HTTP, database, network boundaries, restart, backup and restore |
 | Regular Engine, pigz, BusyBox 1.37 and free mount space | `sudo tests/backup-scope-vm.sh --disposable-vm` | Size approval, reserve and same-device boundaries, partial stop, outside restart, child-mount loss, canary loss and replacement |
 | Regular Engine, docker-internal, busybox-static, acl, attr, pigz and separate staging capacity | `sudo tests/backup-vm.sh --disposable-vm` | Cold, hot, replicas, profiles, original IDs, pressure, image recovery, hardlinks, ACLs, binary attributes and mappings |
-| Two Debian guests with dedicated SSH alias and synthetic data | `sudo tests/backup-remote-vm.sh --disposable-vms vault` | Interrupted remote upload, independent publication and streamed recovery |
+| Regular Engine, BusyBox static, local busybox:1.37 and unused /opt/kit-restore-proof | `sudo tests/restore-vm.sh --disposable-vm` | Conflicting tag, build, override, pristine originals, shell conflicts, ordinary startup, real termination signal, withheld files and cleanup protection |
+| Two Debian guests with dedicated SSH alias and synthetic data | `sudo tests/backup-remote-vm.sh --disposable-vms vault` | Interrupted remote upload, independent publication, streamed recovery, protection, notes, verification and exact deletion |
 
 Use the [recovery drill](../backup-restore.md#restore-one-recovery-point). Check dry-run nonmutation, protected points, maintenance locks, last confirmed deployments, loss of canaries and zero attempted unsafe starts. Verify rows in PostgreSQL after offline restore of Miniflux and check HTTP through Caddy. Exercise the published tools-only upgrade from the prior version, repair missing dependencies and modules, verify receipt hashes, then remove the toolkit while keeping the application operable. Test SMB and MooseFS identity, ACLs, remounts, large datasets, recovery time and actual free-space accounting separately on representative storage.
 
 Also follow the acceptance sections for [cleanup](../cleanup.md) and [monitoring](../monitor.md). Remote backup needs separate disposable sender and receiver guests. For each canonical example, prepare documented inputs, run `docker compose config --quiet` in its directory and check representative applications through native Compose. Record image retrieval failures separately from configuration and runtime results.
 
 For networkless installations compare bridges, routes, forwarding and firewall rules before and after daemon activation and reboot. For adoption compare storage roots, images, mounts, container identities and running states. Test native workload operation after toolkit removal. On failure save reviewed evidence outside the repository, diagnose the first failed check and revert the guest before a fresh attempt.
+
+### Repository and schedule drills
+
+- Create two stacks sharing an image. Change one byte of its archived copy only in a disposable repository. Verify the impact on both points, earlier check times and pruning. Restore the original bytes and recheck. Compare `verify --dry-run` with a real run. Exercise note changes, protection, a mistyped stack name and last-point deletion. Confirm another destination and all shared images survive. Compare a pipe with a real terminal.
+- Use a separate guest with no test stack on it to restore a trusted r19 point offline. Exercise an absent tag, matching tag and conflicting tag. Compare the original bytes, deployment file order, image IDs and application data before and after removing the toolkit. Test an absent mandatory mount, incomplete marker and interrupted recovery before relying on cleanup.
+- In an isolated guest enable Debian cron, use a short test period and check actual starts against `docker-backup status -v`. Force operation lock contention before stack selection. Check the failure, notification suppression and recovery on equivalent manual execution. Edit and comment the job. Exercise baseline, downtime, edits, multiple jobs, missed starts and daylight-saving cases in `test_backup_schedule.py`.
+- For upgrades, start with the published r19 package list. Test the installed updater followed by diagnosis and repair as well as a fresh current bootstrap. Confirm `python3-croniter`, all managed hashes, removal protections, retained configuration and ordinary native operation.
 
 ## Preparation acceptance
 

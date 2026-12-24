@@ -36,6 +36,8 @@ state() { docker inspect --format '{{.State.Status}}' "$1"; }
 inventory() { find "$work/archives" -mindepth 1 -printf '%P\n' | sort; }
 
 mkdir -p "$work/rootfs/bin" "$work/external/nested" "$work/archives" "$stack/data"
+# A mounted dataset can disappear while its original parent remains writable.
+mount --bind "$work/external" "$work/external"
 install -m 0755 /usr/bin/busybox "$work/rootfs/bin/busybox"
 tar -C "$work/rootfs" -c . | docker import - "$image" >/dev/null
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
@@ -95,7 +97,7 @@ mkdir -p "$stack"/{.docker-kit,.git}
 printf "COMPOSE_PROFILES=manual\n" > "$stack/.env"
 cat > "$stack/.docker-kit/config.yaml" <<EOF
 directories:
-  ./external: {symlink: "$work/external", backup: symlink}
+  ./external: {symlink: "$work/external", require_mount: true, backup: symlink}
 backup:
   targets: [fixture]
   tags: [daily, nightly]
@@ -173,7 +175,7 @@ jq -e '.services.app.replicas[0].source=="manifest"' "${records[3]}"
 "$kit/bin/docker-backup" verify "$name" --target fixture
 "$kit/bin/docker-backup" list "$name" --target fixture --images --json |
     jq -e '.destinations[0].records[0].reference_count==4'
-"$kit/bin/docker-restore" list "$name" --target fixture --json |
+"$kit/bin/docker-backup" list "$name" --target fixture --json |
     jq -e '.destinations[0].records|length==4'
 echo 'PASS unchanged hot IDs, cold override of hot, stopped set, historical image and inventory'
 
@@ -202,7 +204,16 @@ compose up -d --no-build --pull never
 compose down
 mv "$stack" "$work/restored-link"
 echo 'PASS image reloaded offline, numeric ownership, modes, nanoseconds, ACLs, xattrs, links and native deployment'
+umount "$work/external"
 mv "$work/external" "$work/old-external"
+reject restore "$included" --yes --map "./external=$work/external" --offline
+[[ ! -e $stack && ! -e $work/external ]]
+mkdir "$work/external"
+mount --bind "$work/external" "$work/external"
+restore "$included" --dry-run --map "./external=$work/external" --offline
+umount "$work/external"
+rmdir "$work/external"
+echo 'PASS absent required mount refused before writes, empty dedicated mount accepted in preview'
 restore "$included" --yes --local --no-images
 [[ -d $stack/external && ! -L $stack/external && -L $stack/relative-link && -L $stack/external/inner-link ]]
 cmp "$stack/external/nested/value" "$work/old-external/nested/value"

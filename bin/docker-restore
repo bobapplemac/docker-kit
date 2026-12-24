@@ -32,28 +32,33 @@ case ${1:-} in
         printf '%s\n\n' 'Andrew J. Moore · github.com/bobapplemac/docker-kit'
         cat <<'HELP'
 Usage: docker-restore MANIFEST.json [DESTINATION] [--local] [--map ./resource=/path ...]
-                      [--offline | --no-images] [--replace-tags] [--allow-metadata-loss]
-                      [--dry-run [--verify]] [-y|--yes]
-       docker-restore list [STACK] [--images] [--target NAME ...] [--json]
+                      [--offline] [--no-images] [--allow-metadata-loss]
+                      [--dry-run] [--verify] [-v|--verbose] [-y|--yes]
 
+Browse recovery points with docker-backup list.
 Use a local manifest or SSH-ALIAS:/absolute/path.json. Restore into a NEW
 directory. Choose --local to materialize included datasets inside it, or
 map them to new paths or verified empty dedicated mounts. No automatic start.
 --offline prevents registry pulls. --no-images skips Docker completely.
---yes accepts the plan and isolates tag conflicts unless --replace-tags
-is also supplied. --allow-metadata-loss permits limited filesystem support.
+--verify checks applicable archives before confirmation. --yes accepts the
+plan. Conflicting tags stay untouched. Where required, use exact image IDs
+in Compose and keep .original files. --allow-metadata-loss permits limited
+filesystem support.
 A checksum proves integrity only. Restore trusted sources and review setup.
 HELP
         exit 0 ;;
 esac
 
-unset DOCKER_CONTEXT DOCKER_HOST TAR_OPTIONS GZIP PIGZ
+# Private Docker subprocesses pin the local socket with an isolated environment.
+# Retain caller overrides for the final assessment of native startup instructions.
+unset TAR_OPTIONS GZIP PIGZ
 bindir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 lib=$bindir/../lib
+# Serialize checkout restores with installed cleanup as well.
+exec {kit_lock}</var/lib
+flock -sn "$kit_lock" || { echo 'Docker Kit maintenance in progress.' >&2; exit 4; }
 if [[ $bindir == /usr/local/bin ]]; then
     lib=/usr/local/lib/docker-kit
-    exec {kit_lock}</var/lib
-    flock -sn "$kit_lock" || { echo 'Docker Kit maintenance in progress.' >&2; exit 4; }
     [[ ! -e /var/lib/docker-kit/in-progress.json && ! -L /var/lib/docker-kit/in-progress.json ]] ||
         { echo 'Incomplete toolkit installation. Run docker-kit doctor --repair.' >&2; exit 5; }
 fi

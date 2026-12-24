@@ -383,6 +383,8 @@ class Plan:
         resources = []
         objects = {}
 
+        inspect_only = set()
+
         def reserve(item, path):
             if path in self.protected or self.protected.intersection(path.parents):
                 raise ValueError("Selected deployment files cannot be prepared as application data.")
@@ -418,6 +420,13 @@ class Plan:
                         raise
                     spec = resolved(spec, values, secrets, unavailable)
                     obj = item.resource = resource(base, group, key, spec, model)
+                    if spec.keys() == {"backup"} and spec["backup"] in ("symlink", "mountpoint"):
+                        # Preserving an observed boundary grants no authority to create
+                        # or change it, even through a recursive parent declaration.
+                        inspect_only.add(item)
+                        if obj.link:
+                            reserve(item, obj.target)
+                            self.by_path[obj.target] = item
                     if obj.link or obj.mount or obj.canary or not obj.target.is_relative_to(base):
                         item.group = "storage"
                     if obj.canary:
@@ -448,6 +457,10 @@ class Plan:
             self.items.append(item)
             if item.status == "ready":
                 try:
+                    if item in inspect_only:
+                        item.pinned = storage_identity([item.resource])[0][1]
+                        item.description = "existing storage · backup policy only"
+                        return
                     self.inspect_resource(item, history)
                     if self.unknown_storage and item.actions:
                         raise Incomplete("Resolve the storage bind location before preparing potentially overlapping paths.")

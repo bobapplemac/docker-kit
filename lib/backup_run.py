@@ -80,11 +80,16 @@ def select(root, value):
     return root/value
 
 
+def candidate(base):
+    return (not base.is_symlink() and base.is_dir()
+            and (native.conventional(base, native.BASES) or incomplete(base)))
+
+
 def discover(root):
     if not root.exists():
         return
     for base in sorted(root.iterdir()):
-        if not base.is_symlink() and base.is_dir() and (native.conventional(base, native.BASES) or incomplete(base)):
+        if candidate(base):
             yield base
 
 
@@ -266,7 +271,7 @@ class Deployment:
             self.guard("after" if hot else "cold")
             return
         try:
-            print(f"Stopping {len(self.running)} running container(s) by ID.", flush=True)
+            print(f"Stopping {len(self.running)} running container{'s' if len(self.running)!=1 else ''} by ID.", flush=True)
             with lifecycle():
                 action("stop", self.running)
             self.guard("cold")

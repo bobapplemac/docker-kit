@@ -25,13 +25,30 @@ from stack_archive import Inventory
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
+        if not self.add_help:
+            raise ValueError("Unsupported scheduled command.")
         self.exit(2, f"{self.prog}: Invalid arguments. See --help.\n")
 
 
-def parser(action):
-    cli = Parser(prog="docker-backup" + ("" if action == "backup" else " "+action), allow_abbrev=False)
+POINT_ACTIONS = ("protect", "unprotect", "note", "delete")
+COMMANDS = (*POINT_ACTIONS, "list", "status", "setup", "verify", "prune", "gc")
+
+
+def parser(action, *, quiet=False):
+    cli = Parser(prog="docker-backup" + ("" if action == "backup" else " "+action),
+                 allow_abbrev=False, add_help=not quiet)
+    if action in POINT_ACTIONS:
+        cli.add_argument("manifest", help="One stack manifest in a configured destination")
+        if action == "note":
+            cli.add_argument("note", help="Public note. Pass an empty string to clear")
+        if action == "delete":
+            cli.add_argument("-y", "--yes", action="store_true", help="Authorize unattended deletion only")
+        return cli
+    if action not in ("setup", "backup"):
+        cli.add_argument("-v", "--verbose", action="store_true", help="Show details and supporting evidence")
     if action != "gc":
-        cli.add_argument("stack", nargs="?", help="Stack name, . or explicit directory")
+        cli.add_argument("stack", nargs="?", help="Stack or one manifest.json" if action == "verify"
+                         else "Stack name, . or explicit directory")
     if action == "backup":
         bulk = cli.add_mutually_exclusive_group()
         bulk.add_argument("--all", action="store_true", help="All enrolled stacks")
@@ -50,6 +67,8 @@ def parser(action):
         cli.add_argument("--json", action="store_true")
         if action == "list":
             cli.add_argument("--images", action="store_true")
+            cli.add_argument("--all", action="store_true", help="Show points across all stacks")
+            cli.add_argument("--plain", action="store_true", help="Use a static listing even on a terminal")
     elif action != "setup":
         cli.add_argument("--dry-run", action="store_true", help="Inspect without changes")
     if action == "prune":
@@ -79,7 +98,7 @@ def capture(stack, args, result, batch):
         if entry["type"] != "contents":
             policy_ = "omitted canary" if entry.get("omitted") else entry["backup"]
             print(f"  ./{path.relative_to(stack.base)} · {policy_}")
-    print(f"  {mode} · {len(deployment.running) if not hot else 0} container(s) to stop")
+    print(f"  {mode} · {status.count(len(deployment.running) if not hot else 0, 'container')} to stop")
     batch.preflight(layout)
     initial = Inventory(layout, collect=hot and not args.dry_run)
     limit = initial.authorize(args.max_size or policy.size(stack.policy["max_size"]),
@@ -129,6 +148,7 @@ def one(stack, args):
                 code = 3
         attempt.finish(code, why)
         if not isinstance(exc, Exception):
+            args.failure_recorded = not (args.all or args.tag)
             raise
         status.failure(stack.base.name, exc)
         return code
@@ -168,27 +188,48 @@ def backups(root, args):
     if tags - matches:
         status.warn("No enrolled match for: " + ", ".join(sorted(tags-matches)))
         if not matches:
+            if not results:
+                args.start_failure = "No enrolled stacks match the requested tags."
             results.append(2)
     if not results:
         print("No enrolled stacks.")
     return status.combine(results)
 
 
-def main(argv):
-    action = argv[0] if argv[:1] and argv[0] in ("list", "status", "setup", "verify", "prune", "gc") else "backup"
-    cli = parser(action)
+def arguments(argv, *, quiet=False):
+    action = argv[0] if argv[:1] and argv[0] in COMMANDS else "backup"
+    cli = parser(action,quiet=quiet)
     args = cli.parse_args(argv if action == "backup" else argv[1:])
     args.action = action
     if getattr(args, "target", None) and any(not policy.NAME.fullmatch(k) for k in args.target):
         raise ValueError("Use lowercase kebab-case destination names.")
+    return args
+
+
+def main(argv):
+    args = arguments(argv)
+    action = args.action
     if action == "backup" and not (args.stack or args.tag or args.all or native.conventional(Path.cwd(), native.BASES)):
-        cli.print_help()
+        parser(action).print_help()
         return 0
     if os.geteuid():
         raise Refusal("Run as root on the intended Docker host.")
-    root = Path(config.load()["stack_root"])
-    if action in ("status", "list"):
+    if action in ("backup","verify","prune","gc") and not args.dry_run:
+        return status.invoke(args, execute)
+    return execute(Path(config.load()["stack_root"]),args)
+
+
+def execute(root, args):
+    action = args.action
+    if action == "status":
         return status.report(root, args)
+    if action == "list":
+        import backup_inventory
+        return backup_inventory.main(root, args)
+    if action in POINT_ACTIONS or action == "verify" and (args.stack or "").endswith(".json"):
+        import backup_inventory
+        return backup_inventory.manage(root, args.stack if action == "verify" else args.manifest, action,
+            note=getattr(args, "note", ""), yes=getattr(args, "yes", False), verify_args=args if action == "verify" else None)
     with repo.lock(action):
         if action == "backup":
             return backups(root, args)

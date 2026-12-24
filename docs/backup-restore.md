@@ -4,7 +4,7 @@
 
 ## First backup
 
-Use root on Debian 13 with a local Engine. Check the [r19 upgrade notes](host.md#migrate-earlier-installations) first. Install GNU tar, pigz and acl through the standard installer. Use Linux 6.8 or later for unique mount identity. Run commands on the intended host in the normal host namespaces. Keep independent writers, deployments, mount changes and toolkit maintenance idle.
+Use root on Debian 13 with a local Engine. Check the [upgrade notes](host.md#migrate-earlier-installations) first. Install GNU tar, pigz, acl and python3-croniter through the standard installer. Use Linux 6.8 or later for unique mount identity. Run commands on the intended host in the normal host namespaces. Keep independent writers, deployments, mount changes and toolkit maintenance idle.
 
 ```bash
 sudo docker-kit doctor --check
@@ -17,11 +17,13 @@ sudo docker-backup status ledger
 sudo docker-backup list ledger
 ```
 
-1. In **SYSTEM**, choose a local directory or SSH destination. Review the exact path, filesystem, mount requirement, free-space reserve and default selection. Confirm initialization. You can add another independent destination.
-2. In **STACK**, review effective settings, significant storage and estimated scope. First enrollment preselects enabled. Save records the reviewed choices in `.docker-kit/config.yaml`. A simple stack needs no other customization. Calculate is explicit and uses the same read-only size estimator as backup preflight. The summary otherwise uses the last successful size when available.
-3. Verify which external datasets are covered. Run the dry run, inspect the real result on each destination and prove recovery before [scheduling](#scheduling). Neither Save nor enrollment runs a backup or schedules one.
+1. In **SYSTEM**, choose a local directory or SSH destination. Review the exact path, filesystem, mount requirement, free-space reserve and default selection. Confirm initialization of each destination. The wizard collects decisions before making changes. Recheck earlier destinations if a later initialization fails.
+2. In **STACK**, review effective settings and significant storage. First enrollment is proposed automatically. For a simple stack with an initialized default destination, press Enter to save. The wizard records only reviewed differences in `.docker-kit/config.yaml`. Unenrollment keeps all recovery points. Explicit stack commands and cron jobs naming that stack still work.
+3. Review links, nested mounts and excluded binds. Enrollment can propose `backup: symlink` or `backup: mountpoint` alone. **Contents** copies a dataset. It can also require a separate, explicit decision to declare shared setup properties. Verify the proposed target and mount against real storage. Decline if the source cannot be established.
+4. Choose **Estimate size** for a read-only inventory using the proposed settings, including unsaved changes. Review file bytes, limits, staging, missing images, per-destination space and reserves. **V** shows the largest contributors. Estimates are reused until settings change or you recalculate. Missing evidence can leave a partial estimate. No archive, write probe, image export, container stop or settings write is needed. Actual backup checks everything again.
+5. Inspect a dry run and real results for every destination, then prove recovery before [scheduling](#scheduling). Saving backup settings never launches a capture. Cron configuration is a separate, explicitly confirmed action.
 
-`docker-backup setup` chooses the current stack when recognized. Use `setup .`, `setup STACK` or `setup --host` for explicit scope. A broken stack must be repaired before using its wizard. You can switch scopes. Missing host defaults do not prevent a self-contained stack. Use Enter for the displayed default, arrow keys for menus and Tab or Shift+Tab in forms. Review the path and proposed changes before saving. Preserve manual settings when a safe sparse edit cannot be established. The wizard never rewrites Compose. [Stack setup](setup.md) prepares application resources separately.
+`docker-backup setup` chooses the current stack when recognized. Use `setup .`, `setup STACK` or `setup --host` for explicit scope. Exit and reopen to switch between host and stack. A broken stack needs repair first. A self-contained stack can work without host defaults. Use Enter for the displayed default, arrows for menus and **V** for inherited settings, ordinary local binds and detailed evidence. Check the proposed changes separately. The wizard never rewrites Compose. Edit settings manually when a safe sparse edit cannot be established. [Stack setup](setup.md) prepares application resources separately.
 
 **Sensitive data travels with the archive.** This includes credentials in `.env`, Git history, private setup state, configuration, database files, application data, logs and potentially private image layers. Protect the destination, staging, recovery host and all copies. Restrict reads as well as writes. Use appropriate storage encryption and independent off-host or immutable protection. SSH protects transit. SHA-256 detects a mismatch with the manifest. Authenticate the source separately. Someone able to replace both files could change both. Keep secrets out of paths, tags, aliases, image references and notes. Review diagnostic output before sharing it.
 
@@ -90,25 +92,60 @@ If the Engine confirms an empty deployment, the command warns and saves files. I
 
 ## Status, inventory and maintenance
 
+Use `sudo docker-backup status` for recent execution results. This is a fast local query. It does not enumerate remote archives. Use `sudo docker-backup list` to inspect actual repository contents.
+
+| Command | Evidence |
+|---|---|
+| `status [STACK]` | Current enrollment plus recorded attempts, previous successes and sizes, schedules, warnings, maintenance results and destination health |
+| `status -v` | Invocation starts, recognized cron jobs and per-operation evidence |
+| `status --json` | `docker-kit.status/3` with stacks, destinations, operations, invocations, schedules, discovery issues and alerts |
+| `list --plain` | Static stack summaries and separate totals for archives and shared images |
+| `list [STACK] --json` | `docker-kit.list/2` with destination inventory, aggregate integrity, components, limitations, provenance and exact byte counts |
+
+Use `--target NAME` to narrow either query. Local status under `/var/lib/docker-kit/backup/` distinguishes a running process from an interrupted job. The latest attempt can fail despite a previous success. A mix of successful and failing destinations is degraded. All failed is a failure. Unrecorded and missing schedules are separate from a failed attempt. Query success alone says nothing about recoverability. See [backup health](monitor.md#backup-health).
+
+### Browse and manage points
+
 ```bash
-sudo docker-backup status --json
-sudo docker-backup list --images --target offsite --json
-sudo docker-restore list ledger
-sudo docker-backup verify ledger --dry-run
+sudo docker-backup list
+sudo docker-backup list ledger --target primary
+sudo docker-backup list --all --plain
+sudo docker-backup list --images --target offsite -v
+```
+
+In a terminal choose a destination, stack and point. Use arrows, Enter and Esc. Use **V** for evidence and Page Up or Page Down for long details. **P** prints a shell-quoted restore command and exits. The browser never starts a restore. `--all` opens points directly. `--images` shows IDs, names from surviving references, size, verification and related points. Shared image bytes count once per destination. A stack filter limits this view. Use the whole destination to investigate unreferenced images. Pipes, redirected output, `--plain` and `--json` are noninteractive. Add `-v` to static output for individual records.
+
+A point includes both the stack archive and every image marked archived at capture. The [aggregate result](../standards/backup.md#recovery-point-integrity) uses the oldest required successful check. A limited point can have intact files but lack current image evidence. Only a restore drill and application checks establish that the data works.
+
+Use a full manifest address printed by the browser or static listing. Each change applies only to the selected destination. Image reference counts come from retained manifests.
+
+```bash
+point=/srv/backups/host01/stacks/ledger/ledger-20261223-070000Z.json
+sudo docker-backup protect "$point"
+sudo docker-backup note "$point" 'Before the database upgrade'
+sudo docker-backup verify "$point"
+```
+
+Use `note "$point" ''` to clear a note. Notes are public metadata. Each action uses the same code from the CLI and browser. Reading the inventory and considering the choice hold no repository mutation locks. Writes require a configured, owned destination, the operation lock and fresh evidence that the reviewed files are unchanged. Refresh and review again after a refusal.
+
+**Manual deletion is irreversible.** First remove protection deliberately with `sudo docker-backup unprotect "$point"` if appropriate. Then `sudo docker-backup delete "$point"` displays the selected point and warns when it is the last or last known-good point at this destination. Type the exact stack name. Even `--yes` cannot skip typing on a terminal. Unattended deletion requires `--yes`, including for the final point. Only this stack tarball and JSON are removed. Other copies and shared images remain. There is no wildcard, bulk or manual image deletion.
+
+### Verify, prune and collect
+
+```bash
+sudo docker-backup verify ledger --dry-run -v
 sudo docker-backup verify --older-than 30d
-sudo docker-backup prune --dry-run --gc
-sudo docker-backup prune --gc
+sudo docker-backup prune ledger --dry-run --gc -v
 sudo docker-backup gc --target primary --dry-run
 ```
 
-- `status` reads the latest **local** attempts, warnings, times, previous successes and sizes under `/var/lib/docker-kit/backup/`. A dead process or changed boot distinguishes an interrupted run from an active one. Losing this state loses observations. It cannot transfer ownership or change retention. The command's exit status describes the query. Inspect individual results.
-- `list` reads actual configured repositories. It prints notes, protection and copyable restore commands. `--images` derives historical references and point counts from retained manifests. `docker-restore list` is the same operation. Use `--json` for exact bytes and machine-readable fields. Neither report locks out writers. Recheck after concurrent work.
-- `verify` reads selected archives and referenced images and recalculates SHA-256. A repository-wide run includes unreferenced images. Age applies independently to each file. Unverified, failed and interrupted checks remain due. Initial verified publication counts. A dry verification reads data without recording a result. Interrupted verification preserves prior successes and known failures. Check damage and recover from a trusted copy before reverifying. Ordinary listing, prune and GC do no full content rehash.
-- `prune` uses the [current retention policy](../standards/backup.md#retention) of each eligible stack on each destination. **This deletes expired stack pairs.** Review the preview first. To protect a point, use `--protect` during backup or, with writers idle, set `protected` to JSON `true` in that destination's stack manifest. You can change `note` independently. Preserve the file's owner, private permissions and all other fields. Do not edit evidence to make a failed check pass.
-- Missing, disabled, ignored, reconfigured, unreadable and invalid stacks keep their data. Review orphan counts and space. A failed pair freezes the affected series, including every stack referencing a failed image. There is no automatic retirement of orphans.
-- `gc` immediately deletes positively identified, unreferenced image pairs. **No grace period.** Even a scoped `prune ledger --gc` runs repository-wide GC on selected targets. Protected and orphaned points still count. Combined preview considers projected removals. A real run rereads inventory under the same lock. Ambiguous, incomplete or unsupported inventory blocks GC there. Preserve unknown files and interrupted pairs for manual inspection. Do not run cleanup commands against a repository.
+- `verify --dry-run` reads metadata and file attributes only. It estimates work and explains eligibility with `-v`. To actually check bytes, omit `--dry-run`. Verification recomputes SHA-256 and records results. A stack or point includes its referenced images. An image manifest selects just that image. A destination-wide run includes unreferenced images too. Age applies per artifact. Failed, interrupted and unverified artifacts remain due. Initial verified publication counts.
+- Review failures, interruptions, skipped checks and bytes read. A failed shared image can affect many points. Use `-v` to see affected paths and expected versus observed evidence. An interrupted read retains prior success and known failure evidence. Recover damaged bytes from an independently trusted source before reverifying. No automatic repair occurs.
+- **Prune and GC execute immediately** when `--dry-run` is omitted. `prune` evaluates [retention](../standards/backup.md#retention) on each eligible series. Use `-v` for actual keep and expire reasons. `--protect` at capture or `protect` afterward keeps a point out of ordinary expiration.
+- Missing, disabled, ignored or detached stacks retain their points. The report shows counts, reasons and stored bytes. Broken policy, unreadable metadata and integrity failures require attention. A failed pair suspends pruning of affected series, including all stacks relying on a bad image.
+- `gc` removes provably unreferenced image pairs without a grace period. **Even `prune ledger --gc` runs GC over the whole selected destination.** Protected and unmanaged references count. Combined previews project the proposed removals. Execution rereads inventory under the lock. Ambiguous, damaged or incomplete inventory can block collection. Estimated archive bytes and actual space freed can differ. Preserve unknown files and interrupted pairs for manual inspection.
 
-Only one backup and one verification can run at a time. Those two can overlap. Setup, restore, prune and GC require exclusive access. Collision returns promptly. Review the active command and arrange a later run. No worker, automatic retry or distributed lock is involved.
+One backup and one verification can overlap. Setup, restore, metadata edits, manual deletion, prune and GC require exclusive access. Contention returns promptly. Review the active command before retrying. No worker, automatic retry or distributed lock is involved.
 
 ## Scheduling
 
@@ -123,7 +160,9 @@ PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin
 0 9 * * 0 root docker-backup verify --older-than 30d
 ```
 
-Existing schedules default to Keep. Replacement requires a reviewed diff and saves the old file separately under `/var/backups/docker-kit/`. There is no automatic merge. Space jobs for your slowest measured run and review cron logs. Monitor freshness thresholds are independent of the schedule. The [monitor](monitor.md#backup-health) owns notifications. Plan maintenance windows in Kuma. Review and disable scheduled jobs before toolkit removal.
+Existing schedules default to Keep. Exact overlaps in generated jobs need explicit confirmation. Disabled jobs remain as comments. Review the unified diff before replacement, which defaults to No and preserves the previous file privately under `/var/backups/docker-kit/`. There is no automatic merge or duration planning. Space jobs for your slowest measured run and review cron logs.
+
+The file is the schedule. The [monitor](monitor.md#backup-health) reads it directly and checks starts and outcomes separately. A schedule shown in status does not prove that cron is running. Allow enough time for cron to notice edits. Keep one final newline. Plan downtime in Kuma and review schedules before toolkit removal.
 
 ## Restore one recovery point
 
@@ -139,30 +178,37 @@ sudo docker-restore vault:/srv/backups/host/stacks/ledger/ledger-20261223-070000
 
 1. Inspect paths, origin, date, capture mode, notes, storage needs, evidence and available space. With no destination argument the original path must match the configured stack root and stack identity. Otherwise supply a new directory with a trusted existing parent. **Any existing stack destination, even an empty directory or dangling symlink, is refused.** Use dedicated paths. Protected host trees and hidden components are refused.
 2. Make a decision for every materialized link or nested mount. `--local` restores contents as ordinary stack-local data. Use repeatable `--map ./data=/mnt/new/ledger` for selected datasets and `--local` for any remainder. Redirected storage must be new or an independently verified empty dedicated directory mount. A mapped link is recreated. A mapped direct mount needs manual mounting afterward. No mounts are provisioned. Overlapping targets and cross-mount hardlinks are refused. Link-only and placeholder records need their original data separately.
-3. Lightweight preview checks structure and feasibility. `--dry-run --verify` additionally streams and validates archive contents where available. Neither mode loads, pulls or retags images. Allow sufficient space for filesystem overhead, a compressed image under `/var/tmp`, Engine layers and any separate containerd storage. A size estimate cannot prove that the destination supports every attribute.
-4. Review the image plan. Confirm `Proceed with restoration? [y/N]`. Unattended recovery requires `-y` or `--yes`. This accepts the plan without bypassing checks. Docker Kit validates the stack archive before writes and rechecks it during streaming extraction. The two reads also apply to SSH. No local expanded copy is needed for a mapped dataset.
+3. A normal `--dry-run` checks structure and feasibility. Pinning may require reading the stack archive even for a preview. Add `--verify` to precheck stack extraction paths and applicable image archives. A missing or damaged required image archive blocks advance verification even if the local Engine already holds the image. Neither preview loads, pulls or retags images. Plan space for filesystem overhead, a compressed image under `/var/tmp`, Engine layers and separate containerd storage.
+4. A real restore verifies stack integrity and extraction paths before `Proceed with restoration? [y/N]`. By default, it verifies image archives as needed during recovery. Review completed and deferred checks. Use `--verify` for advance verification. Unattended recovery requires `-y` or `--yes`. Consent cannot waive a failed check. Restore rechecks the source and destination after consent and verifies the stack again during extraction. Both reads also apply to SSH. No local expanded copy is needed for a mapped dataset.
 5. Verify data, credentials, ownership, external dependencies, image choices, profiles and project identity after restoration. The read-only postcheck is advisory. Run `docker-kit setup --check` in the restored directory before considering reconciliation. Prior preparation state and private inputs are preserved. **No containers are launched.** A relocated copy can still refer to the original Docker project, ports and external paths. Use a separate host for drills.
+
+For included external data, choose **one** of these alternatives for a simple recovery. If you omit the choice, restore suggests dry runs and offers original destinations only where eligible. An original destination with a recorded mount requirement must still be on that mount. Verify alternate mappings yourself.
+
+```bash
+sudo docker-restore "$point" /opt/ledger --offline --map ./data=/mnt/library/ledger --dry-run
+sudo docker-restore "$point" /opt/ledger --offline --local --dry-run
+```
 
 ### Image recovery and tags
 
-By default restore prefers the exact local ID, a verified tag-free library archive, then an explicitly recorded registry digest. Any pull must match platform and ID. Review the printed network plan. Private registry access may require separately preparing the exact image. `--offline` disables registry access. `--no-images` requests files only without Engine operations. A damaged library pair is reported even if an alternative succeeds. Restore never repairs the repository.
+The default order is the exact local ID, a verified tag-free library archive, then an explicitly recorded registry digest. Any pull must match the platform and ID. Private registry access may need independent preparation. `--offline` disables registry access. `--no-images` requests files only and skips Engine operations. A damaged library pair is reported even if an alternative succeeds. Restore never repairs the repository. Keep other image writers idle.
 
-Review both running and stopped consumers when a recorded tag already names a different image. Missing unambiguous tags are restored. Matching tags are retained. Isolation keeps conflicting tags where they are. The interactive choices include replacement and cancellation. `--yes` defaults to isolation. **Only authorize `--replace-tags` when future deployments may safely change.** Each displaced image is saved under a unique local rescue tag first. No tag change restarts an existing container. Keep other image writers idle until verification finishes.
+- Already-correct references stay intact. Restore can recreate an absent mutable tag only when the deployed container evidence supports one unambiguous assignment. It never displaces a conflicting tag.
+- If the saved reference would select a different image, restore can pin the exact local `sha256:…` ID and `pull_policy: never` in the effective Compose fields. This also covers supported custom builds. Each **edited** file gets a byte-identical sibling with `.original` appended. An existing original is never replaced. Overrides retain their load order. An unchanged definition gets no extra file.
+- Review the preflight diff. It limits exposed values and strips comments from the preview. Unrelated source bytes and the backup itself stay unchanged. Afterward use `diff -u compose.yaml.original compose.yaml` or the corresponding override names on a private terminal. Review pins before future pulls, rebuilds or upgrades.
+- Historical observations alone do not authorize tag creation. Mixed replicas, ambiguous aliases, unsupported edits, a changed tag or a conflicting original can require manual reconciliation. When safe, recovery retains the data and image material while withholding deployment inputs. Inspect the nonzero result.
 
-When necessary, `.docker-kit/restore.yaml` pins recovered images separately. Keep all original files in order and append this file last. An existing recovery file is never overwritten. When the recovery report allows it, run the reviewed native command yourself. An example for a stack with both an original override and a generated pin file follows.
+### After restoration
 
-```bash
-docker compose -f compose.yaml -f compose.override.yaml -f .docker-kit/restore.yaml config --quiet
-docker compose -f compose.yaml -f compose.override.yaml -f .docker-kit/restore.yaml up -d --pull never --no-build
-```
+**Complete** means the files were recovered. With confirmed prerequisites the report gives a copyable initial command such as `docker compose up -d --pull never --no-build`, including applicable `-f` or `--profile` selections. Check that your current shell, project directory, mounts and active profiles match the reviewed conditions before running it. A changed shell can change interpolation. Test the application and inspect the data. A successful health check alone cannot establish restoration fidelity.
 
-Use only the files that apply. Later ordinary deployments can select different images. Reconcile mixed-version replicas of one service manually. Every recorded artifact is considered, with no majority selection or service splitting. Historical evidence, drift and never-deployed services cannot establish exact service reproducibility.
+**Complete with outstanding requirements** means the files are available but you have work to do before startup. Follow the reported storage, image, setup and configuration checks. Reconcile external datasets, any displaced paths, unobserved or historical services, hot capture consistency, drift and manual profile choices. Restore cannot reconstruct undocumented deployment flags. Review [older settings](host.md#migrate-earlier-installations) as needed.
 
 ### Failed or interrupted restore
 
-Check `.docker-kit/restore-incomplete.json`, withheld `.incomplete` inputs, all external targets and the reported images, rescue tags and paths. The marker identifies the manifest and deployment filenames. Originals are published after image recovery, overrides before the primary, marker last to be removed. Setup and backup refuse an unfinished restore. Lint and monitor report it even without a visible Compose file. These safeguards cannot stop an independent Docker operator.
+**Restoration incomplete** requires manual intervention. Examine `.docker-kit/restore-incomplete.json`, withheld `.incomplete` inputs, all targets and the reported image IDs. After image recovery and native validation, overrides become visible before the primary and the marker is removed last. When safe, `.docker-kit/state.json` records changed originals and the source manifest digest. Setup and backup refuse an unfinished restore. Lint and monitor report it even without a visible Compose file. These safeguards cannot stop an independent Docker operator.
 
-**Do not deploy or simply delete the marker.** Preserve the partial data. Check storage identity, integrity, free space, capabilities and the intended image and tag plan. Inspect actual state after interruption, including after the primary became visible. Resolve the cause and use fresh authorized destinations for a new recovery. No automatic rollback, deletion, overwrite or resume occurs.
+**Do not deploy or simply delete the marker.** Preserve partial data and any [pending image holds](cleanup.md#what-survives-cleanup). Check storage identity, integrity, free space, capabilities and image selection manually, including after interruption late in publication. Match every affected service to the reported immutable ID. Resolve the cause and retry only at fresh authorized destinations. No automatic rollback, deletion, overwrite or resume occurs.
 
 Missing content, invalid members and failed links stop recovery. Numeric UID/GID, modes and POSIX access and default ACLs are required where applicable. Use `--allow-metadata-loss` only after accepting the risk of genuine unsupported capabilities. It cannot waive I/O or structural failures. Inspect warnings about modification times and `user.*` attributes. Do not rely on portable replay of capabilities, other privileged attributes, security labels or platform-specific metadata.
 

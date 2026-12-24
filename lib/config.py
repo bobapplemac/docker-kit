@@ -23,6 +23,9 @@ REFERENCE = """# Docker Kit host settings. Missing or commented settings use bui
 # stack_root: /opt
 # defaults:
 #   ignore: false
+#   monitor:
+#     backup:
+#       grace_period: 5m     # allow scheduled backup and maintenance jobs to start
 #
 # Keep credentials private. Before enabling monitor settings, chmod 600 this file.
 # monitor:

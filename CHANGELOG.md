@@ -2,6 +2,14 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r20 · 2026-12-24
+
+- Browse points and images with [`docker-backup list`](docs/backup-restore.md#browse-and-manage-points). Report the combined integrity of each point and its required images. Protect, unprotect, annotate, verify or deliberately delete one point. Print restore commands without deploying. Use `--plain` for static output. Retire the restore list alias.
+- Retain portable [v1 archives](standards/backup.md#portable-repository). Leave conflicting tags untouched, recover unambiguous missing tags and pin exact IDs in Compose only where needed. Preserve edited originals, review the diff and protect pending recovery images from cleanup. Keep startup manual.
+- Share review controls across setup workflows. Separate host and stack editing, keep backup-only declarations minimal and estimate proposed settings on demand. Review schedule overlaps and diffs before saving.
+- Read expected starts from [operator cron](docs/monitor.md#backup-health). Replace maximum-age alerts with a five-minute start grace period and independent operation outcomes. Expose enrolled stacks, destination health and latest starts in `status`. See [r19 migration](docs/host.md#migrate-earlier-installations) for retired keys and Debian `python3-croniter`.
+- Preview verification without reading archive contents. Explain actual retention decisions, unmanaged series, separate pruning and collection scopes, estimated bytes and the impact of shared image failures. Update [report contracts](docs/backup-restore.md#status-inventory-and-maintenance) to `docker-kit.list/2` and `docker-kit.status/3`.
+
 ## r19 · 2026-12-23
 
 - Share `accounts`, `directories` and `files` directly in each [configuration layer](standards/settings.md). Remove the setup wrapper from those declarations. Existing wizard history and permission review stay intact.

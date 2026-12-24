@@ -78,7 +78,7 @@ class Trees(Temp):
         held = dest.inspect(io.BytesIO(raw))
         with dest.reserve(held,"abc"):
             dest.inspect(io.BytesIO(raw),write=True)
-            dest.finish(held,None)
+            dest.finish(held)
 
     def test_refuse_conflicts_and_traversal(self):
         for bad in [[("app/../other", FILE,b"")],[("/absolute",DIR)],[("app//a",DIR)],[("app/./a",DIR)],
@@ -144,7 +144,7 @@ class Trees(Temp):
         held = dest.inspect(io.BytesIO(raw))
         with dest.reserve(held,"abc"):
             dest.inspect(io.BytesIO(raw),write=True)
-            dest.finish(held,None)
+            dest.finish(held)
         self.assertEqual((self.stack/"data").readlink(),self.extra)
         self.assertEqual((self.extra/"db").read_bytes(),b"database")
 
@@ -185,7 +185,7 @@ class Trees(Temp):
         path = self.base/data["archive"]["filename"]
         path.write_bytes(raw)
         args = SimpleNamespace(manifest=str(manifest),destination=str(self.stack),map=[],local=True,yes=False,
-                               no_images=True,dry_run=True,allow_metadata_loss=False,verify=True,replace_tags=False)
+                               no_images=True,dry_run=True,allow_metadata_loss=False,verify=True)
         with patch.object(images.native,"run",side_effect=AssertionError("Docker")), patch.object(restore,"postcheck"):
             self.assertEqual(restore.restore(args),0)
             self.assertFalse(self.stack.exists())
@@ -205,12 +205,12 @@ class Trees(Temp):
     def test_conflicts(self):
         data = point()
         instance = dict(Args=None,Id=FIRST,Os="linux",Architecture="amd64")
-        args = SimpleNamespace(offline=True, no_images=False, replace_tags=False, yes=True,dry_run=False)
+        args = SimpleNamespace(offline=True, no_images=False, yes=True,dry_run=False)
         with patch.object(images,"inspect",side_effect=lambda ref:instance if ref == FIRST else {"Id":SECOND}), (
                 patch.object(images.native,"inventory",return_value=[])), patch.object(images,"engine") as engine:
             recovery = images.Recovery(data,"",self.base,args)
-            self.assertIn(FIRST.encode(),recovery.choose())
-            self.assertEqual(recovery.isolate,{"docker.io/library/app:v1"})
+            self.assertEqual(recovery.pins,{"app":FIRST})
+            self.assertEqual(recovery.before,{"docker.io/library/app:v1":SECOND})
             recovery.apply()
             engine.assert_not_called()
         data["services"]["app"]["replicas"].append(dict(data["services"]["app"]["replicas"][0],image_id=SECOND))
@@ -218,7 +218,7 @@ class Trees(Temp):
         with patch.object(images,"inspect",side_effect=lambda ref:dict(instance,Id=ref)):
             recovery = images.Recovery(data,"",self.base,args)
             self.assertTrue(recovery.manual)
-            self.assertIsNone(recovery.choose())
+            self.assertTrue(recovery.blockers)
             self.assertEqual(recovery.tags,{})
 
     def test_placeholder_cannot_satisfy_canary(self):
@@ -246,7 +246,7 @@ class Trees(Temp):
 
     def test_final_tag_race(self):
         data = point()
-        args = SimpleNamespace(offline=True,no_images=False,dry_run=False,yes=True,replace_tags=False)
+        args = SimpleNamespace(offline=True,no_images=False,dry_run=False,yes=True)
         instance = dict(Id=FIRST,Os="linux",Architecture="amd64")
         tags = {"docker.io/library/app:v1":FIRST}
         with patch.object(images,"identity",side_effect=tags.get), patch.object(images,"inspect",return_value=instance):
@@ -254,7 +254,6 @@ class Trees(Temp):
             extra = "docker.io/library/other:v1"
             plan.tags[extra] = FIRST
             plan.before[extra] = None
-            plan.choose()
             with patch.object(images,"engine",side_effect=lambda cmd:tags.update({extra:FIRST,"docker.io/library/app:v1":SECOND})):
                 self.assertRaises(fs.Refusal,plan.apply)
 
@@ -262,19 +261,18 @@ class Trees(Temp):
         data = point(history=True)
         data["images"][FIRST].update(archived=False,repository_digests=["registry/app:latest"])
         self.assertRaises(fs.Refusal,meta.validate,data)
-        args = SimpleNamespace(offline=False,no_images=False,replace_tags=False,yes=True,dry_run=False)
+        args = SimpleNamespace(offline=False,no_images=False,yes=True,dry_run=False)
         with patch.object(images,"inspect",return_value=None), patch.object(images,"engine") as engine:
             self.assertRaises(fs.Refusal,images.Recovery,data,"",self.base,args)
             engine.assert_not_called()
 
     def test_pull_requires_digest_and_platform(self):
         data = point()
-        args = SimpleNamespace(offline=True,no_images=False,replace_tags=False,yes=True,dry_run=False)
+        args = SimpleNamespace(offline=True,no_images=False,yes=True,dry_run=False)
         with patch.object(images,"inspect",return_value=None):
             self.assertRaises(fs.Refusal,images.Recovery,data,"",self.base,args)
             args.offline=False
             recovery=images.Recovery(data,"",self.base,args)
-            recovery.choose()
             with patch.object(images,"engine") as engine, patch.object(recovery,"exact",return_value=False):
                 self.assertRaises(fs.Refusal,recovery.apply)
             engine.assert_called_once_with(["pull","--platform","linux/amd64","registry/app@"+FIRST])
@@ -302,10 +300,11 @@ class Trees(Temp):
         data,_ = fixture(inputs=["compose.yaml","other/extra.yml"])
         instance = tree.Tree(data,self.stack,{})
         recovery = SimpleNamespace(args=SimpleNamespace(no_images=False),manual=True)
-        with patch.object(restore.subprocess,"run",return_value=SimpleNamespace(stdout=b'{"findings":[]}',returncode=0)) as check:
-            restore.postcheck(instance,recovery,b"pin")
-            args = check.call_args.args[0]
-            self.assertEqual(args[-4:],["--override",str(self.stack/"other/extra.yml"),
-                                        "--override",str(self.stack/tree.PIN)])
+        with patch.object(restore.run,"Stack",return_value=SimpleNamespace(files=[self.stack/"compose.yaml"])):
+            self.assertRaisesRegex(fs.Refusal,"file set",restore.prerequisites,instance,recovery)
+        with patch.object(restore,"prerequisites",side_effect=fs.Refusal("missing storage")),redirect_stdout(io.StringIO()) as out:
+            restore.postcheck(instance,recovery)
+            self.assertNotIn("up -d",out.getvalue())
+            self.assertIn("outstanding",out.getvalue())
         data["storage"] = {"./mounted":dict(type="mountpoint",backup="mountpoint",kind="file",size=0,source="/bad\nline")}
         self.assertRaises(fs.Refusal,meta.validate,data)

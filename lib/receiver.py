@@ -155,19 +155,26 @@ def token(info):
 
 
 @contextmanager
-def reading(fd, name, expected=None):
+def regular(fd, name, expected=None):
+    """Pin identity with O_PATH. Inventory never opens payloads for data access."""
     path = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
     try:
         info = os.fstat(path)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and mount_id(path) == mount_id(fd),
                 "Expected a regular, non-mounted, single-link file.")
         require(expected is None or expected == token(info), "File changed since inspection.")
-        with open(f"/proc/self/fd/{path}", "rb") as src:
-            yield src, token(info)
-            require(token(info) == token(os.stat(name, dir_fd=fd, follow_symlinks=False)),
-                    "File changed during inspection.")
+        yield path, token(info)
+        require(token(info) == token(os.stat(name, dir_fd=fd, follow_symlinks=False)),
+                "File changed during inspection.")
     finally:
         os.close(path)
+
+
+@contextmanager
+def reading(fd, name, expected=None):
+    with regular(fd, name, expected) as (path, stamp):
+        with open(f"/proc/self/fd/{path}", "rb") as src:
+            yield src, stamp
 
 
 def metadata(fd, name):
@@ -359,7 +366,7 @@ def descend(root, parts, create=False, secure=False):
         os.close(fd)
 
 
-def inventory(root, *, stacks_only=False):
+def inventory(root, *, stacks_only=False, stamps_only=False):
     """One bounded response. Read manifests and file identities only, never follow trust failures."""
     result = {}
     budget = 64 << 20
@@ -386,9 +393,10 @@ def inventory(root, *, stacks_only=False):
                 result[key] = {"error": "Unrecognized entry. Left untouched."}
                 continue
             try:
-                with reading(fd, name) as (src, stamp):
-                    trusted(src.fileno(), final=True)
-                    if name.endswith(".json") and not stacks_only:
+                with regular(fd, name) as (path, stamp):
+                    trusted(path, final=True)
+                    require(os.access(f"/proc/self/fd/{path}", os.R_OK), "Entry not readable.")
+                    if name.endswith(".json") and not (stacks_only or stamps_only):
                         result[key] = metadata(fd, name)
                         require(result[key]["stamp"] == stamp, "Metadata changed during inspection.")
                         budget -= stamp[-1]
@@ -404,6 +412,12 @@ def inventory(root, *, stacks_only=False):
     visit(root, [])
     require(budget >= 0, "Inventory exceeds metadata inspection limit.")
     return result
+
+
+def inventory_version(rows):
+    """Bind a manual deletion warning to every surviving artifact, including images."""
+    require(all(row.get("stamp") for row in rows.values()), "Unsafe inventory. Repeat inspection.")
+    return hashlib.sha256(encode({name:row["stamp"] for name,row in rows.items()})).hexdigest()
 
 
 def stack_version(rows):
@@ -465,7 +479,7 @@ def checked_update(fd, name, request, guard):
         require(stamp() == observed, "Archive changed during verification update.")
 
     write(fd, name, dict(data, verification=result), guard=recheck, previous=current["sha256"])
-    require(not changed, "Archive changed during verification. Inspect and verify again.")
+    return dict(changed=changed)
 
 
 def execute(request, src=None, dest=None):
@@ -536,21 +550,25 @@ def execute(request, src=None, dest=None):
                     return stamp
             elif op == "checked":
                 require(name.endswith(".json"), "Expected metadata.")
-                checked_update(fd, name, request, guard)
+                return checked_update(fd, name, request, guard)
             elif op == "edit":
                 require(name.endswith(".json"), "Expected metadata.")
                 write(fd, name, request["data"], guard=guard, previous=request.get("previous"))
             elif op == "remove":
                 require(name.endswith(".json"), "Expected a recognized pair.")
                 archive = name[:-5]+".tar.gz"
+                if request.get("reviewed"):
+                    require(inventory_version(inventory(root, stamps_only=True)) == request["reviewed"],
+                            "Recovery inventory changed. Review deletion again.")
+                if request.get("version"):
+                    require(stack_version(inventory(root, stacks_only=True)) == request["version"],
+                            "Stack inventory changed. Repeat inspection before GC.")
+                # Recheck the selected pair after the potentially long inventory scan.
                 guard()
                 require(metadata(fd, name)["sha256"] == request["previous"],
                         "Manifest changed during maintenance.")
                 with reading(fd, archive, request["stamp"]):
                     pass
-                if request.get("version"):
-                    require(stack_version(inventory(root, stacks_only=True)) == request["version"],
-                            "Stack inventory changed. Repeat inspection before GC.")
                 os.unlink(archive, dir_fd=fd)
                 os.fsync(fd)
                 guard()

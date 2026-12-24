@@ -28,6 +28,10 @@ class Policy(unittest.TestCase):
         doc = (Path(__file__).resolve().parents[1]/"standards/backup.md").read_text()
         state = settings.Settings()
         snippets = re.findall(r"```yaml\n(.*?)\n```",doc,re.S)
+        minimal = layers("{}", "{}", snippets.pop())
+        self.assertTrue(minimal.clean, minimal.problems)
+        self.assertEqual(minimal.values["directories"], {
+            "./sessions": {"backup": "symlink"}, "./media": {"backup": "mountpoint"}})
         for layer, key, raw in zip(("host","recipe","local"), ("defaults","x-docker-kit",None), snippets, strict=True):
             node = settings.document(raw.encode(),layer)
             state.apply(layer,layer,node.fields()[key] if key else node)
@@ -57,7 +61,7 @@ directories:
 """, """
 directories: {./data: {mode: "0700"}}
 backup: {enabled: false, max_size: 4G, targets: [default, primary, vault], tags: [hourly, default]}
-monitor: {backup: {max_age: 30h}}
+monitor: {backup: {grace_period: 30m}}
 """, """
 backup:
   enabled: {inherit: host}
@@ -66,7 +70,7 @@ backup:
   destinations: {primary: {path: /srv/new}}
   compression: {threads: 4}
 directories: {./data: {backup: contents}}
-monitor: {backup: {max_gc_age: 0}}
+monitor: {backup: {grace_period: 0}}
 """)
         self.assertTrue(state.clean, state.problems)
         self.assertEqual(state.values["directories"]["./data"],
@@ -77,8 +81,8 @@ monitor: {backup: {max_gc_age: 0}}
         self.assertEqual(prefs["tags"], [])
         self.assertEqual(prefs["max_size"], "5G")
         self.assertEqual(prefs["compression"], dict(level=1, threads=4, nice=10))
-        self.assertEqual(state.values["monitor"]["backup"]["max_age"], "30h")
-        self.assertEqual(policy.seconds(state.values["monitor"]["backup"]["max_gc_age"]), 0)
+        self.assertEqual(policy.seconds(state.values["monitor"]["backup"]["grace_period"]), 0)
+        self.assertEqual(state.winner(("monitor","backup","grace_period"))["source"],"local")
         self.assertEqual(list(policy.targets(prefs)), ["primary", "vault"])
         self.assertEqual(list(policy.targets(prefs, ["default"])), ["primary"])
         self.assertEqual(list(policy.targets(prefs, ["vault"])), ["vault"])
@@ -103,7 +107,8 @@ monitor: {backup: {max_gc_age: 0}}
                      "staging: {path: /tmp/$NAME}", "staging: {path: relative}"):
             with self.subTest(item=item):
                 self.assertFalse(layers("backup: {" + item + "}").valid)
-        for item in ("setup: {}", "monitor: {backup: {max_age: 7}}", "files: {./a: {backup: no}}",
+        for item in ("setup: {}", "monitor: {backup: {max_age: 7d}}", "monitor: {backup: {grace_period: nope}}",
+                     "files: {./a: {backup: no}}",
                      "files: {./a: {backup: mountpoint, symlink: ../b}}"):
             self.assertFalse(layers(item).valid)
 

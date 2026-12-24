@@ -36,6 +36,40 @@ class Filesystem(unittest.TestCase):
     def plan(self, recursive=True, history=None):
         return fs.Plan(self.root, self.setup, self.model, {}, set(), history or {}, recursive)
 
+    def test_backup_only_link_is_evidence_not_permission(self):
+        self.data.mkdir()
+        target = self.data/"nested"
+        target.mkdir()
+        (self.root/"link").symlink_to(target)
+        self.setup = {"directories":{"./data":{"directory_mode":"0750"}, "./link":{"backup":"symlink"}}}
+        plan = self.plan()
+        self.assertFalse(any(item.actions for item in plan.items))
+        self.assertTrue(all(item.status == "ready" for item in plan.items))
+        self.assertIn("backup policy only", plan.items[-1].description)
+        (self.root/"link").unlink()
+        self.setup = {"directories":{"./link":{"backup":"symlink"}}}
+        item, = self.plan().items
+        self.assertFalse(item.actions)
+        self.assertNotEqual(item.status,"ready")
+
+    def test_backup_parent_pin(self):
+        self.data.symlink_to(self.external)
+        target = self.external/"config"
+        target.touch()
+        self.setup = {"directories":{"./data":{"backup":"symlink"}}, "files":{str(target):{"mode":"0644"}}}
+        plan = self.plan()
+        parent, child = plan.items
+        self.assertTrue(parent.pinned)
+        plan.apply(child)
+        self.assertEqual(mode(target),0o644)
+        target.chmod(0o600)
+        plan = self.plan()
+        self.external.rename(self.external.with_name("old"))
+        self.external.mkdir()
+        target.touch()
+        self.assertRaisesRegex(ValueError,"Parent changed",plan.apply,plan.items[-1])
+        self.assertEqual(mode(target),0o600)
+
     def apply(self):
         plan = self.plan()
         for item in plan.items:

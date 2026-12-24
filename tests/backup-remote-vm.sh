@@ -118,6 +118,16 @@ location=$(jq -er '.destinations[0].records | if length==1 then .[0].manifest el
 local_file="$work/repository/stacks/$name/${location##*/}"
 remote "cat '${location#*:}'" >"$work/remote.json"
 jq -se '.[0].archive == .[1].archive and .[0].services == .[1].services' "$local_file" "$work/remote.json"
+inventory_before=$(snapshot)
+"${backup[@]}" verify "$location" --dry-run -v
+[[ $(snapshot) == "$inventory_before" ]]
+"${backup[@]}" protect "$location"
+"${backup[@]}" note "$location" 'Remote test point'
+if "${backup[@]}" delete "$location" --yes; then exit 1; fi
+"${backup[@]}" verify "$location"
+remote "cat '${location#*:}'" | jq -e '.protected and .note=="Remote test point"'
+jq -e '(.protected|not) and .note==""' "$local_file"
+echo 'PASS SSH preview, protected delete refusal, note and point verification, local unchanged'
 compose down
 mv "$stack" "$work/original"
 bin/docker-restore "$location" --dry-run --verify --offline
@@ -125,5 +135,10 @@ bin/docker-restore "$location" --dry-run --verify --offline
 bin/docker-restore "$location" --offline --yes
 cmp "$stack/data/payload" "$work/original/data/payload"
 [[ -z $(compose ps -aq) ]]
+"${backup[@]}" unprotect "$location"
+"${backup[@]}" delete "$location" --yes </dev/null
+remote "test ! -e '${location#*:}' && test -n \"\$(find '$vault/images' -name '*.json' -print -quit)\""
+[[ -s $local_file && -s ${local_file%.json}.tar.gz ]]
+echo 'PASS remote point removed, shared image and local pair retained'
 mv "$stack" "$work/restored"
 echo 'PASS independent fresh backup, verified identical archive, SSH restore and no automatic start'

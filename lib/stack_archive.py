@@ -22,9 +22,11 @@ from receiver import Refusal, require
 from storage import clean, relative
 
 
-def iec(value):
+def iec(value, *, spaced=False):
     for suffix in ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"):
         if value < 1024 or suffix == "EiB":
+            if spaced:
+                return f"{value:.2f}".rstrip("0").rstrip(".")+" "+suffix
             return f"{value}B" if suffix == "B" else f"{value:.2f}{suffix}"
         value /= 1024
 
@@ -40,7 +42,7 @@ class Entry(NamedTuple):
     mode: int
 
 
-DEPLOYMENT_INPUTS = {Path(n) for n in (*native.BASES, *native.OVERRIDES, ".docker-kit/restore.yaml")}
+DEPLOYMENT_INPUTS = {Path(n) for n in (*native.BASES, *native.OVERRIDES)}
 
 
 def reserved(files):
@@ -166,12 +168,15 @@ class Inventory:
                 for item in sorted(stream, key=lambda row: row.name):
                     self.walk(fd, item.name, path/item.name, real/item.name, mid, depth+1)
 
+    def contributors(self):
+        return sorted(self.groups.items(), key=lambda item: (-item[1], item[0]))[:5]
+
     def authorize(self, limit, *, interactive=False, confirm=None):
         print(f"Included file data: {iec(self.size)} (limit {iec(limit)})")
         if self.size <= limit:
             return limit
         print(f"Size limit exceeded ({self.size} bytes > {limit} bytes). Largest contributors:")
-        for name, amount in sorted(self.groups.items(), key=lambda item: (-item[1], item[0]))[:5]:
+        for name, amount in self.contributors():
             print(f"  {iec(amount):>12}  {name!r}")
         if interactive:
             raised = self.size + self.size//20

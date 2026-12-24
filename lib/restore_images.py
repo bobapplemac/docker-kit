@@ -6,18 +6,13 @@
 """All identities come from the selected manifest. No mutable tag pulls."""
 from collections import defaultdict
 from contextlib import ExitStack
-import json
 from pathlib import Path
 import re
-import secrets
 import subprocess
-import sys
 import tarfile
 import tempfile
 
-import yaml
-
-from backup_status import warn
+from backup_status import table, warn
 import images
 import manifests as meta
 import native
@@ -74,56 +69,102 @@ class Recovery:
         self.chosen = {}
         self.tags = {}
         self.before = {}
-        self.conflicts = set()
+        self.pins = {}
         self.paths = {}
         self.local = set()
         self.changed = []
         self.network = {}
-        self.manual = False
-        references = defaultdict(set)
+        self.manual = args.no_images or not data["services"]
+        self.blockers = []
+        self.verified = set()
+        self.verbose = getattr(args, "verbose", False)
+        if args.no_images:
+            return
+
+        # Restore only unambiguous names observed on the original containers.
+        # Never assign a historical name or infer a new name from a drifted recipe.
+        observed = defaultdict(set)
+        historical = set()
         for name, item in data["services"].items():
             replicas = item["replicas"]
             ids = {r["image_id"] for r in replicas}
-            if not ids:
+            if len(ids) > 1:
+                self.blockers.append(f"{name} · mixed replica images. Reconcile the recorded IDs manually.")
+            elif not ids:
                 warn(f"{name} · no observed image. Check optional profiles and build requirements.")
-                self.manual = True
-            elif len(ids) > 1:
-                warn(f"{name} · mixed replica images. Reconcile every ID manually.")
                 self.manual = True
             elif any(r["source"] != "container" for r in replicas):
                 warn(f"{name} · historical image evidence only. Review before deployment.")
                 self.manual = True
+                ref = self.reference(name)
+                tag = tag_name(ref)
+                if tag and tag not in self.before:
+                    self.before[tag] = identity(tag)
+                found = self.before[tag] if tag else ref and identity(ref)
+                if item.get("historical_only") or found not in ids:
+                    self.blockers.append(f"{name} · no matching active reference for the historical image. "
+                                         "Select the intended image manually.")
+                else:
+                    historical.add(name)
+                    self.chosen[name] = next(iter(ids))
             else:
                 self.chosen[name] = next(iter(ids))
             for row in replicas:
                 if tag := tag_name(row.get("image")):
-                    references[tag].add(row["image_id"])
-        if args.no_images:
-            self.manual = True
-            print("  Filesystem only · no Docker calls or tag changes.")
-            return
-        for ref, ids in sorted(references.items()):
-            if len(ids) > 1:
-                warn(f"{ref} · conflicting recorded IDs. No tag will be assigned.")
+                    observed[tag].add(row["image_id"])
+        self.manual = self.manual or bool(self.blockers)
+        for name, ident in self.chosen.items():
+            if name in historical:
                 continue
-            self.tags[ref] = next(iter(ids))
-        self.check_tags()
+            ref = self.reference(name)
+            if ref in (ident, ident[7:]):
+                continue
+            tag = tag_name(ref)
+            if tag:
+                if tag not in self.before:
+                    self.before[tag] = identity(tag)
+                if self.before[tag] == ident:
+                    continue
+                if self.before[tag] is None and observed[tag] == {ident} and not self.blockers:
+                    self.tags[tag] = ident
+                    continue
+            elif ref and "@" in ref and identity(ref) == ident:
+                continue
+            self.pins[name] = ident
+
         for ident, item in data["images"].items():
             self.plan(ident, item)
 
-    def check_tags(self):
-        for ref, want in self.tags.items():
-            current = self.before[ref] = identity(ref)
-            if current and current != want:
-                self.conflicts.add(ref)
-                warn(f"{ref} currently points to {current}. Replacement changes future deployments.")
-            elif not current:
-                print(f"  Restore missing tag {ref} · {want}")
-        if self.conflicts:
-            for row in native.inventory(defaults=False):
-                for ref in sorted(self.conflicts):
-                    if row["Image"] == self.before[ref] or tag_name(row["Config"]["Image"]) == ref:
-                        print(f"    {ref} · known consumer {row['Name']!r} · {row['State']['Status']!r}")
+    def reference(self, name):
+        service = self.data["services"][name]
+        implicit = self.data["compose"]["project"]+"-"+name if service["build"] else None
+        return service.get("image") or implicit
+
+    def display(self):
+        print("\n  Image recovery")
+        if self.args.no_images:
+            print("    Files only · no Docker calls or tag changes")
+            return
+        rows = []
+        for ident in sorted(self.data["images"]):
+            names = sorted({row.get("image") or service for service, item in self.data["services"].items()
+                            for row in item["replicas"] if row["image_id"] == ident})
+            action = ("Available locally" if ident in self.local else
+                      "Load from backup" if ident in self.paths else "Pull by digest")
+            rows.append((", ".join(names), ident if self.verbose else ident[7:19],action))
+        if rows:
+            print(table(["Image","ID","Action"],rows))
+        else:
+            print("    No captured images")
+        for tag in sorted(self.tags):
+            print(f"    Restore missing tag · {tag}")
+        for name, ident in sorted(self.pins.items()):
+            if not self.blockers:
+                print(f"    {name} · pin {ident[7:19]} in Compose. Leave existing tags untouched.")
+        for ident, digests in self.network.items():
+            for digest in digests:
+                print(f"    Registry {'fallback' if ident in self.paths else 'pull'} · {digest} · "
+                      f"{self.data['images'][ident]['platform']}")
 
     def library_pair(self, ident, system):
         base = self.library / ident[7:]
@@ -147,22 +188,19 @@ class Recovery:
         if item["archived"] or ident not in self.local:
             try:
                 self.paths[ident] = self.library_pair(ident, system)
-                if self.args.dry_run and self.args.verify:
-                    self.archive(ident, load=False)
             except (OSError, ValueError, tarfile.TarError, EOFError):
-                self.paths.pop(ident, None)
-                warn(f"{ident} · library archive unavailable, inconsistent or damaged. Check the repository.")
+                require(not (getattr(self.args,"verify",False) and item["archived"]),
+                        "Required image archive unavailable for advance verification. Review the repository.")
+                if item["archived"]:
+                    warn(f"{ident[7:19]} · library archive unavailable, inconsistent or damaged.")
+            if ident in self.paths and getattr(self.args,"verify",False):
+                self.archive(ident, load=False)
+                self.verified.add(ident)
         if not self.args.offline and system and ident not in self.local:
             require(meta.image_details(item), "Only recorded immutable registry digests may be pulled.")
             self.network[ident] = item["repository_digests"]
-        if ident in self.local:
-            print(f"  {ident} · exact local image")
-        elif ident in self.paths:
-            print(f"  {ident} · verify and load tag-free library image")
-        else:
-            require(self.network.get(ident), "Exact image unavailable. Supply the library or choose --no-images.")
-        for digest in self.network.get(ident, []):
-            print(f"    Registry {'fallback' if ident in self.paths else 'pull'} · {digest} · {system}")
+        require(ident in self.local or ident in self.paths or self.network.get(ident),
+                "Exact image unavailable. Supply the library or choose --no-images.")
 
     def space(self):
         """Estimate simultaneous work without assuming that the Engine deduplicates layers."""
@@ -198,32 +236,9 @@ class Recovery:
                 self.changed.append("image "+ident)
                 engine(["load", "--quiet"], staged)
 
-    def choose(self):
-        replace = self.args.replace_tags
-        if self.conflicts and not replace and not self.args.yes and not self.args.dry_run:
-            require(sys.stdin.isatty(), "Noninteractive restore requires --yes.")
-            choice = input("Conflicting tags · [I]solate, [r]eplace with rescue tags or [c]ancel? ").strip().lower()
-            require(choice in ("", "i", "isolate", "r", "replace"), "Restoration cancelled.")
-            replace = choice in ("r","replace")
-        self.replace = replace
-        self.isolate = set() if replace else self.conflicts
-        if self.conflicts:
-            print("  Preserve displaced images under unique rescue tags." if replace
-                  else "  Isolate conflicts. Leave existing tags unchanged.")
-        pins = {}
-        for name, ident in self.chosen.items():
-            item = self.data["services"][name]
-            ref = item.get("image")
-            tag = tag_name(ref)
-            if ref != ident and (not tag or tag in self.isolate or self.tags.get(tag) != ident):
-                pins[name] = dict(image=ident)
-        if pins and not self.args.no_images:
-            print("  Use .docker-kit/restore.yaml for exact images · "+", ".join(sorted(pins)))
-            return yaml.safe_dump(dict(services=pins), sort_keys=True).encode()
-
     def unchanged(self):
-        for tag in self.tags:
-            require(identity(tag) == self.before[tag], "A tag changed since preflight. Reinspect before continuing.")
+        for tag, before in self.before.items():
+            require(identity(tag) == before, "A tag changed since preflight. Reinspect before continuing.")
 
     def exact(self, ident):
         info = inspect(ident)
@@ -239,7 +254,8 @@ class Recovery:
                 try:
                     self.archive(ident, load=True)
                 except (OSError, ValueError, tarfile.TarError, EOFError):
-                    warn(f"{ident} · archive failed validation or load. Verify library integrity.")
+                    require(ident not in self.verified, "Verified image changed or failed to load. Check storage.")
+                    warn(f"{ident[7:19]} · archive failed validation or load. Verify library integrity.")
             if ident not in self.local and not self.exact(ident):
                 for digest in self.network.get(ident, []):
                     system = self.data["images"][ident]["platform"]
@@ -253,19 +269,16 @@ class Recovery:
             require(self.exact(ident), "Exact image recovery failed. Review storage or use --no-images at a new path.")
         self.unchanged()
         for ref, ident in self.tags.items():
-            old = self.before[ref]
-            if ref in self.isolate or old == ident:
-                continue
-            if old:
-                rescue = "docker-kit-recovery:"+secrets.token_hex(16)
-                require(identity(rescue) is None, "Rescue tag in use.")
-                self.changed.append("rescue "+rescue)
-                engine(["tag", old, rescue])
-                require(identity(rescue) == old, "Could not preserve displaced image.")
-                print(f"  Preserved {old} as {rescue}", flush=True)
-            require(identity(ref) == old, "Concurrent tag change. Review manually.")
+            require(identity(ref) is None, "Tag appeared during recovery. Reconcile manually.")
             self.changed.append("tag "+ref)
             engine(["tag", ident, ref])
-        for ref, ident in self.tags.items():
-            require(identity(ref) == (self.before[ref] if ref in self.isolate else ident),
+        self.check_refs()
+
+    def check_refs(self):
+        for ref, before in self.before.items():
+            require(identity(ref) == self.tags.get(ref,before),
                     "Unexpected tag after image recovery. Reconcile local images before use.")
+        for service, ident in self.chosen.items():
+            ref = self.pins.get(service) or self.reference(service)
+            require(ref and identity(tag_name(ref) or ref) == ident,
+                    f"{service} · local image selection differs from the recovered identity.")

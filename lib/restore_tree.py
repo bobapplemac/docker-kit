@@ -19,17 +19,17 @@ import tarfile
 
 import backup_policy as policy
 import backup_run as run
-from backup_status import warn
+from backup_status import size as display_size, table, warn
+import localfiles
 import manifests as meta
 import native
 import receiver as fs
 from receiver import Refusal, require
 import repository as repo
-from stack_archive import DEPLOYMENT_INPUTS, HashReader, iec, reserved
+from stack_archive import DEPLOYMENT_INPUTS, HashReader, reserved
 
 PRIVATE = ".docker-kit"
 MARK = Path(run.MARKER)
-PIN = Path(PRIVATE)/"restore.yaml"
 PROTECTED = {"bin","boot","dev","etc","lib","lib64","proc","root","run","sbin","sys","usr","home"}
 CAPABILITY = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}
 
@@ -164,6 +164,10 @@ class Tree:
         self.held = set(self.files) | DEPLOYMENT_INPUTS
         self.reserved = reserved(self.held)
         self.published = False
+        self.sources = {}
+        self.edits = {}
+        self.reviewed = {}
+        self.uneditable = set()
         self.storage = {Path(name):record for name, record in data["storage"].items()}
         self.targets = {Path():Target(path)}
         self.root = self.targets[Path()]
@@ -173,7 +177,17 @@ class Tree:
                     "Only included external datasets may be mapped.")
             require(not any(key.is_relative_to(p) or p.is_relative_to(key) for p in self.targets if p.parts),
                     "Overlapping resource mappings.")
-            target = Target(destination, significant[key]["kind"], True)
+            item = significant[key]
+            target = Target(destination, item["kind"], True)
+            # An absent original mount may expose a perfectly writable directory
+            # on the root disk. Deliberate relocation remains a separate choice.
+            source = item.get("target") or item.get("source")
+            mount = item.get("require_mount")
+            base = Path(data["stack_path"])
+            if source and mount and destination == Path(os.path.normpath(base/key.parent/source)):
+                expected = destination if mount is True else base/mount
+                require(target.before["mount"] == str(expected),
+                        f"Required mount {expected} missing or different. Verify storage or choose a new mapping.")
             for other in self.targets.values():
                 require(not (destination.is_relative_to(other.path) or other.path.is_relative_to(destination)
                              or repo.overlap(target.projected, other.projected)), "Overlapping restore destinations.")
@@ -182,7 +196,7 @@ class Tree:
         self.marker = None
         self.started = False
 
-    def capacity(self, extra=()):
+    def capacity(self, extra=(), *, show=True):
         sizes = Counter()
         sizes[Path()] = self.data["archive"]["uncompressed_size"]
         for key in self.targets:
@@ -190,6 +204,7 @@ class Tree:
                 sizes[key] = self.storage[key]["size"]
                 sizes[Path()] -= sizes[key]
         require(sizes[Path()] >= 0, "Invalid mapped byte totals.")
+        sizes[Path()] += sum(map(len,self.edits.values()))
         totals = Counter()
         devices = {}
         for key, target in self.targets.items():
@@ -200,13 +215,16 @@ class Tree:
             with fs.folder(path) as (fd, _):
                 disk = fs.facts(fd, path)
             require(disk["writable"], "Image storage is not writable.")
-            print(f"  {purpose} · {iec(size)} on {disk['mount']}")
             dev = disk["identity"][1]
             totals[dev] += size
             devices[dev] = disk
+        if show:
+            print("\n  Storage requirements")
+            print(table(("Filesystem","Required","Available"),
+                        [(devices[k]["mount"],display_size(v+(1<<20)),display_size(devices[k]["available"]))
+                         for k,v in totals.items()], right=(1,2)))
         for dev, total in totals.items():
             disk = devices[dev]
-            print(f"  {disk['mount']} · {iec(total)} file data · {iec(disk['available'])} free")
             require(total + (1 << 20) <= disk["available"], "Insufficient restore space. Check free blocks and inodes.")
 
     def locate(self, path):
@@ -321,6 +339,8 @@ class Tree:
                 self.started = True
                 self.control = pool.enter_context(fs.descend(self.root.fd, [PRIVATE], create=True, secure=True))
                 self.marker = dict(started=meta.utc(), manifest_sha256=manifest, deployment_files=sorted(map(str,files)))
+                self.marker["images"] = sorted(self.data["images"])
+                self.marker["changes"] = sorted(map(str,self.edits))
                 fs.write(self.control, MARK.name, self.marker, guard=self.root.check)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -360,6 +380,16 @@ class Tree:
         if kind == "directory":
             with self.create(path, True):
                 self.directories[path] = entry
+        elif path in self.edits:
+            with archive.extractfile(entry) as src:
+                require(entry.size == len(self.sources[path]) and src.read() == self.sources[path],
+                        "Compose source changed since preflight.")
+            original = path.with_name(path.name+".original")
+            for name, body in ((original,self.sources[path]), (path,self.edits[path])):
+                with self.create(name, False) as fd, os.fdopen(os.dup(fd),"wb") as out:
+                    require(out.write(body) == len(body), "Short write restoring Compose input.")
+                    out.flush()
+                    self.metadata(fd,entry)
         elif kind == "file":
             with self.create(path, False) as fd, os.fdopen(os.dup(fd), "wb") as out:
                 count = 0
@@ -385,7 +415,7 @@ class Tree:
         """The preflight reader and extracting reader enforce the same closed member set."""
         reader = HashReader(stream)
         seen, sizes = {}, Counter()
-        total = 0
+        total = captured = 0
         self.directories = {}
         expected = self.data["archive"]
         with gzip.GzipFile(fileobj=reader, mode="rb") as plain:
@@ -401,6 +431,12 @@ class Tree:
                                 require(sizes[key] <= self.storage[key]["size"], "Storage size exceeded.")
                     if write:
                         self.write(archive, entry, path, kind)
+                    elif kind == "hardlink":
+                        self.uneditable.add(components(entry.linkname, self.data["stack"]))
+                    elif path in self.files and entry.size <= fs.MAX_JSON and captured+entry.size <= 8<<20:
+                        with archive.extractfile(entry) as src:
+                            self.sources[path] = src.read()
+                        captured += entry.size
             while block := plain.read(fs.CHUNK):
                 require(not any(block), "Additional data beyond archive end.")
         check_digest(reader.result(), expected)
@@ -409,6 +445,10 @@ class Tree:
         for key, record in self.storage.items():
             require((key in seen or record.get("omitted")) and record["size"] == sizes[key],
                     "Missing or inconsistent storage contents.")
+        for path in self.files:
+            original = path.with_name(path.name+".original")
+            if original in seen or original in self.storage or len(os.fsencode(original.name)) > 255:
+                self.uneditable.add(path)
         return self.held.intersection(seen)
 
     def mapped_links(self):
@@ -429,33 +469,67 @@ class Tree:
                     self.notice(f"Arrange a direct mount of {target.path} at {self.root.path/key} before use.")
                 os.fsync(fd)
 
-    def finish(self, held, pins):
-        if pins:
-            require(PIN not in held, "Archived restore.yaml already exists. Reconcile image pins manually.")
-            with self.create(PIN, False) as fd, os.fdopen(os.dup(fd), "wb") as out:
-                out.write(pins)
-                out.flush()
-                os.fsync(fd)
-            held = held | {PIN}
-        self.mapped_links()
+    def check(self):
+        """The marker and the recovered tree must still be visible at the approved names."""
         for target in self.targets.values():
             target.check()
+        with fs.descend(self.root.fd, [PRIVATE]) as control:
+            require(fs.identity(control) == fs.identity(self.control), "Restore control directory changed.")
+        require(fs.metadata(self.control, MARK.name)["data"] == self.marker, "Restore marker changed.")
+
+    def record_edits(self):
+        if not self.edits:
+            return
+        if self.storage.get(Path(localfiles.STATE), {}).get("omitted"):
+            self.notice("Stack state deliberately omitted. Record the Compose changes manually.")
+            return
+        name = Path(localfiles.STATE).name
+        previous = None
+        try:
+            with fs.reading(self.control, name) as (src, _):
+                fs.trusted(src.fileno(), final=True)
+                require(not os.listxattr(src.fileno()), "Preserve extended state attributes.")
+            record = fs.metadata(self.control, name)
+            state, previous = record["data"], record["sha256"]
+            require(isinstance(state,dict), "Invalid stack state.")
+        except FileNotFoundError:
+            state = {}
+        except (OSError,TypeError,ValueError):
+            self.notice("Could not update stack state safely. Record the Compose modifications manually.")
+            return
+        state["restore"] = dict(started=self.marker["started"],manifest_sha256=self.marker["manifest_sha256"],
+                                originals=[f+".original" for f in self.marker["changes"]])
+        fs.write(self.control, name, state, previous=previous, guard=self.check)
+
+    def finish(self, held, *, publish=True):
+        self.check()
+        self.record_edits()
+        self.mapped_links()
+        self.check()
         for path, entry in reversed(self.directories.items()):
             target, relative = self.locate(path)
             with fs.descend(target.fd, relative.parts) as fd:
                 self.metadata(fd, entry)
-        require(fs.metadata(self.control, MARK.name)["data"] == self.marker, "Restore marker changed.")
+        self.check()
+        if not publish:
+            return
         # Make the primary file visible last. No overwrite even after the preflight.
         for path in [*sorted(held - {self.files[0]}), self.files[0]]:
+            self.check()
+            require(all(native.read_local(p,True) == raw for p,raw in self.reviewed.items()),
+                    "Recovered Compose inputs changed before publication.")
             with self.parent(path) as (fd, name):
                 fs.publish(fd, name, path.name)
+                staged = self.root.path/path.parent/name
+                if staged in self.reviewed:
+                    self.reviewed[self.root.path/path] = self.reviewed.pop(staged)
                 if path.parent in self.directories:
                     self.timestamp(fd, self.directories[path.parent])
                 os.fsync(fd)
-        for target in self.targets.values():
-            target.check()
-        require(fs.metadata(self.control, MARK.name)["data"] == self.marker, "Restore marker changed.")
         with run.lifecycle():
+            self.check()
+            require(all(native.read_local(p,True) == raw for p,raw in self.reviewed.items()),
+                    "Recovered Compose inputs changed during publication.")
             os.unlink(MARK.name, dir_fd=self.control)
             self.published = True
             if Path(PRIVATE) in self.directories:

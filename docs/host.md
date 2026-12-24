@@ -2,7 +2,7 @@
 
 ## Install on Debian 13
 
-Use Debian 13 Trixie, root or sudo, Bash, GNU tar, curl and CA certificates. The Engine requires systemd and access to Docker's APT repository. Docker Kit installs missing prerequisites from Debian with APT. These include jq, iproute2, util-linux, curl, ca-certificates, python3, python3-yaml, python3-prompt-toolkit, acl and pigz. Only interactive setup uses the terminal library. Install Debian openssh-client if using SSH destinations. A minimal host without Python first needs the bootstrap's Python installation.
+Use Debian 13 Trixie, root or sudo, Bash, GNU tar, curl and CA certificates. The Engine requires systemd and access to Docker's APT repository. Docker Kit installs missing prerequisites from Debian with APT. These include jq, iproute2, util-linux, curl, ca-certificates, python3, python3-yaml, python3-prompt-toolkit, python3-croniter, acl and pigz. The setup screens and backup browser use the terminal library. Schedule calculations use croniter. Install Debian openssh-client if using SSH destinations. A minimal host without Python first needs the bootstrap's Python installation.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash
@@ -31,9 +31,16 @@ These are independent examples. Engine-only setup defaults to upstream settings.
 
 ### Migrate earlier installations
 
+**From r19** leave the v1 archives, markers, ownership records and cron jobs in place. Arrange a quiet window and review the following changes before resuming jobs.
+
+1. Remove `max_age`, `max_verification_age`, `max_prune_age` and `max_gc_age` from `monitor.backup` in recipe and local settings and `defaults.monitor.backup` on the host. Remove empty sections or set `grace_period: 5m`. This is time allowed to **start** a cron job. There is no automatic conversion from age limits. The top-level host `monitor.updates.max_age_seconds` still controls the image update cache.
+2. Use the current bootstrap's **Update Docker Kit** or `--tools-only`. The installed r19 updater can publish the files but checks only its old package list. If using `sudo docker-kit update` instead, follow it with `sudo docker-kit doctor --repair` for `python3-croniter` and `sudo docker-kit doctor --check`. Repair alone on r19 keeps r19.
+3. Check each stack with `sudo docker-kit show STACK --config -v` and `sudo docker-backup status -v`. Check the [recognized jobs](monitor.md#backup-health) and run health monitoring to establish a baseline. Use `docker-backup list` to browse points. Update scripts for the [new report shapes and preview behavior](backup-restore.md#status-inventory-and-maintenance).
+4. Check these settings again after restoring older archives. Preserve existing r19 recovery files and tag choices until you have independently verified which images and file set an existing deployment needs. New restores leave conflicting tags untouched and can [pin IDs directly](backup-restore.md#image-recovery-and-tags).
+
 For r18 and earlier, first review and pause old backup jobs. Keep legacy tarballs with their checksums. In each host default, recipe or local settings file promote `accounts`, `directories` and `files` to the same level as `environment` and remove the old `setup` key. Keep `.docker-kit/state.json` and its permission and canary history. Validate with `docker-kit show --config -v`, lint and `docker-kit setup --check` after updating. Review [new destinations, commands and schedules](backup-restore.md) before resuming cron. No automatic migration is performed.
 
-The installed updater checks its **own** dependency list. r19 adds pigz for compression. r17 added the Debian terminal library. After `sudo docker-kit update` run `sudo docker-kit doctor --check`. If dependencies are missing, use `sudo docker-kit doctor --repair` and verify again. For one pass use the current tools-only bootstrap below. This leaves Docker and running applications alone.
+Older updates may also need pigz for compression and the Debian terminal library. The current tools-only bootstrap handles the package changes in one pass. This leaves Docker and running applications alone.
 
 Review local development preferences before moving them to `.docker-kit/config.yaml` beside the primary Compose file. Use a private `0700` directory and a `0600` file. No automatic conversion or legacy aliases are provided. Verify with `docker-kit show --config -v` and review [secret classifications](../standards/setup.md#disclosure) before sharing reports.
 
@@ -59,10 +66,10 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
 | `/var/lib/docker-kit/backup-owners/` | Durable per-address repository ownership evidence |
-| `/var/lib/docker-kit/backup/` | Replaceable operation results, staging receipts, observations and monitor evidence |
+| `/var/lib/docker-kit/backup/` | Operation and invocation results, staging receipts, pending recovery image holds, observations and monitor baselines. Preserve unresolved receipts. |
 | `/etc/cron.d/docker-kit-backup` | Optional operator-managed schedule. Disable obsolete jobs before removal. |
 
-[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_status.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt.
+[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt.
 
 Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
 

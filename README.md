@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install
 
 A fresh host offers Docker Engine and Docker Kit together. With Docker already present, the default is toolkit only. Without an interactive terminal, Engine changes require explicit authorization. For an independent Engine choose Engine only. For a development checkout use `./bin/docker-kit lint --source .` with Debian python3 and python3-yaml.
 
-**Upgrading to r19?** Use the tools-only bootstrap for the new pigz dependency or check the [update steps](docs/host.md#migrate-earlier-installations). Review existing jobs before upgrading. Move `accounts`, `directories` and `files` directly into their [configuration layers](standards/settings.md). Preserve legacy archives and checksums for [manual recovery](docs/backup-restore.md#manual-and-legacy-recovery).
+**Upgrading from r19?** Keep your v1 recovery points. Review the [migration steps](docs/host.md#migrate-earlier-installations) for Debian's `python3-croniter` and the retired backup age settings. The [monitor](docs/monitor.md#backup-health) now checks starts against the actual jobs in `/etc/cron.d/docker-kit-backup`. Existing cron files stay in place.
 
 ## Prepare a trusted recipe
 
@@ -33,11 +33,11 @@ Run the last command yourself once the checks pass. [Setup](docs/setup.md) saves
 | [docker-kit show](docs/show.md) | Run `docker-kit show` in a trusted stack to read the recipe with local values. Only declared secrets and recognized references are masked. Review before sharing. |
 | [docker-kit lint](docs/lint.md) | Run `docker-kit lint` inside a stack or outside one for the host overview. Inspect toolkit and Engine with `sudo docker-kit doctor --check`. |
 | [docker-backup](docs/backup-restore.md) | Initialize storage with `sudo docker-backup setup --host`, review `sudo docker-backup setup ledger` and preview `sudo docker-backup ledger --dry-run`. Cold by default. |
-| [docker-restore](docs/backup-restore.md) | Choose a point with `sudo docker-restore list ledger`. Inspect `sudo docker-restore MANIFEST.json --dry-run --verify`. Restore uses a new directory and never starts containers. |
+| [docker-restore](docs/backup-restore.md#restore-one-recovery-point) | Choose a point with `sudo docker-backup list ledger`. Inspect `sudo docker-restore MANIFEST.json --dry-run --verify`. Restore uses a new directory and never starts containers. |
 | [docker-monitor](docs/monitor.md) | Check `sudo docker-monitor status` or review cached image updates with `sudo docker-monitor outdated`. |
 | [docker-cleanup](docs/cleanup.md) | Preview protected and reclaimable resources with `sudo docker-cleanup --dry-run`. |
 
-Protect backups like your credentials. Test a [full recovery](docs/backup-restore.md#restore-one-recovery-point) in parallel with your existing backups. Check [scope, schedules and retention](standards/backup.md) before enabling unattended jobs.
+Check the latest local results with `sudo docker-backup status`. Browse points and shared images with [docker-backup list](docs/backup-restore.md#browse-and-manage-points). Protect backups like your credentials. Test a [full recovery](docs/backup-restore.md#restore-one-recovery-point) in parallel with your existing backups. Check [scope and retention](standards/backup.md) before [scheduling](docs/backup-restore.md#scheduling).
 
 ```text
 Docker Kit · Compose Linter
