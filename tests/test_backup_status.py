@@ -8,6 +8,7 @@ import copy
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -52,6 +53,107 @@ class Reports(Temp):
     def evaluate(self,save=False):
         return monitor.evaluate(self.scope,datetime.now(timezone.utc),save)
 
+    def render(self, data, *, verbose=False, width=0):
+        before = copy.deepcopy(data)
+        with redirect_stdout(io.StringIO()) as out, patch.object(out,"isatty",return_value=bool(width)), (
+                patch.object(status.shutil,"get_terminal_size",return_value=os.terminal_size((width,24)))), (
+                patch.object(status,"datetime")) as clock:
+            clock.now.return_value = self.now
+            status.display(data,verbose)
+        self.assertEqual(before,data)
+        return out.getvalue()
+
+    def test_multiple_results_and_warnings(self):
+        other = repo.Repository({"ssh":"example","path":"/vault"})
+        self.policy["destinations"]["offsite"] = dict(other.spec,default=True)
+        current = maintenance.Selection(Path("/opt"),self.only)
+        for name in ("cold","mixed","aborted","failed"):
+            stack = copy.copy(self.stack)
+            stack.base = Path("/opt")/name
+            current.stacks[name] = stack
+        status.Attempt("backup",False,"cold",self.dest).finish(0,uncompressed_size=2**27)
+        status.Attempt("backup",False,"mixed").finish(0,uncompressed_size=2**30)
+        status.Attempt("backup",False,"mixed").finish(3,"Check destination outcomes.")
+        status.Attempt("backup",False,"mixed",self.dest).finish(0)
+        status.Attempt("backup",False,"mixed",other).finish(5,"Insufficient destination capacity.")
+        status.Attempt("backup",False,"aborted",other).finish(143,"Check containers.")
+        for destination in (None,self.dest,other):
+            status.Attempt("backup",False,"failed",destination).finish(5,"Too large.")
+        status.Attempt("prune",False,destination=self.dest).finish(0,pruned=0,archive_bytes=0)
+        status.Attempt("prune",False,destination=other).finish(0,pruned=2,archive_bytes=2**18)
+        status.Attempt("gc",False,destination=self.dest).finish(0,collected=0,archive_bytes=0)
+        status.Attempt("verify",False,destination=self.dest).finish(0,skipped=2,verified=1,bytes_read=501)
+        status.Attempt("artifact",False,"cold",self.dest,artifact="stacks/cold/point").finish(0)
+        status.Attempt("artifact",False,None,self.dest,artifact="images/abc").finish(130,"Stopped.")
+        with redirect_stderr(io.StringIO()):
+            attempt = status.Attempt("backup",False,"cold")
+            attempt.warn("Check separate coverage.\033[31m")
+            attempt.finish(0,uncompressed_size=2**27)
+        self.now = datetime.now(timezone.utc)
+        with patch.object(repo,"call",side_effect=AssertionError("remote access")):
+            data = status.summary(current,self.now)
+            compact = self.render(data)
+            verbose = self.render(data,verbose=True)
+            with patch.dict(os.environ,NO_COLOR=""):
+                self.assertEqual(compact,self.render(data,width=130))
+                narrow = self.render(data,width=46)
+                for line in self.render(data,verbose=True,width=46).splitlines():
+                    self.assertLessEqual(len(line),46)
+        for view in (compact,verbose,narrow):
+            for title in ("5 enrolled stacks","2 destinations","128 MiB","1 GiB","✓ Success","✗ Failed",
+                          "! Interrupted","! Partial","! Degraded","No record","No matching schedule",
+                          "Maintenance","Image verification","Recovery point verification",
+                          "Pruning","Garbage collection","Attention required","Check containers.",
+                          "Check separate coverage.","Insufficient destination capacity."):
+                self.assertIn(title,view)
+            self.assertNotIn("\033",view)
+            self.assertNotIn("artifact",view)
+            self.assertNotIn("Check destination outcomes.",view)
+            self.assertEqual(view.count("Too large."),1)
+        self.assertIn("mixed · offsite",compact)
+        self.assertIn("primary, offsite",compact)
+        self.assertIn("cold · No backup record for offsite",compact)
+        # A longer verification label in one group should not shift its time column.
+        pruning = [line.index("ago") for line in compact.splitlines() if "Pruning" in line]
+        self.assertEqual(len(pruning),2)
+        self.assertEqual(pruning[0],pruning[1])
+        self.assertIn("1 verified · 2 skipped · 501 B read",verbose)
+        self.assertIn("2 recovery points · 256 KiB",verbose)
+        self.assertIn("stacks/cold/point.json",verbose)
+        self.assertIn("example:/vault",verbose)
+        self.assertIn(status.when(attempt.data["started"]),verbose)
+        self.assertIn(("","artifact primary interrupted"),data["alerts"])
+
+    def test_pending_checks_and_initial_evidence(self):
+        display = self.render(status.summary(self.scope,self.now))
+        self.assertIn("1 enrolled stack · 1 destination",display)
+        self.assertIn("No record",display)
+        self.assertNotIn("Attention required",display)
+        status.Attempt("artifact",False,"app",self.dest,artifact="stacks/app/first").finish(130)
+        status.Attempt("artifact",False,"app",self.dest,artifact="stacks/app/second").finish(0)
+        older = status.Attempt("verify",False,destination=self.dest)
+        older.finish(0,verified=1,artifacts=1,skipped=1)
+        # An r19 local operation record has no exit code or detailed counters.
+        older.data.pop("code")
+        older.persist()
+        data = status.summary(self.scope,self.now)
+        self.assertIn("Earlier checks outstanding",self.render(data))
+        verbose = self.render(data,verbose=True)
+        self.assertIn("stacks/app/first · ! Interrupted",verbose)
+        self.assertIn("1 verified",verbose)
+        self.assertNotIn("0 failed",verbose)
+        status.Attempt("artifact",False,"app",self.dest,artifact="stacks/app/third").finish(5,"Unreadable.")
+        current = self.render(status.summary(self.scope,self.now),verbose=True)
+        self.assertIn("✗ Failed · app · primary · Recovery point verification",current)
+        self.assertIn("stacks/app/first · ! Interrupted",current)
+        self.assertIn("stacks/app/third · ✗ Failed",current)
+
+    def test_relative_and_future_times(self):
+        now = meta.parse("2026-02-01T12:00:00Z")
+        for stamp,text in ((TIME,"6h ago"),("2026-01-29T12:00:00Z","3d ago"),
+                           ("2026-02-01T12:00:01Z","Future time"),(None,"–")):
+            self.assertEqual(status.ago(stamp,now),text)
+
     def test_inventory(self):
         publish(self.dest,self.base,meta.image_record(FIRST,ARCHIVE,FACTS))
         publish(self.dest,self.base,dict(point(),protected=True,note="approved",tags=["daily"]))
@@ -78,6 +180,20 @@ class Reports(Temp):
         data = read()
         self.assertEqual(data["totals"]["total"],ARCHIVE["size"]*3)
         self.assertEqual([row["last_verified"] for row in data["records"]],[older,older])
+        row = data["records"][0]
+        self.assertLess(row["last_verified"],row["started"])
+        self.assertRegex(library.details(dict(row,limitations=[]),False),r"Integrity +✓ Verified")
+        for verbose in (False,True):
+            text = library.details(row,verbose)
+            self.assertRegex(text,r"Integrity +! Verified · Limited coverage")
+            self.assertRegex(text,rf"Oldest verification +{older}")
+            self.assertIn(library.created(row),text)
+            if verbose:
+                self.assertRegex(text,rf"Last success +{TIME}")
+                self.assertRegex(text,rf"Last success +{older}")
+        individual = library.inventory(self.dest,["primary"],None,True)["records"][0]
+        self.assertNotIn("Oldest verification",library.details(individual,True))
+        self.assertRegex(library.details(individual,False),rf"Last success +{older}")
         for change, expected in ((None,"unverified"), (meta.verification(TIME,interrupted=True),"unverified"),
                                  (meta.verification(TIME,reason="damaged"),"failed")):
             self.dest.edit(key+".json",dict(image,verification=change),
@@ -85,6 +201,7 @@ class Reports(Temp):
             for row in read()["records"]:
                 self.assertEqual(row["integrity"], expected)
                 self.assertIsNone(row["last_verified"])
+                self.assertRegex(library.details(row,False),r"Oldest verification +Not established")
                 self.assertEqual([item["integrity"] for item in row["components"]],["verified",expected])
         (self.root/(name+".tar.gz")).unlink()
         self.assertEqual([r["integrity"] for r in read()["records"]],["incomplete","failed"])

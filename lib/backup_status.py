@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import textwrap
 import time
 
 import backup_run as run
@@ -52,15 +53,28 @@ def count(value, noun):
     return f"{value} {noun}" + ("" if value == 1 else "s")
 
 
-def table(headings, rows, *, right=()):
+def table(headings, rows, *, right=(), indent=2):
     """Align ordinary columns. Fall back to labelled records on a narrow terminal."""
-    lines = [list(map(safe, headings)), *[list(map(safe, row)) for row in rows]]
-    widths = [max(map(len, column)) for column in zip(*lines, strict=True)]
-    if sys.stdout.isatty() and sum(widths)+2*len(widths) > shutil.get_terminal_size().columns:
-        return "\n\n".join("\n".join(f"  {key}  {value}" for key,value in zip(lines[0],row))
-                           for row in lines[1:])
-    return "\n".join("  "+"  ".join((v.rjust if i in right else v.ljust)(widths[i])
-                                     for i,v in enumerate(row)).rstrip() for row in lines)
+    body = [list(map(safe, row)) for row in rows]
+    if headings:
+        body.insert(0, list(map(safe, headings)))
+    widths = [max(map(len, column)) for column in zip(*body, strict=True)]
+    pad = " "*indent
+    if sys.stdout.isatty() and indent+sum(widths)+2*(len(widths)-1) > shutil.get_terminal_size().columns:
+        if not headings:
+            return "\n".join(wrap(pad+" · ".join(v.rstrip() for v in row)) for row in body)
+        width = max(map(len,body[0]))
+        return "\n\n".join("\n".join(wrap(f"{pad}{key:<{width}}  {value}") for key,value in zip(body[0],row))
+                           for row in body[1:])
+    return "\n".join(pad+"  ".join((v.rjust if i in right else v.ljust)(widths[i])
+                                    for i,v in enumerate(row)).rstrip() for row in body)
+
+
+def wrap(line):
+    if not sys.stdout.isatty():
+        return line
+    return textwrap.fill(line, width=max(20,shutil.get_terminal_size().columns),
+                         subsequent_indent="      ", break_on_hyphens=False)
 
 
 def error(exc):
@@ -351,21 +365,37 @@ def aggregate(rows):
     return "success" if states else "unrecorded"
 
 
-def summary(scope, now, save=False, targets=None):
-    """Local operation evidence for both status and health. Never contact a repository here."""
-    if targets and "all" in targets:
-        targets = None
-    locations = {d.label:names for d,names in scope}
+def destination_labels(locations):
     labels = {label:", ".join(names) for label,names in locations.items()}
     for label,names in locations.items():
         if list(locations.values()).count(names)>1:
             labels[label] += " ("+label+")"
+    return labels
+
+
+def result_alert(row, labels, reason):
+    """Keep monitor identities stable when attaching human diagnostics to the same evidence."""
+    if "selection" in row:
+        detail = "lock unavailable" if row.get("code") == 4 or row.get("prior_lock") else reason
+        return row.get("stack") or "",schedule.describe(row["selection"])+" · "+detail
+    dest = row["destination"]
+    if row["operation"] == "backup" and not dest:
+        return row["stack"],"backup "+reason
+    return row["stack"] or "",f"{row['operation']} {labels.get(dest,dest)} {reason}"
+
+
+def summary(scope, now, save=False, targets=None, *, original=False):
+    """Local operation evidence for both status and health. Never contact a repository here."""
+    if targets and "all" in targets:
+        targets = None
+    locations = {d.label:names for d,names in scope}
+    labels = destination_labels(locations)
     rows = results(scope.only,set(locations) if targets else None)
     if scope.only:
         known = {r["destination"] for r in rows if r["stack"]} | locations.keys()
         rows = [r for r in rows if r["destination"] in known]
     starts = invocations()
-    jobs,notes,alerts = schedule.assess(scope,starts,now,save,targets)
+    jobs,notes,alerts = schedule.assess(scope,starts,now,save,targets,original=original)
     starts = [r for r in starts.values() if schedule.relevant(r["selection"],scope,targets)]
     successes = defaultdict(int)
     for row in starts:
@@ -385,9 +415,8 @@ def summary(scope, now, save=False, targets=None):
         if row["operation"]=="backup" and row["stack"] and (row.get("early") or row["state"]=="running"):
             if row["start_ns"] > direct.get(row["stack"],{}).get("start_ns",0):
                 direct[row["stack"]] = row
-        if problem(row) and (row.get("early") or row.get("prior_early")):
-            detail = "lock unavailable" if row.get("code") == 4 or row.get("prior_lock") else problem(row)
-            alerts.add((row.get("stack") or "",schedule.describe(row["selection"])+" · "+detail))
+        if (reason := problem(row)) and (row.get("early") or row.get("prior_early")):
+            alerts.add(result_alert(row,labels,reason))
     combined, by_stack, by_dest = {},defaultdict(dict),defaultdict(list)
     maintenance = []
     for row in rows:
@@ -416,7 +445,7 @@ def summary(scope, now, save=False, targets=None):
             if (name or op == "artifact") and row.get("start_ns",0) < newer:
                 row["superseded"] = True
             else:
-                alerts.add((name or "",f"{op} {labels.get(dest,dest)} {reason}"))
+                alerts.add(result_alert(row,labels,reason))
     stacks = []
     enrolled = {name for name,s in scope.stacks.items() if s.policy["enabled"]}
     for name in sorted(enrolled | combined.keys() | by_stack.keys() | scope.errors.keys() | direct.keys()):
@@ -441,10 +470,10 @@ def summary(scope, now, save=False, targets=None):
         failed = False
         for dest,result in current.items():
             if reason := problem(result):
-                alerts.add((name,f"backup {labels.get(dest,dest)} {reason}"))
+                alerts.add(result_alert(result,labels,reason))
                 failed = True
-        if problem(attempt) and not failed:
-            alerts.add((name,"backup "+problem(attempt)))
+        if (reason := problem(attempt)) and not failed:
+            alerts.add(result_alert(attempt,labels,reason))
         records = [r for r in current.values() if r]
         latest_ = attempt or max(records,key=lambda r:(r["started"],r.get("start_ns",0)),default={})
         if name in direct and direct[name]["start_ns"] > latest_.get("start_ns",0):
@@ -462,75 +491,255 @@ def summary(scope, now, save=False, targets=None):
                 alerts=sorted(alerts),exit_code=0)
 
 
+def ago(stamp, now):
+    if not stamp:
+        return "–"
+    seconds = (now-meta.parse(stamp)).total_seconds()
+    if seconds < 0:
+        return "Future time"
+    for unit, length in (("d",86400),("h",3600),("m",60),("s",1)):
+        if seconds >= length or unit == "s":
+            return f"{int(seconds//length)}{unit} ago"
+
+
 def when(stamp):
-    return meta.local(stamp)[:16].replace("T"," ") if stamp else "–"
+    return meta.local(stamp).replace("T"," ") if stamp else "Not recorded"
+
+
+STATES = {"success":"✓ Success", "failure":"✗ Failed", "failed":"✗ Failed",
+          "partial":"! Partial", "degraded":"! Degraded", "interrupted":"! Interrupted",
+          "running":"… Running", "unrecorded":"– No record"}
+
+
+def operation(row):
+    if "selection" in row:
+        return schedule.describe(row["selection"],human=True)
+    if row["operation"] == "artifact":
+        if row.get("stack"):
+            return "Recovery point verification"
+        if row.get("artifact","").startswith("images/"):
+            return "Image verification"
+        return "Individual verification"
+    return schedule.TITLES[row["operation"]]
+
+
+def diagnostic(message):
+    """Format an existing alert for people without changing the recorded reason."""
+    if message.startswith("missed start · "):
+        job, _, expression = message.rpartition(" · ")
+        message = job+" · "+schedule.timing(expression)
+    if message.startswith("artifact "):
+        message = "Individual verification · "+message.removeprefix("artifact ")
+    return message[:1].upper()+message[1:]
+
+
+def attention(data, labels):
+    # A stack and its destinations can record the same error. Keep every affected
+    # destination, but show identical advice only once, alongside the operation.
+    alerts = set(map(tuple,data["alerts"]))
+    groups = defaultdict(list)
+    failed_targets = {r["stack"] for r in data["results"]
+                      if r["operation"]=="backup" and r["destination"] and problem(r)}
+    for row in [*data["results"],*data["invocations"]]:
+        if row.get("superseded") or "selection" in row and not (row.get("early") or row.get("prior_early")):
+            continue
+        issue = problem(row)
+        if issue:
+            alerts.discard(result_alert(row,labels,issue))
+        advice = list(row.get("warnings",[]))
+        reason = row.get("reason")
+        if reason:
+            advice.insert(0,reason)
+        if issue and row["state"] in ("success","running"):
+            if row.get("unchecked") or row.get("pending_checks"):
+                advice.insert(0,"Earlier checks outstanding. Recheck the affected archives or run a full verification.")
+            else:
+                advice.insert(0,"Earlier lock unavailable. Retry in progress." if row.get("prior_lock")
+                              else "Retry in progress. Previous issue still outstanding.")
+        elif row.get("code") == 4 and not reason:
+            advice.insert(0,"Operation lock unavailable.")
+        if not issue and not advice:
+            continue
+        stack = row.get("stack") if "selection" not in row else None
+        if reason == "Check destination outcomes." and not row.get("warnings") and stack in failed_targets:
+            continue
+        # A retained earlier check can differ from this attempt's actual outcome.
+        outcome = row["state"] if row["state"] in FAILED else issue
+        state = STATES[outcome] if outcome else "! Warning"
+        key = (stack,operation(row),state,tuple(advice))
+        destinations = groups[key]
+        if dest := row.get("destination"):
+            destinations.append(labels.get(dest,dest))
+    lines = []
+    for (stack, action, state, advice),destinations in groups.items():
+        title = " · ".join(filter(None,(state,stack,", ".join(destinations),action)))
+        lines.append("    "+title)
+        lines.extend("      "+message for message in advice)
+    for name,reason in data["issues"].items():
+        alerts.discard((name,"backup policy unavailable"))
+        lines.append(f"    ! {name} · {reason}")
+    for name,reason in sorted(alerts):
+        lines.append(f"    ! {name or 'Host'} · {diagnostic(reason)}")
+    if lines:
+        print("\n  Attention required")
+        for line in lines:
+            print(wrap(safe(line)))
+
+
+def schedules(data, verbose):
+    if not verbose and not data["stacks"] and not data["notices"] and not data["schedules"]:
+        return
+    print("\n  Schedules · host-local time")
+    rows = []
+    unavailable = any(reason == "backup cron file unreadable or unsafe" for _,reason in data["alerts"])
+    for stack in data["stacks"]:
+        times = []
+        for job in stack["schedules"]:
+            text = schedule.caption(job)
+            targets = job["selection"].get("targets",[])
+            if targets:
+                text += (" · target " if len(targets)==1 else " · targets ")+", ".join(targets)
+            times.append(text)
+        empty = "No matching schedule" if stack["enrolled"] else "Not enrolled"
+        if unavailable:
+            empty = "Schedule unavailable"
+        elif stack["stack"] in data["issues"]:
+            empty = "Policy unavailable"
+        rows.extend((stack["stack"],text) for text in (times or [empty]))
+    if rows:
+        print(table(None,rows,indent=4))
+    for message in data["notices"]:
+        print(wrap("    ! "+safe(message)))
+    if not rows and not verbose:
+        for job in data["schedules"]:
+            selection = schedule.describe(job["selection"],human=True)
+            print(wrap("    "+safe(selection+" · "+schedule.caption(job))))
+    if verbose:
+        if not rows and not data["schedules"]:
+            print("    Schedule unavailable" if unavailable else "    No recognized jobs.")
+        for job in data["schedules"]:
+            print()
+            print(wrap(f"    Line {job['line']} · "+safe(schedule.describe(job["selection"],human=True))))
+            print(wrap("      "+safe(schedule.caption(job,verbose=True))+f" · grace {job['grace_period']}"))
+            print(wrap("      Last start  "+when(job["last_start"])))
+            if job.get("due"):
+                print(wrap("      Due         "+when(job["due"])+(" · Missed" if job["missing"] else "")))
+
+
+def execution(row, labels):
+    title = [row["mode"].capitalize()+" backup" if row.get("mode") else operation(row)]
+    if "selection" not in row:
+        if row["stack"]:
+            title.append(row["stack"])
+        if dest := row["destination"]:
+            title.append(labels.get(dest,dest))
+    title.append(STATES[row["state"]])
+    if row.get("superseded"):
+        title.append("Superseded")
+    print(wrap("    "+safe(" · ".join(title))))
+    evidence = ["Started       "+when(row["started"])]
+    if row.get("completed"):
+        outcome = f" · exit {row['code']}" if "code" in row else ""
+        duration = f" · {row['duration_seconds']}s" if "duration_seconds" in row else ""
+        evidence.append("Finished      "+when(row["completed"])+duration+outcome)
+    if row.get("last_success") != row.get("completed"):
+        evidence.append("Last success  "+when(row.get("last_success")))
+        if row.get("last_size") is not None:
+            evidence[-1] += " · "+size(row["last_size"])
+    if "uncompressed_size" in row:
+        evidence.append("File data     "+size(row["uncompressed_size"]))
+    if "size" in row:
+        evidence.append("Archive       "+size(row["size"]))
+    if row.get("manifest") or row.get("artifact"):
+        evidence.append(row.get("manifest") or row["artifact"]+".json")
+    if "verified" in row:
+        counts = ("verified","failed","interrupted","skipped","not_started")
+        stats = [f"{row[key]} {key.replace('_',' ')}" for key in counts if key == "verified" or row.get(key)]
+        if "bytes_read" in row:
+            stats.append(size(row["bytes_read"])+" read")
+        evidence.append(" · ".join(stats))
+    if "pruned" in row or "collected" in row:
+        removed = count(row["pruned"],"recovery point") if "pruned" in row else count(row["collected"],"image pair")
+        evidence.append("Removed       "+removed+(" · "+size(row["archive_bytes"]) if "archive_bytes" in row else ""))
+    if row.get("unchecked"):
+        evidence.append("Verification still outstanding.")
+        evidence.extend(row["unchecked"].get("pairs",[]))
+    if row.get("inventory_errors"):
+        evidence.append(count(row["inventory_errors"],"inventory error"))
+    for key,item in row.get("pending_checks",{}).items():
+        evidence.append(f"Outstanding   {key} · {STATES[item['state']]}")
+    if row.get("superseded") or "selection" in row and not (row.get("early") or row.get("prior_early")):
+        if row.get("reason"):
+            evidence.append(row["reason"])
+        evidence.extend(row.get("warnings",[]))
+    for line in evidence:
+        print(wrap("      "+safe(line)))
 
 
 def display(data,verbose=False):
+    now = datetime.now(timezone.utc)
+    stacks, destinations = data["stacks"], data["destinations"]
+    labels = destination_labels({d["destination"]:d["names"] for d in destinations if d["names"]})
+    enrolled = sum(s["enrolled"] for s in stacks)
     print("Docker Kit · Backup Status\n")
-    if data["stacks"]:
-        lines = []
-        for stack in data["stacks"]:
-            scheduled = ", ".join(j["expression"] for j in stack["schedules"])
-            if not scheduled:
-                scheduled = "No matching schedule" if stack["enrolled"] else "Not enrolled"
-            lines.append((stack["stack"],stack["state"].capitalize(),when(stack["last_attempt"]),
-                          when(stack["last_success"]),size(stack["last_size"]),
-                          stack["destination_health"].capitalize(),scheduled))
-        print(table(("Stack","Latest","Last attempt","Last success","Data","Targets","Schedule"),lines))
+    print(wrap(f"  {safe(repo.SYSTEM)} · {count(enrolled,'enrolled stack')} · {count(len(destinations),'destination')}"))
+    if stacks:
+        print()
+        rows = []
+        show_targets = any(STATES[s["state"]] != STATES[s["destination_health"]] for s in stacks)
+        headings = ["Stack","Last attempt","Last success","Size","Status"]
+        if show_targets:
+            headings.append("Targets")
+        for stack in stacks:
+            row = [stack["stack"],ago(stack["last_attempt"],now),ago(stack["last_success"],now),
+                   size(stack["last_size"]),STATES[stack["state"]]]
+            if show_targets:
+                row.append(STATES[stack["destination_health"]])
+            rows.append(row)
+        print(table(headings,rows,right=(3,)))
     else:
-        print("  No enrolled stacks or backup attempts.")
-    if data["destinations"]:
-        print("\n  Destinations")
-        for item in data["destinations"]:
-            print("    "+safe(", ".join(item["names"]) or "Previous")+" · "+safe(item["destination"])
-                  +" · "+item["health"].capitalize())
-    upkeep = [r for r in data["results"] if r["operation"] != "backup" and not r.get("superseded")]
+        print("\n  No enrolled stacks or backup attempts.")
+    attention(data,labels)
+    if destinations:
+        print("\n"+wrap("  Destination health · recorded results"))
+        print(table(None,[(", ".join(d["names"]) or "Previous",
+            STATES[d["health"]],d["destination"]) for d in destinations],indent=4))
+        for stack in stacks:
+            missing = [labels.get(dest,dest) for dest,result in stack["destinations"].items() if result is None]
+            if missing and stack["destination_health"] != "unrecorded":
+                print(wrap("    "+safe(stack["stack"]+" · No backup record for "+", ".join(missing))))
+    upkeep = defaultdict(list)
+    for row in data["results"]:
+        if row["operation"] != "backup" and not row.get("superseded"):
+            label = operation(row)+(" · "+row["stack"] if row["stack"] else "")
+            state = STATES[row["state"]]
+            if row.get("skipped"):
+                state += f" · {row['skipped']} skipped"
+            if row["state"] != "success" and row.get("last_success"):
+                state += " · last success "+ago(row["last_success"],now)
+            upkeep[row["destination"]].append((row["operation"],label,ago(row["started"],now),state))
     if upkeep:
         print("\n  Maintenance")
-        print(table(("Operation","Stack","Destination","Latest","Last attempt","Last success"),
-                    [(r["operation"],r["stack"] or "All",r["destination"],r["state"],when(r["started"]),
-                      when(r.get("last_success"))) for r in upkeep]))
-    if data["alerts"] or data["notices"] or data["issues"]:
-        print("\n  Attention")
-        for name,reason in data["alerts"]:
-            print("    ! "+safe(name or "Host")+" · "+safe(reason))
-        for name,reason in data["issues"].items():
-            print("    ! "+safe(name)+" · "+safe(reason))
-        for message in data["notices"]:
-            print("    "+safe(message))
+        order = ("prune","gc","verify","artifact")
+        width = max(len(row[1]) for group in upkeep.values() for row in group)
+        for dest,records in upkeep.items():
+            print(wrap("    "+safe(labels.get(dest,dest))))
+            rows = [(label.ljust(width),elapsed,state)
+                    for _,label,elapsed,state in sorted(records,key=lambda r: order.index(r[0]))]
+            print(table(None,rows,indent=6))
+    schedules(data,verbose)
     if verbose:
-        print("\n  Schedules · host local time")
-        for job in data["schedules"]:
-            print(f"    {job['expression']} · {safe(schedule.describe(job['selection']))} · "
-                  f"grace {job['grace_period']} · last start {when(job['last_start'])}")
-        if not data["schedules"]:
-            print("    No recognized jobs.")
-        print("\n  Execution details")
-    for row in [*data["results"],*data["invocations"]]:
-        if not verbose and (row.get("superseded") or "selection" in row and not row.get("early")):
-            continue
-        if not verbose and not row.get("warnings") and not row.get("reason") and not problem(row):
-            continue
-        name = schedule.describe(row["selection"]) if "selection" in row else (
-            row["operation"]+" · "+(row["stack"] or "system")+" · "+(row["destination"] or "combined"))
-        print("    "+safe(name)+f" · {row['state']} · {when(row['started'])}")
-        if row.get("reason"):
-            print("      "+safe(row["reason"]))
-        if row["state"] == "success" and problem(row):
-            print("      Earlier checks outstanding. Recheck the affected artifacts or run a full verify.")
-        for message in row.get("warnings",[]):
-            print("      "+safe(message))
-        if verbose:
-            for key,item in row.get("pending_checks",{}).items():
-                print(f"      Check {safe(key)} · {item['state']}")
-            print(f"      Last success {when(row.get('last_success'))} · last data {size(row.get('last_size'))}")
+        for title,records in (("Execution details",data["results"]),("Invocations · latest per selection",data["invocations"])):
+            if records:
+                print("\n"+wrap("  "+title))
+                for row in records:
+                    execution(row,labels)
 
 
 def report(root, args):
     import maintenance
     scope = maintenance.Selection(root,args)
-    data = summary(scope,datetime.now(timezone.utc),targets=args.target)
+    data = summary(scope,datetime.now(timezone.utc),targets=args.target,original=not args.json)
     if args.json:
         print(json.dumps(data,sort_keys=True,indent=2))
     else:

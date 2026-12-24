@@ -95,6 +95,11 @@ class Setup(Temp):
 
     def test_cron(self):
         data = wizard.cron_text(["2:21",None,"09:00"]).decode()
+        review = wizard.schedule_review(data.encode(),data)
+        self.assertIn("Daily at 02:21 · Backup --all",review)
+        self.assertIn("Sunday at 09:00 · Verification --older-than 30d",review)
+        self.assertNotIn("Daily at 06:00",review)
+        self.assertTrue(review.endswith(data))
         self.assertIn("21 2 * * * root docker-backup --all\n",data)
         self.assertIn("# 0 6 * * * root docker-backup prune --gc\n",data)
         self.assertIn("0 9 * * 0 root docker-backup verify --older-than 30d\n",data)
@@ -225,6 +230,7 @@ class Setup(Temp):
             self.assertEqual(ui.menu.call_args_list[4].kwargs["default"],1)
             self.assertEqual(ui.menu.call_args.kwargs["default"],1)
             self.assertIn("-# operator choice",ui.menu.call_args.kwargs["review"])
+            self.assertIn("Sunday at 02:00",ui.menu.call_args.kwargs["review"])
             preserve.assert_not_called()
             write.assert_not_called()
             ui.menu.side_effect = ["examples",True]
@@ -245,7 +251,8 @@ class Setup(Temp):
             view.edit({(*wizard.DEST,"main","path"):str(self.root),(*wizard.DEST,"main","default"):True})
             view.save()
             self.assertIn("Stack enrolled",self.output.getvalue())
-            self.assertIn("0 2 * * *",self.output.getvalue())
+            self.assertIn("Daily at 02:00",self.output.getvalue())
+            self.assertIn(str(wizard.schedule.CRON)+":1",self.output.getvalue())
             self.assertIn("docker-backup app --dry-run",self.output.getvalue())
             stack = run.Stack(view.stack.base)
             with patch.object(stack,"models",return_value=(view.model,view.model)):

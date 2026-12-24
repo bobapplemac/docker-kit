@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r21 · 2026-12-24
+
+- Label the [oldest verification](docs/backup-restore.md#browse-and-manage-points) across a recovery point's required archives. A shared image can predate the point. Keep the individual check times in the verbose view.
+- Group [backup status](docs/backup-restore.md#status-inventory-and-maintenance) by purpose. Distinguish the latest attempt from recorded destination health, identify individual image and recovery point checks and group repeated advice by affected destination.
+- Describe simple host-local schedules in status, setup and missed-start notices. Keep the cron expression in verbose status and the operator's file authoritative. Report schemas, alert identities, verification and recovery policy are unchanged.
+
 ## r20 · 2026-12-24
 
 - Browse points and images with [`docker-backup list`](docs/backup-restore.md#browse-and-manage-points). Report the combined integrity of each point and its required images. Protect, unprotect, annotate, verify or deliberately delete one point. Print restore commands without deploying. Use `--plain` for static output. Retire the restore list alias.

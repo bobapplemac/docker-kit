@@ -97,12 +97,18 @@ Use `sudo docker-backup status` for recent execution results. This is a fast loc
 | Command | Evidence |
 |---|---|
 | `status [STACK]` | Current enrollment plus recorded attempts, previous successes and sizes, schedules, warnings, maintenance results and destination health |
-| `status -v` | Invocation starts, recognized cron jobs and per-operation evidence |
+| `status -v` | Exact local timestamps with UTC offsets, invocation starts, cron expressions, grace periods and per-operation evidence |
 | `status --json` | `docker-kit.status/3` with stacks, destinations, operations, invocations, schedules, discovery issues and alerts |
 | `list --plain` | Static stack summaries and separate totals for archives and shared images |
 | `list [STACK] --json` | `docker-kit.list/2` with destination inventory, aggregate integrity, components, limitations, provenance and exact byte counts |
 
-Use `--target NAME` to narrow either query. Local status under `/var/lib/docker-kit/backup/` distinguishes a running process from an interrupted job. The latest attempt can fail despite a previous success. A mix of successful and failing destinations is degraded. All failed is a failure. Unrecorded and missing schedules are separate from a failed attempt. Query success alone says nothing about recoverability. See [backup health](monitor.md#backup-health).
+Use `--target NAME` to narrow either query. Status reads local records under `/var/lib/docker-kit/backup/`. It needs no connection to a backup destination.
+
+- **Status** describes the latest attempt. **Last success** and **Size** refer to the most recent successful file data, before compression. An interrupted or failed run can still show an earlier success. **No record** means there is no execution result in this view.
+- **Targets** appears when a stack's recorded destination results differ from its latest attempt. For example, a partial backup can leave one copy successful and another failed. That mix is **Degraded**. A later successful run targeting just one destination can leave a failure elsewhere.
+- **Attention required** identifies affected stacks, destinations and warnings. **Destination health** combines recorded backup and maintenance results at each location. An earlier issue can remain outstanding after a retry or skipped check. A successful query alone says nothing about recoverability.
+- **Maintenance** groups the latest attempts by destination. A recovery point verification covers the selected stack archive and referenced images. An image verification checks one image. Check skipped counts and use `-v` for the selection, exact times and recorded work.
+- **Schedules** shows recognized backup times for each stack. **No matching schedule** is informational. Check [backup health](monitor.md#backup-health) for how the monitor distinguishes missing starts from failures.
 
 ### Browse and manage points
 
@@ -115,7 +121,7 @@ sudo docker-backup list --images --target offsite -v
 
 In a terminal choose a destination, stack and point. Use arrows, Enter and Esc. Use **V** for evidence and Page Up or Page Down for long details. **P** prints a shell-quoted restore command and exits. The browser never starts a restore. `--all` opens points directly. `--images` shows IDs, names from surviving references, size, verification and related points. Shared image bytes count once per destination. A stack filter limits this view. Use the whole destination to investigate unreferenced images. Pipes, redirected output, `--plain` and `--json` are noninteractive. Add `-v` to static output for individual records.
 
-A point includes both the stack archive and every image marked archived at capture. The [aggregate result](../standards/backup.md#recovery-point-integrity) uses the oldest required successful check. A limited point can have intact files but lack current image evidence. Only a restore drill and application checks establish that the data works.
+A point includes both the stack archive and every image marked archived at capture. **Integrity** reports the [aggregate result](../standards/backup.md#recovery-point-integrity). **Oldest verification** is the earliest of the latest successful checks on those required archives. A shared image checked at 06:25:11 can supply this time for a point created at 06:25:25. The time is shown only when all required checks are established. Use **V** or `-v` to see each component's own attempt and success times. A limited point can have intact files but lack current image evidence. Only a restore drill and application checks establish that the data works.
 
 Use a full manifest address printed by the browser or static listing. Each change applies only to the selected destination. Image reference counts come from retained manifests.
 
@@ -163,6 +169,8 @@ PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin
 Existing schedules default to Keep. Exact overlaps in generated jobs need explicit confirmation. Disabled jobs remain as comments. Review the unified diff before replacement, which defaults to No and preserves the previous file privately under `/var/backups/docker-kit/`. There is no automatic merge or duration planning. Space jobs for your slowest measured run and review cron logs.
 
 The file is the schedule. The [monitor](monitor.md#backup-health) reads it directly and checks starts and outcomes separately. A schedule shown in status does not prove that cron is running. Allow enough time for cron to notice edits. Keep one final newline. Plan downtime in Kuma and review schedules before toolkit removal.
+
+Setup and status describe simple schedules in host-local time, such as **Daily at 02:00** or **Monday–Friday at 23:30**. Each matching job has its own entry. More complex expressions stay in cron notation. For example, `*/7 * * * *` starts again at minute zero of each hour. Use `docker-backup status -v` to inspect the expression, file line, selection and last recorded start, including maintenance jobs. JSON keeps the same normalized cron fields as before.
 
 ## Restore one recovery point
 

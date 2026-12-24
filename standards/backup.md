@@ -157,7 +157,9 @@ Compute this view within one destination. Require the stack pair and each image 
 | A required artifact cannot be located | Incomplete |
 | A required artifact has known damage, a recorded failure or a conflicting platform | Failed |
 | Current successful evidence is missing for any required component | Unverified |
-| All required artifacts passed | Verified at the oldest required successful check |
+| All required artifacts passed | Verified. Oldest verification is the earliest last success among the required components. |
+
+A shared image may have been verified before the stack archive was created. The aggregate time describes the age of the evidence. Each component retains its own check times.
 
 Report missing historical bytes separately as unavailable. Mark files-only, historical, mixed-replica or unobserved coverage limitations explicitly. A verified archive may still be a limited recovery point. No checksum proves that a database or application will recover. Use the [browser and verification commands](../docs/backup-restore.md#browse-and-manage-points) to inspect components, references, ages and affected stacks.
 

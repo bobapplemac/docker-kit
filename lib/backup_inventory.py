@@ -185,16 +185,16 @@ def manage(root, manifest, action, *, note="", yes=False, verify_args=None, seen
 
 def age(stamp):
     if not stamp:
-        return "no successful check"
-    seconds = int((datetime.now(timezone.utc)-meta.parse(stamp)).total_seconds())
-    if seconds < 0:
-        return "future time · "+stamp
-    for unit, interval in (("d",86400),("h",3600),("m",60),("s",1)):
-        if seconds >= interval or interval == 1:
-            return f"{seconds//interval}{unit} ago · {stamp}"
+        return "No successful check"
+    return f"{stamp} · {status.ago(stamp, datetime.now(timezone.utc))}"
 
 
 def integrity(rows):
+    if len(rows) == 1:
+        state = rows[0]["integrity"]
+        limited = " · Limited coverage" if rows[0].get("limitations") else ""
+        mark = "✗" if state in ("incomplete","failed") else "✓" if state == "verified" and not limited else "!"
+        return f"{mark} {state.capitalize()}{limited}"
     counts = Counter(row["integrity"] for row in rows)
     issues = [f"{counts[key]} {key}" for key in ("incomplete","failed","unverified","unavailable") if counts[key]]
     limited = sum(bool(r.get("limitations")) for r in rows)
@@ -229,38 +229,48 @@ def totals(location):
 
 def details(row, verbose):
     lines = []
+
+    def field(name, value):
+        lines.append(f"    {name:<19}  {value}")
+
     if "image_id" in row:
-        lines += ["  Image · "+row["image_id"], "    Historical names   "+(", ".join(row["tags"]) or "Unknown"),
-                  f"    Platform           {row['platform'] or 'Unknown'}",
-                  f"    Recovery points    {row['reference_count']}"]
+        lines.append("  Image · "+row["image_id"])
+        field("Historical names", ", ".join(row["tags"]) or "Unknown")
+        field("Platform", row["platform"] or "Unknown")
+        field("Recovery points", row["reference_count"])
     else:
         data = row["provenance"]
-        lines += [f"  {row['stack']} · {data['started_local']} · {row['mode']}",
-                  f"    Source        {data['hostname']}:{data['stack_path']}",
-                  f"    Protected     {'Yes' if row['protected'] else 'No'}",
-                  f"    Tags          {', '.join(row['tags']) or 'None'}",
-                  f"    Note          {row['note'] or 'None'}",
-                  f"    File data     {size(row['uncompressed_size'])}"]
+        lines.append(f"  {row['stack']} · {row['mode'].capitalize()} backup")
+        field("Created", created(row))
+        field("Source", f"{data['hostname']}:{data['stack_path']}")
+        field("Protected", "Yes" if row["protected"] else "No")
+        field("Tags", ", ".join(row["tags"]) or "None")
+        field("Note", row["note"] or "None")
+        field("File data", size(row["uncompressed_size"]))
+    field("Archive", size(row["size"]))
+    field("Integrity", integrity([row]))
+    if "image_id" in row:
+        field("Last success", age(row["last_verified"]))
+    else:
+        field("Oldest verification", age(row["last_verified"]) if row["last_verified"] else "Not established")
+    lines.extend("    ! "+item for item in row.get("limitations",[]))
+    if row["recorded_size"] != row["size"]:
+        field("Recorded", size(row["recorded_size"])+" expected")
+    if row.get("manifest"):
+        field("Manifest", row["manifest"])
+    if "restore" in row:
         if verbose:
             model = data["compose"]
-            lines += [f"    Capture       {row['started']} to {data['completed']} · {data['duration_seconds']}s",
-                      f"    Origin        {data['timezone']} · Docker Kit r{data['docker_kit_revision']}",
-                      f"    Compose       {model['project']} · {', '.join(model['files'])}",
-                      f"    Profiles      {', '.join(model['profiles']) or 'Default'}",
-                      "    Drift         "+{True:"Yes",False:"No",None:"Unknown"}[model["drift"]]]
+            field("Capture", f"{row['started']} to {data['completed']} · {data['duration_seconds']}s")
+            field("Origin", f"{data['timezone']} · Docker Kit r{data['docker_kit_revision']}")
+            field("Compose", f"{model['project']} · {', '.join(model['files'])}")
+            field("Profiles", ", ".join(model["profiles"]) or "Default")
+            field("Drift", {True:"Yes",False:"No",None:"Unknown"}[model["drift"]])
             for path, rule in data["storage"].items():
                 lines.append(f"    {path} · {rule['backup']} · {size(rule['size'])}" +
                              (" · "+rule["target"] if rule.get("target") else ""))
             for path in data.get("excluded_binds", []):
                 lines.append("    Excluded · "+path)
-    lines += [f"    Archive       {size(row['size'])}",
-              "    Integrity     "+integrity([row]), "    Verified      "+age(row["last_verified"])]
-    lines.extend("    ! "+item for item in row.get("limitations",[]))
-    if row["recorded_size"] != row["size"]:
-        lines.append("    Recorded      "+size(row["recorded_size"])+" expected")
-    if row.get("manifest"):
-        lines.append("    Manifest      "+row["manifest"])
-    if "restore" in row:
         lines += ["", "  "+row["restore"]]
         for service, facts in row["provenance"]["services"].items():
             for replica in facts["replicas"]:
@@ -269,7 +279,7 @@ def details(row, verbose):
     if verbose:
         for item in row["components"]:
             check = item["verification"]
-            lines += ["", "    "+item["archive"], f"    {item['integrity']} · {size(item.get('size'))}"]
+            lines += ["", "    "+item["archive"], f"    {item['integrity'].capitalize()} · {size(item.get('size'))}"]
             if item.get("sha256"):
                 lines.append("    SHA-256       "+item["sha256"])
             if check:

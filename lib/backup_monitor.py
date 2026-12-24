@@ -134,7 +134,7 @@ def transitions(messages):
     old = {tuple(m) for m in prior["active"]}
     for label, changes in [("ALERT",set(messages)-old),("CLEARED",old-set(messages))]:
         for stack, message in sorted(changes):
-            print(status.safe(f"{label}  {stack or 'host'} · {message}"),file=sys.stderr)
+            print(status.safe(f"{label}  {stack or 'host'} · {status.diagnostic(message)}"),file=sys.stderr)
     if set(messages) != old:
         repo.save(path,dict(active=messages))
 

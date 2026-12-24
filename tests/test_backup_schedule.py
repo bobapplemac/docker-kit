@@ -8,6 +8,7 @@ import copy
 from datetime import datetime, timezone
 import importlib.util
 import io
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -50,6 +51,66 @@ class Schedules(Temp):
         self.enterContext(patch.object(run,"Stack",return_value=self.stack))
         self.enterContext(patch.object(config,"load",return_value={"stack_root":str(ROOT)}))
         self.scope = maintenance.Selection(ROOT,backup.arguments(["status"]))
+
+    def test_clock_labels(self):
+        for value,expected in (("0 2 * * *","Daily at 02:00"), ("30 23 * * 1-5","Monday–Friday at 23:30"),
+                               ("0 9 * * 0","Sunday at 09:00"), ("0 9 * * 7","Sunday at 09:00"),
+                               ("5 0 * * wed","Wednesday at 00:05"), ("0 */6 * * *","Every 6 hours"),
+                               ("0 * * * *","Every hour"), ("*/15 * * * *","Every 15 minutes"),
+                               ("* * * * *","Every minute"), ("@daily","Daily at 00:00")):
+            with self.subTest(value=value):
+                self.assertEqual(schedule.timing(value),expected)
+        # Steps reset, a day-of-month can combine with weekdays, and lists can be irregular.
+        for value in ("*/7 * * * *","0 */5 * * *","0 */6 * * 1-5","0 2 1 * 0","0 2 * 1 *",
+                      "0 9,12 * * *","15 */6 * * *","*/0 * * * *","@reboot","0 2 * * 1,2"):
+            self.assertEqual(schedule.timing(value),value)
+        jobs,_ = schedule.parse(b"@monthly root docker-backup app --max-size 2G\n"
+                                b"0 2 1 * MON root docker-backup app --max-size 2049\n",ROOT,original=True)
+        monthly,restricted = jobs.values()
+        self.assertEqual(schedule.caption(monthly),"@monthly")
+        self.assertEqual(schedule.caption(restricted,verbose=True),"0 2 1 * MON")
+        self.assertIn("--max-size 2GiB",schedule.describe(monthly["selection"],human=True))
+        self.assertIn("--max-size 2147483648",schedule.describe(monthly["selection"]))
+        self.assertIn("--max-size 2049",schedule.describe(restricted["selection"],human=True))
+
+    @CALENDAR
+    def test_schedule_display_and_raw_contract(self):
+        self.file.write_bytes(CRON+b"@hourly root docker-backup app --target primary\n"
+                              b"0 9 * * SUN root docker-backup verify --older-than 30d\n"
+                              b"0 2 1 * * root docker-backup prune --gc\n")
+        schedule.assess(self.scope,{},clock("01:00"),True)
+        before = {p:p.read_bytes() for p in repo.STATE.rglob("*.json")}
+        def output(*args):
+            with redirect_stdout(io.StringIO()) as out, patch.object(status,"datetime") as time:
+                time.now.return_value = clock("02:10")
+                self.assertEqual(status.report(ROOT,backup.arguments(["status",*args])),0)
+                return out.getvalue()
+        compact, verbose = output(),output("-v")
+        self.assertIn("Daily at 02:00",compact)
+        self.assertIn("Every hour",compact)
+        self.assertIn("Missed start · backup --all · Daily at 02:00",compact)
+        self.assertNotIn("0 2 * * *",compact)
+        for text in ("Daily at 02:00 · 0 2 * * *","Every hour · @hourly","Sunday at 09:00 · 0 9 * * SUN",
+                     "0 2 1 * *","--older-than 30d","grace 5m","Last start  Not recorded"):
+            self.assertIn(text,verbose)
+        self.assertEqual(output("--json"),output("--json","-v"))
+        data = json.loads(output("--json"))
+        self.assertEqual(data["schema"],"docker-kit.status/3")
+        self.assertEqual([job["expression"] for job in data["schedules"]],
+                         ["0 2 * * *","0 * * * *","0 9 * * sun","0 2 1 * *"])
+        self.assertNotIn('"original"',output("--json"))
+        self.assertIn(["","missed start · backup --all · 0 2 * * *"],data["alerts"])
+        self.assertEqual(before,{p:p.read_bytes() for p in repo.STATE.rglob("*.json")})
+
+    def test_readable_transition_keeps_raw_identity(self):
+        alerts = [("","missed start · backup --all · 0 2 * * *")]
+        with redirect_stderr(io.StringIO()) as stream:
+            monitor.transitions(alerts)
+            monitor.transitions(alerts)
+            self.assertEqual(repo.local(repo.STATE/"monitor"/"alerts.json")["active"],[list(alerts[0])])
+            monitor.transitions([])
+        self.assertEqual(stream.getvalue().count("Daily at 02:00"),2)
+        self.assertEqual(stream.getvalue().count("CLEARED"),1)
 
     def test_direct_only(self):
         lines = [b"SHELL=/bin/sh",b"  PATH = /bin",b" # not a schedule",b"",CRON.strip(),

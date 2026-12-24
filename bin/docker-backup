@@ -41,8 +41,9 @@ Usage: docker-backup [STACK | --all | --tag TAG ...] [--cold] [--max-size 50G]
        docker-backup protect|unprotect MANIFEST.json
        docker-backup note MANIFEST.json TEXT
        docker-backup delete MANIFEST.json [--yes]
-       docker-backup status [STACK] [--target NAME ...] [--json]
+       docker-backup status [STACK] [--target NAME ...] [-v] [--json]
 
+Status reads local results and schedules. List inspects repositories.
 Use -v for inventory, status and maintenance details. Verify --dry-run
 previews work without reading archive data. Prune --gc runs GC across each
 entire destination. Interactive deletion requires typing the stack name.

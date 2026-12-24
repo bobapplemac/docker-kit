@@ -181,6 +181,18 @@ def cron():
         schedule_jobs()
 
 
+def schedule_review(raw, text):
+    """Keep the actual file or the replacement diff visible below the recognized jobs."""
+    jobs, notes = schedule.parse(raw, Path(config.load()["stack_root"]), original=True)
+    if not jobs and not notes:
+        return text
+    lines = ["  Recognized jobs · host-local time"]
+    for job in jobs.values():
+        lines.append(f"    {schedule.caption(job)} · {schedule.describe(job['selection'],human=True)}")
+    lines.extend("    ! "+note for note in notes)
+    return "\n".join(lines)+"\n\n"+text
+
+
 def schedule_jobs():
     path = schedule.CRON
     before = localfiles.read(path)
@@ -199,7 +211,7 @@ def schedule_jobs():
         if choice in (None,"keep"):
             return
         if choice == "view":
-            ui.menu("Current schedule",[(None,"Back")],review=before.decode())
+            ui.menu("Current schedule",[(None,"Back")],review=schedule_review(before,before.decode()))
             continue
         times = []
         total = len(JOBS)
@@ -232,7 +244,8 @@ def schedule_jobs():
                     for line in raw.decode().splitlines(keepends=True)]
         diff = "\n".join(difflib.unified_diff(visible(before or b""),visible(new),
                                              fromfile=str(path),tofile="proposed",lineterm=""))
-        if yes("Replace the current cron file?" if identity else "Write this cron file?", review=diff):
+        if yes("Replace the current cron file?" if identity else "Write this cron file?",
+               review=schedule_review(new,diff)):
             if before is not None:
                 preserve(before)
             localfiles.system(path,new,before,identity)
@@ -701,7 +714,7 @@ class Wizard:
             return
         self.layout.check()
         fields = self.resource(self.layout,path,choice)
-        extra = [f"    {'.'.join(k)}  {settings.describe(v)}" for k,v in fields.items() if k[-1] != "backup"]
+        extra = [f"    {' → '.join(k)}  {settings.describe(v)}" for k,v in fields.items() if k[-1] != "backup"]
         if extra and not yes("Also declare these shared storage requirements?", review=(
                 "  Pin the target or required mount before including its data.\n"
                 "  These settings also apply to stack setup and storage checks.\n"+"\n".join(extra))):
@@ -800,13 +813,13 @@ class Wizard:
             from backup import COMMANDS
             if installed and self.stack.base.name not in COMMANDS:
                 name = self.stack.base.name
-            jobs,notes,_ = schedule.read(root)
+            jobs,notes,_ = schedule.read(root,original=True)
             proposed = self.proposed()
             matching = [job for job in jobs.values() if (installed or job["selection"].get("stack") == name)
                         and schedule.matches(job,proposed)]
             if matching:
                 for job in matching:
-                    print(f"    Schedule        {job['expression']} · {schedule.CRON}:{job['line']}")
+                    print(f"    Schedule        {schedule.caption(job)} · {schedule.CRON}:{job['line']}")
             else:
                 print("    No matching schedule · use docker-backup setup --cron to review.")
             if notes:

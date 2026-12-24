@@ -37,6 +37,8 @@ COMMANDS = (*POINT_ACTIONS, "list", "status", "setup", "verify", "prune", "gc")
 def parser(action, *, quiet=False):
     cli = Parser(prog="docker-backup" + ("" if action == "backup" else " "+action),
                  allow_abbrev=False, add_help=not quiet)
+    if action == "status":
+        cli.description = "Show recorded results and host schedules locally. Use docker-backup list for live inventory."
     if action in POINT_ACTIONS:
         cli.add_argument("manifest", help="One stack manifest in a configured destination")
         if action == "note":
@@ -64,7 +66,7 @@ def parser(action, *, quiet=False):
     else:
         cli.add_argument("--target", action="append", help="Select a destination, default or all (repeatable)")
     if action in ("list", "status"):
-        cli.add_argument("--json", action="store_true")
+        cli.add_argument("--json", action="store_true", help="Print the complete machine-readable report")
         if action == "list":
             cli.add_argument("--images", action="store_true")
             cli.add_argument("--all", action="store_true", help="Show points across all stacks")

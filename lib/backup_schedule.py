@@ -21,6 +21,11 @@ CRON = Path("/etc/cron.d/docker-kit-backup")
 OPERATIONS = ("backup", "prune", "verify", "gc")
 ALIASES = {"@yearly":"0 0 1 1 *", "@annually":"0 0 1 1 *", "@monthly":"0 0 1 * *",
            "@weekly":"0 0 * * 0", "@daily":"0 0 * * *", "@midnight":"0 0 * * *", "@hourly":"0 * * * *"}
+WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+DAYS = {"*":"Daily", "1-5":"Monday–Friday", "7":"Sunday",
+        **{str(i): name for i,name in enumerate(WEEKDAYS)},
+        **{name[:3].lower(): name for name in WEEKDAYS}}
+TITLES = {"backup":"Backup", "prune":"Pruning", "gc":"Garbage collection", "verify":"Verification"}
 MINUTE = timedelta(minutes=1)
 UTC = timezone.utc
 
@@ -64,8 +69,37 @@ def selection(args, root):
     return fields
 
 
-def describe(fields):
-    label = fields["operation"] + (" + gc" if fields.get("gc") else "")
+def timing(value):
+    """Describe only simple host-clock patterns. A step restarts at the next hour or day."""
+    parts = ALIASES.get(value, value).lower().split()
+    if len(parts) != 5 or parts[2:4] != ["*", "*"]:
+        return value
+    minute, hour, _, _, day = parts
+    if day == "*" and (hour == "*" or minute == "0"):
+        field, period, unit = (hour,24,"hour") if minute == "0" else (minute,60,"minute")
+        if field in ("*", "*/1"):
+            return "Every " + unit
+        step = re.fullmatch(r"\*/([1-9][0-9]?)", field)
+        if step and int(step[1]) < period and period % int(step[1]) == 0:
+            return f"Every {step[1]} {unit}s"
+    if day in DAYS and re.fullmatch(r"[0-5]?[0-9]", minute) and re.fullmatch(r"[01]?[0-9]|2[0-3]", hour):
+        return f"{DAYS[day]} at {int(hour):02}:{int(minute):02}"
+    return value
+
+
+def caption(job, verbose=False):
+    raw = job.get("original", job["expression"])
+    text = timing(raw)
+    return text+" · "+raw if verbose and text != raw else text
+
+
+def describe(fields, *, human=False):
+    # The default spelling is part of the stored alert identity.
+    label = TITLES[fields["operation"]] if human else fields["operation"]
+    if human and "manifest" in fields and "destination" in fields:
+        label = "Recovery point verification" if "stack" in fields else "Image verification"
+    if fields.get("gc"):
+        label += " + garbage collection" if human else " + gc"
     if "stack" in fields:
         label += " "+fields["stack"]
     if fields.get("all"):
@@ -76,13 +110,30 @@ def describe(fields):
         label += " --target "+", ".join(fields["targets"])
     if "manifest" in fields:
         label += " · "+fields["file"]
+        if human and "destination" in fields:
+            label += " · "+fields["destination"]
     for key in ("cold", "protect"):
         if fields.get(key):
             label += " --"+key
     if "older_than" in fields:
-        label += " --older-than "+str(fields["older_than"])+"s"
+        seconds = fields["older_than"]
+        duration = f"{seconds}s"
+        if human and seconds:
+            for period, unit in ((86400,"d"),(3600,"h"),(60,"m")):
+                if seconds % period == 0:
+                    duration = f"{seconds//period}{unit}"
+                    break
+        label += " --older-than "+duration
     if "max_size" in fields:
-        label += " --max-size "+str(fields["max_size"])
+        limit = fields["max_size"]
+        suffix = ""
+        if human:
+            for unit in "KMGTPE":
+                if limit % 1024:
+                    break
+                limit //= 1024
+                suffix = unit+"iB"
+        label += " --max-size "+str(limit)+suffix
     return label
 
 
@@ -130,7 +181,7 @@ def expression(fields):
     return " ".join(fields)
 
 
-def parse(raw, root):
+def parse(raw, root, *, original=False):
     jobs, notices = {}, []
     for n,line in enumerate(raw.decode().split("\n"),1):
         line = line.strip(" \t")
@@ -153,18 +204,21 @@ def parse(raw, root):
                 notices.append(f"Line {n} · duplicate of line {jobs[key]['line']}. Check concurrent starts.")
                 continue
             jobs[key] = dict(line=n,expression=timing,selection=spec)
+            if original:
+                # Preserve aliases and name spelling only for the human view.
+                jobs[key]["original"] = alias if line.startswith("@") else " ".join(fields)
         except (KeyError,ValueError):
             notices.append(f"Line {n} · unsupported or ambiguous job. Start time not monitored.")
     return jobs,notices
 
 
-def read(root):
+def read(root, *, original=False):
     raw = localfiles.read(CRON)
     if raw is None:
         return {}, [], False
     if len(raw) > 262144 or CRON.stat().st_mode & 0o111:
         raise ValueError("Review cron file size or execute permissions.")
-    jobs,notices = parse(raw,root)
+    jobs,notices = parse(raw,root,original=original)
     return jobs,notices,True
 
 
@@ -275,7 +329,7 @@ def previous(expression, cutoff, zone):
 
 
 
-def assess(scope, starts, now, save=False, targets=None):
+def assess(scope, starts, now, save=False, targets=None, *, original=False):
     """Only currently active expectations. Status is a read-only view of the monitor's baseline."""
     path = repo.STATE/"monitor"/"schedule.json"
     before = repo.local(path) or {}
@@ -286,7 +340,7 @@ def assess(scope, starts, now, save=False, targets=None):
         return {(who,why) for who,why in saved.get("active",[]) if why.startswith("missed start · ")}
 
     try:
-        jobs,notices,exists = read(scope.root)
+        jobs,notices,exists = read(scope.root,original=original)
     except (OSError,ValueError):
         return [],[],prior() | {("","backup cron file unreadable or unsafe")}
     after = dict(observed=exists or before.get("observed",False),since={})
