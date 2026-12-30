@@ -2,6 +2,13 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r22 · 2026-12-30
+
+- Check [live binds](docs/checks.md) against current host storage before cold or hot backup. Refuse mismatches and inconclusive evidence, including replaced files. Recheck the running set, honor shared namespace dependencies and recover only the original containers.
+- Preserve verified [stack data](docs/backup-restore.md) when exact image preservation falls short. Reserve stack space first, reuse verified images across selected destinations and record incomplete offline coverage separately from corruption. Protect the last complete deployment during pruning. Continue to read existing v1 repositories.
+- Compare [local and deployed images](docs/lint.md) by reference, immutable ID and applicable platform evidence. Explain potential deployment effects separately from drift. Retain active evidence on optional profile failures and refine probe, port, replica and namespace comparisons. Keep preview bounded and local.
+- Recheck deployment inputs before cleanup publishes or removes candidates. Keep count labels together in narrow backup status headings.
+
 ## r21 · 2026-12-24
 
 - Label the [oldest verification](docs/backup-restore.md#browse-and-manage-points) across a recovery point's required archives. A shared image can predate the point. Keep the individual check times in the verbose view.

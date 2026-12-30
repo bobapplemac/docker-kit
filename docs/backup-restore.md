@@ -70,27 +70,43 @@ Never fabricate a canary. A placeholder that would stand in for a known canary i
 
 **Cold** is the default for the entire stack. Docker Kit compares saved Compose inputs with the current deployment. Pre-existing ordinary drift warns and proceeds, including under cron. Inspect `docker-kit lint STACK -v` for details. Missing mandatory evidence, changed bind sources or access, unrecognized containers, unsupported storage and ambiguous project identity block the operation. Allow one-off and auto-remove tasks to finish first. No waiver or prior setup record authorizes recovery.
 
-Before downtime Docker Kit checks target ownership, write access, capacity, mount evidence, deployment inputs and the included size. It saves missing deployed image IDs to each viable destination. If none remain viable the stack stays up. Cold capture stops only the original running container IDs. It checks membership and storage again after stop and immediately before **each** start. Only stopped originals are eligible. Recovery runs after errors and handled interruptions too. It runs before final archive verification and distribution. Never use `compose down` as a substitute for this sequence.
+Before downtime Docker Kit checks target ownership, write access, capacity, deployment inputs and included size. If no destination remains eligible the stack stays up. Every applicable running bind must pass [live identity checks](checks.md#live-bind-identity) against the host. Replacing a bound file with an editor's atomic save may leave the old file live. Reconcile this before backup, even for read-only and excluded data.
+
+Cold capture stops only the original running IDs. It requires stable Linux containers with bounded stop grace (up to 240 seconds) and identifiable running owners for shared network, PID and IPC namespaces within the stack. It stops consumers first and resumes owners first. It checks membership and storage again after stop and immediately before **each** start. Only stopped originals are eligible. Recovery also runs after errors and handled interruptions, before final archive verification and distribution. Never use `compose down` as a substitute.
+
+A container may still restart by its original ID when its image is no longer independently inspectable. Docker Kit relies on the existing Engine container and filesystem. A saved image cannot establish restart eligibility. There is no guarantee against later Engine, application or storage failures.
 
 If recovery is withheld, check `docker compose ps --all`, original IDs, bind destinations, `findmnt -T` for each required source, link targets, nested mounts and canaries. Establish why identities changed and restore the intended storage first. Check the original error even when recovery succeeded. If the process was killed or the host lost power, inspect actual state before doing anything else. Only resume services after a fresh manual review. There is no unattended restart fallback.
 
-**Hot** requires `backup.mode: hot` in effective settings. It never stops containers. Expect concurrent writes, missing newly created files and potentially inconsistent application or database state. Only narrow tar change indications are tolerated. Read errors and missing inventory members can still fail a run. Choose `--cold` to force a cold run. Docker Kit never switches modes automatically. Neither mode quiesces external writers or guarantees database recovery. Use application-specific dumps or snapshots independently when needed.
+**Hot** requires `backup.mode: hot` in effective settings. It never stops containers. Expect concurrent writes, missing newly created files and potentially inconsistent application or database state. Only narrow tar change indications are tolerated. Read errors and missing inventory members can still fail a run. Choose `--cold` to force a cold run. Docker Kit never switches modes automatically. Neither mode quiesces external writers or guarantees database recovery. Use application-specific dumps or snapshots independently when needed. Docker Kit checks live objects before and after the hot capture. A mismatch or missing mandatory evidence prevents publication.
 
 ### Size and capacity
 
 The default 5 GiB per-stack authorization counts estimated uncompressed included file data, counting hardlinks once. Review the largest contributors on excess. A terminal can authorize the estimate plus 5% shutdown headroom with explicit consent. Otherwise set an adequate bounded `--max-size` or change the policy. An explicit CLI bound is a ceiling. Normal database checkpoint changes within authorization are allowed. Exceeding the limit after stopping triggers guarded recovery. This is **an estimate and capture check, never a live disk quota**.
 
-Image archives use separate capacity estimates. Staging defaults to a private invocation directory under `/var/tmp/docker-backup`. One missing image is staged at a time. Plan for the larger of that image or the stack, metadata, destination copies and reserves. Staging and each destination default to 2 GiB free after writes. On shared filesystems the strictest applicable reserve applies. Explicitly shared local staging and destination roots require ownership checks. Avoid other overlaps. Check quotas, free inodes, simultaneous clients and actual free space. Docker Kit never prunes automatically for space.
+Plan for the staged stack **plus** at most one staged image, destination copies, manifests and reserves. The stack has priority. Docker Kit reserves its space on each viable target before making optional image writes and bounds image compression by available staging headroom. Staging defaults to a private invocation directory under `/var/tmp/docker-backup`. Staging and each destination default to 2 GiB free after writes. The strictest applicable reserve applies on shared filesystems. Explicitly shared local staging and destination roots require ownership checks. Avoid other overlaps. Check quotas, free inodes, simultaneous clients and actual free space. Docker Kit never prunes automatically for space.
 
 `--dry-run` inspects without creating directories, probing writes, exporting images, transferring archive contents or changing containers and status. It cannot prove a later write, compression ratio, checkpoint size or recovery. Unexpected changes can still cause a refusal. Actual publication uses a private file, checks length and SHA-256, refuses collisions and commits the JSON last. Successful destinations keep their independently usable copies. A retry creates a fresh point. Review interrupted or unrecognized artifacts manually. If staging cleanup cannot prove ownership, inspect the recorded directory and receipt before retrying.
 
 ## Images and history
 
-Capture uses the immutable image ID of every observed stack container, including stopped containers, jobs and replicas. Transient Compose run containers provide no image history. Nothing is pulled or built. Multiple replicas can require different images. Each destination keeps one tag-free, load-compatible archive per ID. Existing pairs receive structural and verification-state checks. Use `verify` for a new full checksum. No currently required image may be omitted from a successful backup.
+**Save the files even if an image cannot be saved.** After safe capture and recovery, Docker Kit attempts to preserve the exact deployed images of all observed service containers, including stopped members, jobs, profiles and replicas. Transient Compose run containers provide no image history. Mixed IDs may require manual reconciliation. Capture never pulls, builds, loads or retags images.
+
+Each destination keeps one tag-free archive per immutable ID. Existing pairs must pass structural, identity and verification-state checks. A compatible copy at another **selected** destination can supply missing bytes. Transfers check the full checksum, length, archive structure, identity and applicable platform evidence. Otherwise Docker Kit attempts local export by exact ID. Use `verify` to refresh retained checksum evidence.
+
+| Result at one destination | What to do |
+|---|---|
+| Verified stack, complete image coverage | Test an offline restore and check application data. |
+| Verified stack, incomplete deployed images (exit 3) | Keep the point. Inspect `docker-backup list STACK -v` for the affected IDs. Preserve any surviving copies, resolve capacity, availability or transfer issues and make a new backup. |
+| Missing or damaged required artifact | Investigate the affected repository. Restore trusted bytes and verify them before relying on that point or pruning. |
+
+An image with unavailable bytes remains identified when possible. An unidentifiable deployment is recorded separately. A verified stack with absent images is useful for file recovery. It cannot by itself promise an offline deployment. A later valid image can help restore an older point without rewriting what was present at capture.
 
 If the Engine confirms an empty deployment, the command warns and saves files. It looks for a [monitor observation](monitor.md#backup-health) and then a confirmed image-bearing point. Repeated filesystem captures do not make old evidence current. Exact local images and usable prior copies can supplement missing libraries. Missing historical bytes warn. Unavailable Engine inventory is a different condition and prevents capture.
 
 ## Status, inventory and maintenance
+
+Check `status` for the last attempt and `list` for what is currently available. In status JSON, destination attempts that preserved stack data include `data_preserved`, `last_data_success` and `image_coverage`. The stack attempt summarizes coverage by successful destination in `image_outcomes`. A partial run does not advance full success. Older results can lack these fields. Inventory exposes `image_coverage` and component evidence independently of aggregate integrity.
 
 Use `sudo docker-backup status` for recent execution results. This is a fast local query. It does not enumerate remote archives. Use `sudo docker-backup list` to inspect actual repository contents.
 
@@ -147,7 +163,7 @@ sudo docker-backup gc --target primary --dry-run
 
 - `verify --dry-run` reads metadata and file attributes only. It estimates work and explains eligibility with `-v`. To actually check bytes, omit `--dry-run`. Verification recomputes SHA-256 and records results. A stack or point includes its referenced images. An image manifest selects just that image. A destination-wide run includes unreferenced images too. Age applies per artifact. Failed, interrupted and unverified artifacts remain due. Initial verified publication counts.
 - Review failures, interruptions, skipped checks and bytes read. A failed shared image can affect many points. Use `-v` to see affected paths and expected versus observed evidence. An interrupted read retains prior success and known failure evidence. Recover damaged bytes from an independently trusted source before reverifying. No automatic repair occurs.
-- **Prune and GC execute immediately** when `--dry-run` is omitted. `prune` evaluates [retention](../standards/backup.md#retention) on each eligible series. Use `-v` for actual keep and expire reasons. `--protect` at capture or `protect` afterward keeps a point out of ordinary expiration.
+- **Prune and GC execute immediately** when `--dry-run` is omitted. `prune` evaluates [retention](../standards/backup.md#retention) on each eligible series. Use `-v` for actual keep and expire reasons. `--protect` at capture or `protect` afterward keeps a point out of ordinary expiration. Newer points with missing images cannot evict the last complete deployment by retention alone. The last verified complete and limitation-free choices are also protected where available.
 - Missing, disabled, ignored or detached stacks retain their points. The report shows counts, reasons and stored bytes. Broken policy, unreadable metadata and integrity failures require attention. A failed pair suspends pruning of affected series, including all stacks relying on a bad image.
 - `gc` removes provably unreferenced image pairs without a grace period. **Even `prune ledger --gc` runs GC over the whole selected destination.** Protected and unmanaged references count. Combined previews project the proposed removals. Execution rereads inventory under the lock. Ambiguous, damaged or incomplete inventory can block collection. Estimated archive bytes and actual space freed can differ. Preserve unknown files and interrupted pairs for manual inspection.
 
@@ -198,6 +214,8 @@ sudo docker-restore "$point" /opt/ledger --offline --local --dry-run
 ```
 
 ### Image recovery and tags
+
+Check the point's image limitations first. If the required identity or platform cannot be established, choose `--no-images` for data recovery and reconcile manually before deployment. A known ID with no archived bytes may still be available locally or at the destination. A replacement tag alone cannot stand in for the missing image. A multi-platform index alone cannot prove which variant was deployed. When the point has no platform evidence, a legacy image archive must prove a single image before automatic recovery. This can require an extra archive read.
 
 The default order is the exact local ID, a verified tag-free library archive, then an explicitly recorded registry digest. Any pull must match the platform and ID. Private registry access may need independent preparation. `--offline` disables registry access. `--no-images` requests files only and skips Engine operations. A damaged library pair is reported even if an alternative succeeds. Restore never repairs the repository. Keep other image writers idle.
 
@@ -254,7 +272,7 @@ Verify numeric identities, ACLs, links, mounts and application data before placi
 | 0 | Success, possibly with advisory warnings |
 | 1 | Operational error |
 | 2 | Invalid invocation or configuration |
-| 3 | Partial success across items or destinations |
+| 3 | Partial success across items or destinations, including verified stack data with incomplete deployed image coverage |
 | 4 | Conflicting operation in progress |
 | 5 | Safety or prerequisite refusal |
 | 129, 130, 143 | Hangup, interrupt, termination |

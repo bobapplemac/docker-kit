@@ -142,23 +142,116 @@ class Publication(Temp):
 
     def test_corrupt_at_handoff(self):
         import maintenance
-        from test_manifests import FIRST
+        from test_manifests import FIRST, ARCHIVE, PAYLOAD
         batch = self.plan()
         batch.capacity(self.inv,True)
         with batch.stage.use() as work:
-            batch.deliver_images(work)
+            batch.deliver_images(work, 1024)
             path = self.root/(self.image+".tar.gz")
             path.write_bytes(b"X"*path.stat().st_size)
             pair = distribution.meta.Catalog(self.dest).images[FIRST]
             self.assertRaises(repository.Refusal,maintenance.verify_one,self.dest,pair,False)
-            self.assertRaises(repository.Refusal,batch.capacity,self.inv)
-            self.assertEqual(batch.close(),5)
+            batch.capacity(self.inv)
+            (work.path/"stack.tar.gz").write_bytes(PAYLOAD)
+            batch.publish(work, dict(ARCHIVE,uncompressed_size=11),self.inv,self.deploy,"cold")
+            self.assertEqual(batch.close(),3)
+        catalog = distribution.meta.Catalog(self.dest)
+        self.assertEqual(catalog.images[FIRST].integrity, "failed")
+        point = catalog.latest("app")
+        self.assertEqual(point.integrity, "verified")
+        self.assertEqual(point.data["images"][FIRST]["limitation"], "damaged")
+        self.assertIn("app", catalog.affected)
+
+    def test_image_check_interrupted_during_stack_commit(self):
+        from test_manifests import FIRST, ARCHIVE, PAYLOAD
+        batch = self.plan()
+        dest = batch.viable[0].dest
+        original = dest.commit_pair
+        meta = distribution.meta
+        def race(name, data, stamp, proofs):
+            if proofs:
+                pair = meta.Catalog(self.dest).images[FIRST]
+                dest.checked(pair,meta.verification(meta.utc(),pair.verification,interrupted=True))
+            original(name,data,stamp,proofs)
+        with batch.stage.use() as work, patch.object(dest,"commit_pair",side_effect=race) as commit:
+            batch.deliver_images(work, 1024)
+            (work.path/"stack.tar.gz").write_bytes(PAYLOAD)
+            batch.publish(work,dict(ARCHIVE,uncompressed_size=11),self.inv,self.deploy,"cold")
+            self.assertEqual(commit.call_count,2)
+            self.assertEqual(batch.close(),3)
+        point = meta.Catalog(self.dest).latest("app")
+        self.assertEqual(point.data["images"][FIRST]["limitation"],"unverified")
+
+    def test_historical_platform(self):
+        from test_manifests import SECOND, FIRST, FACTS, point
+        previous = point(ident=SECOND, history=True)
+        previous["images"][SECOND]["selected_manifest"] = FIRST
+        for platform in ("linux/arm64", "linux/amd64"):
+            batch = distribution.Distribution(self.stack,self.args,self.result)
+            batch.preflight(self.layout)
+            facts = {SECOND:dict(FACTS,platform=platform)}
+            with patch.object(distribution.images, "inspect",return_value=facts), patch.object(
+                    distribution.images, "collect", return_value=(previous["services"],previous["images"],False)):
+                batch.plan_images(self.deploy)
+            if platform == "linux/arm64":
+                self.assertNotIn(SECOND,batch.local)
+                self.assertFalse(batch.viable[0].images[SECOND]["archived"])
+            else:
+                self.assertEqual(batch.local[SECOND]["selected_manifest"],FIRST)
+
+    def test_cross_destination_conflicting_children(self):
+        from test_manifests import FIRST, SECOND, ARCHIVE, FACTS, publish
+        other = repository.Repository(dict(path=str(self.base/"alt"),min_free_space="0",default=True))
+        other.initialize(other.describe())
+        self.stack.policy["destinations"]["second"] = other.spec
+        publish(other,self.base,distribution.meta.image_record(
+            FIRST,ARCHIVE,dict(FACTS,platform="linux/arm64",selected_manifest=SECOND)))
+        self.example["images"][FIRST].clear()
+        batch = self.plan()
+        for item in batch.viable:
+            self.assertEqual(item.images[FIRST]["limitation"],"platform")
+            self.assertFalse(item.proofs)
+
+    def test_staging_failure_preserves_source_proof(self):
+        from test_manifests import FIRST
+        batch = self.plan()
+        batch.local.clear()
+        with batch.stage.use() as work:
+            original = Path.open
+            def full(path, *args, **kwargs):
+                if path == work.path/"image.tar.gz":
+                    raise OSError("No space left")
+                return original(path,*args,**kwargs)
+            with patch.object(Path,"open",full):
+                self.assertRaises(repository.Refusal,batch.stage_image,work,FIRST,1<<20)
+            self.assertTrue(batch.viable[0].images[FIRST]["archived"])
+            self.assertIn(self.image,batch.viable[0].proofs)
+
+    def test_oversized_digest_lists(self):
+        from test_manifests import SECOND, ARCHIVE, PAYLOAD, FACTS, point
+        meta = distribution.meta
+        self.example = point(ident=SECOND)
+        digests = ["registry/"+str(i)+"x"*185+"@"+SECOND for i in range(8200)]
+        self.example["images"][SECOND]["repository_digests"] = digests
+        batch = self.plan()
+        record = meta.image_record(SECOND,ARCHIVE,dict(FACTS,repository_digests=digests))
+        with batch.stage.use() as work:
+            path = work.path/"image.tar.gz"
+            path.write_bytes(PAYLOAD)
+            with patch.object(batch,"stage_image",return_value=(path,record)):
+                batch.deliver_images(work, 1024)
+            (work.path/"stack.tar.gz").write_bytes(PAYLOAD)
+            batch.publish(work,dict(ARCHIVE,uncompressed_size=11),self.inv,self.deploy,"cold")
+            self.assertEqual(batch.close(),0)
+        catalog = meta.Catalog(self.dest)
+        self.assertFalse(catalog.errors)
+        self.assertEqual(catalog.images[SECOND].data["repository_digests"],[])
 
     def test_lost_publication(self):
         from test_manifests import ARCHIVE,PAYLOAD
         batch = self.plan()
         with batch.stage.use() as work:
-            batch.deliver_images(work)
+            batch.deliver_images(work, 1024)
             batch.capacity(self.inv)
             target = batch.viable[0].dest
             publish = target.publish
@@ -173,20 +266,33 @@ class Publication(Temp):
         self.assertFalse((self.root/(batch.name+".json")).exists())
 
     def test_independent_targets(self):
+        from test_manifests import FIRST, PAYLOAD, ARCHIVE
         second = repository.Repository(dict(path=str(self.base/"elsewhere"),min_free_space="0",default=True))
         second.initialize(second.describe())
         self.stack.policy["destinations"]["second"] = second.spec
-        for failure in ("export","staging"):
+        for failure in ("staging","export"):
             batch = self.plan()
-            if failure=="staging":
-                with patch.object(batch.stage,"inspect",return_value=dict(batch.stage.before,available=10240)):
-                    batch.capacity(self.inv,True)
-            with batch.stage.use() as work, patch.object(batch,"stage_image",side_effect=OSError("simulated")):
-                batch.deliver_images(work)
+            with batch.stage.use() as work, patch.object(batch,"stage_image",side_effect=OSError("simulated")) as save:
+                if failure == "staging":
+                    with patch.object(work, "check", return_value=dict(work.check(), available=4<<20)):
+                        batch.deliver_images(work, 1024)
+                    save.assert_not_called()
+                else:
+                    batch.deliver_images(work, 1024)
+                    save.assert_called_once()
                 batch.capacity(self.inv)
-                self.assertEqual([i.name for i in batch.viable],["good"])
-                batch.viable[0].result.finish(0)
+                good, limited = batch.viable
+                self.assertTrue(good.images[FIRST]["archived"])
+                self.assertFalse(limited.images[FIRST]["archived"])
+                self.assertEqual(limited.images[FIRST]["limitation"], "capacity" if failure=="staging" else failure)
+                if failure=="staging":
+                    continue
+                (work.path/"stack.tar.gz").write_bytes(PAYLOAD)
+                batch.publish(work,dict(ARCHIVE,uncompressed_size=11),self.inv,self.deploy,"cold")
                 self.assertEqual(batch.close(),3)
+                self.assertEqual((good.result.result, limited.result.result),(0,3))
+                self.assertTrue(limited.result.data["data_preserved"])
+                self.assertEqual(limited.result.data["image_coverage"], "incomplete")
 
     def test_independent_capacity(self):
         from test_manifests import FIRST
@@ -203,12 +309,13 @@ class Publication(Temp):
                 batch.targets.reverse()
             with patch.object(batch.stage,"inspect",return_value=dict(batch.stage.before,available=500<<20)):
                 batch.capacity(SimpleNamespace(estimate=100<<20),True)
-            self.assertEqual([i.name for i in batch.viable],["good"])
+            self.assertEqual({i.name for i in batch.viable},{"good","second"})
+            self.assertTrue(next(i.result.data["warnings"] for i in batch.viable if i.name=="second"))
 
     def test_lost_stack_directory(self):
         batch = self.plan()
         with batch.stage.use() as work:
-            batch.deliver_images(work)
+            batch.deliver_images(work, 1024)
             (self.root/"stacks/app").touch()
             self.assertRaises(repository.Refusal,batch.capacity,self.inv)
         self.assertEqual(batch.close(),5)

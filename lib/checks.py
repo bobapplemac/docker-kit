@@ -15,7 +15,7 @@ import sys
 
 # Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
 # changes need no update. This detects mismatches, it does not authenticate code.
-REQUIREMENTS = "4450ffc6a2a4ba777965c951f68518e8e90c6a61edba23f0228ff638e60de4e4"
+REQUIREMENTS = "1e53df0be6ba2896e007ab1ff413717f261220ff07e894117574735630b557cf"
 PREFIX = "com.docker.compose."
 OPERATIONS = ("backup", "restore", "monitor")
 
@@ -115,16 +115,70 @@ def replicas(spec):
     return spec.get("scale", spec.get("deploy", {}).get("replicas", 1))
 
 
+def backup_identifiers(preferences):
+    if {"*", "volumes", "configs", "secrets", "image", "name"} & preferences.private_fields:
+        return "Do not use secret variables as project, image or storage identifiers."
+    return ""
+
+
+def consistent_state(state):
+    pid = state.get("Pid")
+    if type(pid) is not int or any(state.get(k) for k in ("Paused", "Restarting", "Dead")):
+        return False
+    if state["Status"] == "running":
+        return state.get("Running") is True and pid > 1 and bool(state.get("StartedAt"))
+    return state["Status"] in ("created", "exited") and state.get("Running") is False and pid == 0
+
+
+def restart_order(members):
+    """Only existing running container IDs can supply a namespace during recovery."""
+    from graphlib import CycleError, TopologicalSorter
+    from receiver import Refusal, require
+    dependencies = {}
+    for row in members:
+        state = row["State"]
+        if state["Status"] != "running":
+            continue
+        ident, host = row["Id"], row["HostConfig"]
+        if not (re.fullmatch("[0-9a-f]{64}", ident) and host["AutoRemove"] is False and row["Platform"] == "linux"):
+            raise ValueError
+        timeout = row["Config"].get("StopTimeout")
+        require(timeout is None or type(timeout) is int and 0 <= timeout <= 240,
+                "Cold backup requires a bounded stop grace period within the lifecycle timeout (0–240s).")
+        dependencies[ident] = {mode[10:] for mode in (host["NetworkMode"], host["PidMode"], host["IpcMode"])
+                               if mode.startswith("container:")}
+    require(all(owners <= dependencies.keys() for owners in dependencies.values()),
+            "Cold recovery needs every shared namespace owner running in this stack by full ID.")
+    order = TopologicalSorter(dependencies)
+    try:
+        order.prepare()
+    except CycleError:
+        raise Refusal("Resolve circular namespace ownership before cold backup.") from None
+    layers = []
+    while order.is_active():
+        layer = sorted(order.get_ready())
+        layers.append(layer)
+        order.done(*layer)
+    return dependencies, layers
+
+
+LIVE_GUIDANCE = "Reconcile live data first. A restart may switch storage."
+
+
 def inspect(model, project, root, inventory=None, *, catalog=None, networkless=False,
-            active_model=None, destination=None, phase=None, files=None, storage=None, preferences=None, layouts=None):
+            active_model=None, destination=None, phase=None, files=None, storage=None, preferences=None, layouts=None,
+            cold=None):
     """Use all-profile definitions and raw inspect records. Never run Docker here."""
     rules = requirements(catalog)
     root = Path(root)
     final = Path(destination) if destination else root
     rows = []
     completed = set()
+    layout = None
+    if cold is None:
+        cold = preferences is None or preferences.values.get("backup", {}).get("mode") != "hot"
 
-    def record(key, status, message="", service=None):
+    def record(key, status, message="", service=None, bind=None):
         rule = rules[key]
         if phase and phase not in rule["required_by"] and not (
                 (phase == "backup" and key in ("external-bind", "external-link")) or
@@ -135,6 +189,8 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
         rows.append(dict(rule=rule["rule"], check=key, stage=rule["stage"],
                          severity=rule["severity"], status=status, message=message, service=service,
                          required_by=sorted({p.split("-")[0] for p in rule["required_by"]})))
+        if bind:
+            rows[-1]["bind"] = bind
 
     def path_check(raw, kind, service):
         if not isinstance(raw, str) or not raw or "\0" in raw:
@@ -176,6 +232,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
             record("external-link", "fail", "Verify external storage and review its archive policy.", service)
 
     def definitions():
+        nonlocal layout
         if model.get("name") != project or not project:
             record("project", "fail", "Match the resolved project name to the installed stack.")
         services = model["services"]
@@ -253,6 +310,10 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
 
         if phase in (None, "backup"):
             import storage as archive_storage
+            if preferences is not None:
+                if reason := backup_identifiers(preferences):
+                    record("backup-identifiers", "fail", reason)
+                completed.add("backup-identifiers")
             try:
                 if preferences is None:
                     raise filesystem.Incomplete("Missing storage policy.")
@@ -277,20 +338,26 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                           "external-link", "shared-alias", "networkless"))
 
     def runtime():
+        import live_storage
+        from receiver import Refusal
         if not isinstance(inventory, list):
             raise ValueError
+        members = []
         for container in inventory:
             labels = container["Config"]["Labels"] or {}
             if labels.get(PREFIX + "project") != project:
                 if phase == "backup":
                     raise ValueError
                 continue
+            members.append(container)
             service = labels.get(PREFIX + "service")
             if container["State"]["Status"] not in ("running", "exited", "created"):
                 record("runtime-state", "fail", "Resolve the unsupported container state before backup.", service)
+            elif not consistent_state(container["State"]):
+                record("runtime-state", "unknown", "Verify the original process and container state.", service)
             if (container["State"]["Status"] == "running"
                     and (labels.get(PREFIX+"oneoff", "").lower() == "true" or container.get("HostConfig", {}).get("AutoRemove"))
-                    and (preferences is None or preferences.values.get("backup",{}).get("mode") != "hot")):
+                    and cold):
                 record("runtime-state", "fail", "Wait for transient or auto-remove containers before cold backup.", service)
             if not canonical(labels, final, files):
                 record("runtime-path", "fail", "Container deployment path differs from the canonical compose.yaml.", service)
@@ -326,7 +393,27 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                         record("runtime-extra", "fail", "A deployed bind has no matching declaration.", service)
                 elif mount["Type"] != "tmpfs":
                     record("runtime-type", "fail", "Container uses unsupported volume storage.", service)
-
+            try:
+                private = preferences is None or bool({"*", "volumes", "configs", "secrets"} & preferences.private_fields)
+                live_storage.verify(container, layout, private=private)
+            except live_storage.Mismatch as exc:
+                record("live-storage", "fail", str(exc), service, exc.bind)
+            except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError):
+                record("live-storage", "unknown",
+                       "Cannot verify live bind identity. Check host process access, mount targets and storage.", service)
+        if layout is not None and layout.live:
+            try:
+                layout.check()
+            except (OSError, ValueError):
+                record("live-storage", "unknown", "Host storage changed or became inaccessible during inspection.")
+        if cold:
+            try:
+                restart_order(members)
+            except Refusal as exc:
+                record("cold-restart", "fail", str(exc))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                record("cold-restart", "unknown", "Cannot establish original running state for cold recovery.")
+        completed.update(("live-storage", "cold-restart"))
         completed.update(("runtime-state", "runtime-service", "runtime-path", "runtime-type", "runtime-bind",
                           "runtime-extra", "runtime-location", "runtime-available"))
 
@@ -335,7 +422,12 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
             continue
         if evidence is not None and model is not None:
             try:
-                evaluate()
+                if stage == "runtime" or phase in (None, "backup"):
+                    from storage import deadline
+                    with deadline(30):
+                        evaluate()
+                else:
+                    evaluate()
             except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError):
                 # Incomplete observations can never produce a passing check.
                 pass

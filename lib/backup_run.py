@@ -14,7 +14,9 @@ import tempfile
 
 import checks
 import config
+import image_identity
 import images
+import live_storage
 import localfiles
 import native
 import receiver as fs
@@ -22,6 +24,7 @@ import runtime
 import settings
 import show
 from receiver import Refusal, require
+from storage import deadline
 
 MARKER = native.RESTORE_MARKER
 incomplete = native.incomplete
@@ -39,19 +42,6 @@ def handle(signum, _):
 def signals():
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, handle)
-
-
-@contextmanager
-def deadline(seconds):
-    def timeout(*_):
-        raise Refusal("Storage inspection timed out. Verify mount and device access.")
-    old = signal.signal(signal.SIGALRM, timeout)
-    try:
-        signal.alarm(seconds)
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
 
 
 def host():
@@ -127,8 +117,8 @@ class Stack:
         active, partial = native.render(self.base, command, [])
         require(not missing and not partial, "Resolve unset deployment variables before backing up.")
         native.expand_profiles(full, active, self.base, command)
-        require(not {"*", "volumes", "image", "name"} & self.state.private_fields,
-                "Do not use secret variables as project, image or storage identifiers.")
+        if reason := checks.backup_identifiers(self.state):
+            raise Refusal(reason)
         self.check()
         return full, active
 
@@ -175,26 +165,39 @@ def mounts(row):
 
 
 class Deployment:
-    def __init__(self, stack, warn):
+    def __init__(self, stack, warn, *, cold=None):
         self.stack = stack
         self.full, self.active = stack.models()
         self.project = stack.base.name
         self.rows = native.inventory(self.project)
         layouts = []
+        if cold is None:
+            cold = stack.policy["mode"] == "cold"
         facts = checks.inspect(self.full, self.project, stack.base, self.rows, phase="backup",
                                active_model=self.active, files=stack.files, preferences=stack.state,
-                               layouts=layouts)
+                               layouts=layouts, cold=cold)
         for row in facts:
             if row["status"] != "pass" and row["required_by"]:
-                warn(row["check"] + " · " + row["message"])
+                context = []
+                if row["check"] == "live-storage" and row["status"] == "fail":
+                    if bind := row.get("bind"):
+                        context.extend(["Host      " + bind["host"], "Target    " + bind["target"]])
+                    context.append(checks.LIVE_GUIDANCE)
+                label = "Live storage" if row["check"] == "live-storage" else row["check"]
+                warn(" · ".join(filter(None, [label, row["service"], row["message"]])), *context)
         require(checks.outcome(facts, {"backup"}) == "ready" and len(layouts) == 1,
-                "Mandatory backup evidence failed. Check docker-kit lint --for backup.")
+                "Mandatory backup evidence failed. No containers stopped.")
         self.layout = layouts[0]
         self.original = {row["Id"]:row for row in self.rows}
         self.running = [key for key, row in self.original.items() if row["State"]["Status"] == "running"]
+        if cold:
+            self.owners, self.layers = checks.restart_order(self.rows)
+            self.running = [ident for layer in self.layers for ident in layer]
         self.unsafe = self.recovered = False
         self.resumed = set()
-        report = runtime.evaluate(self.full, self.active, self.rows)
+        self.attempted = set()
+        local = image_identity.Lookup().collect(self.full, self.active, self.rows, stack.state.private_fields)
+        report = runtime.evaluate(self.full, self.active, self.rows, local)
         changes = report["changes"]
         if changes:
             warn("Configuration drift: " + ", ".join(changes) + ". Saving files and deployed image IDs.")
@@ -205,7 +208,7 @@ class Deployment:
         self.compose = dict(project=self.project, files=[f.name for f in stack.files],
                             profiles=profiles, drift=drift)
 
-    def guard(self, phase):
+    def guard(self, phase, stopped=()):
         """Check membership and storage last. Latch unavailable evidence across exception paths."""
         require(not self.unsafe, "Recovery blocked by a previous identity failure.")
         try:
@@ -216,20 +219,39 @@ class Deployment:
                 now = rows[ident]
                 current = states[ident] = now["State"]["Status"]
                 initial = before["State"]["Status"]
-                require(current == initial or initial == "running" and current == "exited",
+                require(checks.consistent_state(now["State"]) and
+                        (current == initial or ident in self.attempted and current == "exited"),
                         "Unexpected container state change.")
                 require(mounts(now) == mounts(before) and all(now.get(key) == before.get(key)
                         for key in ("Image", "Config", "Name", "HostConfig")),
                         "Original container configuration changed.")
-                if phase != "after" and ident not in self.resumed:
-                    require(now["State"].get("StartedAt") == before["State"].get("StartedAt"),
+                if ident not in self.resumed:
+                    require(now["State"].get("StartedAt") == before["State"].get("StartedAt") and
+                            (current != "running" or now["State"]["Pid"] == before["State"]["Pid"]),
                             "Container restarted outside this backup. Recheck the deployment.")
-                if phase == "before":
-                    require(current == initial and now["NetworkSettings"]["Networks"] == before["NetworkSettings"]["Networks"],
+                if phase in ("before", "after"):
+                    require(current == ("exited" if ident in stopped else initial) and
+                            (ident in stopped or now["NetworkSettings"]["Networks"] == before["NetworkSettings"]["Networks"]),
                             "Deployment changed during preflight.")
             with deadline(30):
                 self.stack.check()
                 self.layout.check()
+                if phase in ("before", "after"):
+                    for row in rows.values():
+                        live_storage.verify(row, self.layout, private=True)
+                    if self.layout.live:
+                        # Looking through several namespaces takes time. Check that
+                        # the first task and the full set still match at the end.
+                        latest = {r["Id"]:r for r in native.inventory(self.project, defaults=False)}
+                        require(latest.keys() == rows.keys() and all(
+                            checks.consistent_state(item["State"]) and mounts(item) == mounts(rows[key])
+                            and all(item.get(k) == rows[key].get(k) for k in ("Image", "Config", "Name", "HostConfig"))
+                            and item["NetworkSettings"]["Networks"] == rows[key]["NetworkSettings"]["Networks"]
+                            and all(item["State"].get(k) == rows[key]["State"].get(k)
+                                    for k in ("Pid", "StartedAt", "Status"))
+                            for key, item in latest.items()), "Deployment changed during live storage inspection.")
+                    self.stack.check()
+                    self.layout.check()
         except Exception:
             self.unsafe = True
             raise
@@ -249,6 +271,8 @@ class Deployment:
                 for ident in stopped:
                     states = self.guard("resume")
                     if states[ident] == "exited":
+                        require(all(states[i] == "running" for i in self.owners[ident]),
+                                "Required namespace owner is not running.")
                         action("start", [ident])
                         self.resumed.add(ident)
                 states = self.guard("resume")
@@ -265,15 +289,22 @@ class Deployment:
 
     @contextmanager
     def capture(self, hot):
+        if not hot and self.running:
+            print(f"Checking {len(self.running)} running container{'s' if len(self.running)!=1 else ''} before downtime.",
+                  flush=True)
         self.guard("before")
         if hot or not self.running:
             yield
             self.guard("after" if hot else "cold")
             return
         try:
-            print(f"Stopping {len(self.running)} running container{'s' if len(self.running)!=1 else ''} by ID.", flush=True)
-            with lifecycle():
-                action("stop", self.running)
+            # The CLI can stop several IDs in parallel. Stop consumers first.
+            for layer in reversed(self.layers):
+                if self.attempted:
+                    self.guard("before", self.attempted)
+                with lifecycle():
+                    self.attempted.update(layer)
+                    action("stop", layer)
             self.guard("cold")
             yield
             self.guard("cold")

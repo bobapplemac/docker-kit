@@ -20,7 +20,9 @@ Use explicit enrollment, cold by default, with persistent whole-stack hot opt-in
 
 ## F · Runtime evidence
 
-Expand inspection and drift coverage for active and manually deployed profiles. Protect local builds, storage and cleanup candidates. Keep missing evidence distinct from observed deviations and retain immediate reporting in manual lint.
+F shipped in r22. Compare locally available and deployed image identities, including rebuilt images, without pulling or building. Report deployment considerations separately from drift. Keep native dry-run for controlled experiments only. Preserve independent profile, replica, health, port and namespace evidence. Revalidate cleanup inputs at the point of use.
+
+Require live bind agreement for cold and hot backups. Preserve exact original container recovery and protect mandatory stack capacity. Always attempt exact image preservation, report incomplete coverage separately and retain the last complete deployment. Validate remote storage on each intended installation. No persistent drift baseline or deployment wrapper is required.
 
 ## G · Engine and network lifecycle
 

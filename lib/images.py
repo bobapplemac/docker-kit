@@ -11,7 +11,9 @@ import json
 import re
 import tarfile
 import tempfile
+import zlib
 
+import image_identity
 import manifests as meta
 import native
 import receiver as fs
@@ -32,8 +34,9 @@ def platform(info):
 
 
 def details(info):
-    system = platform(info)
-    require(meta.PLATFORM.fullmatch(system), "Cannot verify image platform.")
+    system = image_identity.platform(info)
+    require(system and meta.number(info.get("Size")) and meta.text(info.get("Created")),
+            "Cannot verify image metadata.")
     digests = sorted({value for value in info.get("RepoDigests") or ()
                       if meta.REFERENCE.fullmatch(value) and "@sha256:" in value})
     return dict(repository_digests=digests, platform=system, created=info["Created"], image_size=info["Size"])
@@ -43,13 +46,27 @@ def inspect(refs):
     values = sorted(set(refs))
     if not values:
         return {}
-    require(all(meta.REFERENCE.fullmatch(v) for v in values), "Invalid image reference.")
-    raw = native.run(["image", "inspect", *values], network=True)[0]
-    try:
-        rows = json.loads(raw)
-        return {row["Id"]:details(row) for row in rows if meta.IMAGE_ID.fullmatch(row["Id"])}
-    except (ValueError, TypeError, KeyError):
-        raise Refusal("Cannot establish local image identity and platform.") from None
+    require(all(meta.IMAGE_ID.fullmatch(v) for v in values), "Invalid image ID.")
+    rows = [dict(Image=ident) for ident in values]
+    native.attach_images(rows)
+    result = local_details(rows)
+    for row in rows:
+        ident = row["Image"]
+        if ident in result and image_identity.media(row.get("ImageInfo") or {}) in image_identity.INDEXES:
+            result[ident]["index"] = True
+    return result
+
+
+def local_details(rows):
+    facts = {}
+    for row in rows:
+        info = row.get("ImageInfo")
+        if info and info.get("Id") == row["Image"]:
+            try:
+                facts[row["Image"]] = details(info)
+            except (ValueError, TypeError, KeyError):
+                continue
+    return facts
 
 
 def observe(model, containers, *, now=None):
@@ -57,21 +74,45 @@ def observe(model, containers, *, now=None):
     services = {key:dict(image=spec.get("image"), build="build" in spec, replicas=[])
                 for key, spec in model["services"].items()}
     identities = set()
-    for row in regular(containers):
+    children = {}
+    members = regular(containers)
+    for row in members:
         labels = row["Config"]["Labels"]
         service = labels[PREFIX+"service"]
-        ident = row["Image"]
-        require(service in services and meta.IMAGE_ID.fullmatch(ident), "Unknown service or invalid deployed image ID.")
-        identities.add(ident)
+        ident = row.get("Image")
+        require(service in services, "Unknown deployed service.")
         number = labels.get(PREFIX+"container-number") or ""
-        services[service]["replicas"].append(dict(number=int(number) if number.isdecimal() else None,
-            name=row["Name"].lstrip("/"), image=row["Config"]["Image"], image_id=ident,
+        ref = row["Config"].get("Image")
+        replica = dict(number=int(number) if number.isdecimal() and len(number) <= 18 else None,
+            name=row["Name"].lstrip("/"), image=ref if image_identity.key(ref) else None,
             state=row["State"]["Status"], exit_code=row["State"].get("ExitCode"), source="container",
-            observed=now))
-    facts = inspect(identities)
-    require(identities == facts.keys(), "Cannot verify every deployed image locally. No images were pulled.")
-    images = {ident:dict(data, archived=True) for ident, data in facts.items()}
-    require(meta.deployment(services, images), "Unrecognized deployment identity or image reference.")
+            observed=now)
+        if not isinstance(ident, str) or not meta.IMAGE_ID.fullmatch(ident):
+            services[service].setdefault("unidentified", []).append(replica)
+            continue
+        identities.add(ident)
+        services[service]["replicas"].append(dict(replica, image_id=ident))
+        if "ImageManifestDescriptor" in row or image_identity.media(row.get("ImageInfo") or {}) in image_identity.INDEXES:
+            descriptor = image_identity.child(row.get("ImageManifestDescriptor"))
+            children.setdefault(ident, set()).add(descriptor)
+    if all("ImageInfo" in row for row in members):
+        facts = local_details(members)
+    else:
+        try:
+            facts = inspect(identities)
+        except (OSError, ValueError, native.Failure):
+            facts = {}
+    images = {}
+    for ident in sorted(identities):
+        data = facts.get(ident, {})
+        if choices := children.get(ident):
+            child = next(iter(choices))
+            if len(choices) > 1 or not child or data and data["platform"] != child[1]:
+                data = dict(platform_uncertain=True)
+            else:
+                data = dict(data or dict(platform=child[1], repository_digests=[]), selected_manifest=child[0])
+        images[ident] = data
+    require(meta.deployment(services, images, observation=True), "Unrecognized deployment identity or image reference.")
     return dict(services=services, images=images, observed=now)
 
 
@@ -83,7 +124,7 @@ def history(base, catalogs):
     """Only original observations count. Never turn a filesystem-only run into a new observation."""
     try:
         last = repo.local(last_path(base))
-        if last and last["path"] == str(base) and meta.deployment(last["services"], last["images"]):
+        if last and last["path"] == str(base) and meta.deployment(last["services"], last["images"], observation=True):
             meta.parse(last["observed"])
             if meta.confirmed(last):
                 return last, "monitor"
@@ -98,7 +139,7 @@ def history(base, catalogs):
 
 def collect(base, model, rows, catalogs, warn):
     result = observe(model, rows)
-    current = bool(result["images"])
+    current = bool(result["images"]) or meta.unidentified(result)
     if not current:
         warn("No deployed containers. Backing up the stack files without current image evidence.")
         previous, source = history(base, catalogs)
@@ -120,7 +161,14 @@ def collect(base, model, rows, catalogs, warn):
     return result["services"], result["images"], current
 
 
-def inspect_archive(source, ident, system):
+def inspect_archive(source, ident, system, selected=None, *, require_single=False):
+    try:
+        return inspect_oci(source, ident, system, selected, require_single)
+    except (zlib.error, tarfile.TarError, EOFError, RecursionError, OverflowError):
+        raise Refusal("Unreadable compressed image archive.") from None
+
+
+def inspect_oci(source, ident, system, selected, require_single):
     """Check the native containerd index or classic config identity before allowing Docker load."""
     require(meta.IMAGE_ID.fullmatch(ident), "Invalid image ID.")
     reader = archive.HashReader(source)
@@ -188,9 +236,12 @@ def inspect_archive(source, ident, system):
             record = descriptors[linked(item)]
             if "manifests" in record:
                 return any(matches(child, depth+1) for child in record["manifests"])
-            return (linked(record["config"]) == manifest["Config"] and
+            return ((not selected or item["digest"] == selected)
+                    and linked(record["config"]) == manifest["Config"] and
                     [linked(layer) for layer in record["layers"]] == manifest["Layers"])
 
+        if require_single and target == ident:
+            require("manifests" not in descriptors[expected], "Unknown deployed child of an image index.")
         require((target == ident or manifest["Config"] == expected)
                 and configs[manifest["Config"]] == system and matches(descriptor),
                 "Image identity, OCI descriptor or platform mismatch.")
@@ -201,17 +252,21 @@ def inspect_archive(source, ident, system):
     return reader.result()
 
 
-def export(work, ident, facts, compression):
+def export(work, ident, facts, compression, budget):
     require(meta.IMAGE_ID.fullmatch(ident), "Expected an immutable image ID.")
     path = work.path/"image.tar.gz"
     work.check()
     with tempfile.TemporaryDirectory(dir="/tmp") as home:
-        archive.compress([*DOCKER, "image", "save", ident], path, compression,
+        archive.compress([*DOCKER, "image", "save", ident], path, compression, budget=budget,
                          env=dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home))
     work.check()
     with path.open("rb") as src:
-        data = inspect_archive(src, ident, facts["platform"])
-    record = meta.image_record(ident, data, {k:facts[k] for k in
-                                           ("image_size", "repository_digests", "platform", "created")})
+        data = inspect_archive(src, ident, facts["platform"], facts.get("selected_manifest"))
+    record = meta.image_record(ident, data, image_fields(facts))
     meta.validate(record, meta.library(ident))
     return path, record
+
+
+def image_fields(data):
+    return {k:data[k] for k in ("created", "image_size", "platform", "repository_digests", "selected_manifest")
+            if k in data}

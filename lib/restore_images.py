@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 
 from backup_status import table, warn
+from image_identity import tag_name
+import image_identity
 import images
 import manifests as meta
 import native
@@ -39,22 +41,6 @@ def identity(tag):
     return row["Id"] if row else None
 
 
-def tag_name(ref):
-    """Compare familiar names, implicit latest and Docker Hub aliases together."""
-    if not ref or "@" in ref or meta.IMAGE_ID.fullmatch(ref) or re.fullmatch(r"[0-9a-f]{64}", ref):
-        return None
-    if ":" not in ref.rsplit("/", 1)[-1]:
-        ref += ":latest"
-    prefix, sep, _ = ref.partition("/")
-    if not sep or "." not in prefix and ":" not in prefix and prefix != "localhost":
-        ref = "docker.io/"+ref
-    if ref.startswith("index.docker.io/"):
-        ref = ref[6:]
-    if ref.startswith("docker.io/") and ref.count("/") == 1:
-        ref = "docker.io/library/"+ref[10:]
-    return ref
-
-
 def engine(args, source=subprocess.DEVNULL):
     with tempfile.TemporaryDirectory(dir="/tmp") as home:
         proc = subprocess.run([*images.DOCKER, "image", *args], cwd="/", stdin=source, timeout=7200,
@@ -78,8 +64,14 @@ class Recovery:
         self.blockers = []
         self.verified = set()
         self.verbose = getattr(args, "verbose", False)
+        for detail in meta.coverage_limits(data):
+            warn(detail)
         if args.no_images:
             return
+        require(not meta.unidentified(data),
+                "Unidentified deployed image. Choose --no-images and reconcile the deployment manually.")
+        require(not any(i.get("limitation") == "platform" for i in data["images"].values()),
+                "Uncertain deployed platform. Choose --no-images and verify the intended platforms.")
 
         # Restore only unambiguous names observed on the original containers.
         # Never assign a historical name or infer a new name from a drifted recipe.
@@ -166,11 +158,13 @@ class Recovery:
                 print(f"    Registry {'fallback' if ident in self.paths else 'pull'} · {digest} · "
                       f"{self.data['images'][ident]['platform']}")
 
-    def library_pair(self, ident, system):
+    def library_pair(self, ident):
         base = self.library / ident[7:]
         row = repo.call(self.host, dict(op="read", path=str(base)+".json"))["data"]
         meta.validate(row, meta.library(ident))
-        require(not system or row["platform"] == system, "Library platform mismatch.")
+        item = self.data["images"][ident]
+        require(meta.agrees(item, row) and ("platform" in item or row.get("selected_manifest", ident) == ident),
+                "Unproven library platform or manifest.")
         path = Path(str(base)+".tar.gz")
         stamp = repo.call(self.host, dict(op="stat",path=str(path)))["stamp"]
         pair = meta.Pair(meta.library(ident), row, "", stamp)
@@ -181,19 +175,21 @@ class Recovery:
         system = item.get("platform")
         here = inspect(ident)
         if here:
-            require(here["Id"] == ident and (not system or images.platform(here) == system),
+            require(self.matches(ident, here),
                     "Local image identity or platform mismatch.")
             self.local.add(ident)
         # A later backup can supply a missing historical image at this destination.
         if item["archived"] or ident not in self.local:
             try:
-                self.paths[ident] = self.library_pair(ident, system)
+                self.paths[ident] = self.library_pair(ident)
             except (OSError, ValueError, tarfile.TarError, EOFError):
                 require(not (getattr(self.args,"verify",False) and item["archived"]),
                         "Required image archive unavailable for advance verification. Review the repository.")
                 if item["archived"]:
                     warn(f"{ident[7:19]} · library archive unavailable, inconsistent or damaged.")
-            if ident in self.paths and getattr(self.args,"verify",False):
+                else:
+                    warn(f"{ident[7:19]} · no usable optional library copy. Check for missing or damaged files.")
+            if ident in self.paths and (not system or getattr(self.args,"verify",False)):
                 self.archive(ident, load=False)
                 self.verified.add(ident)
         if not self.args.offline and system and ident not in self.local:
@@ -230,7 +226,12 @@ class Recovery:
                 check_digest(digest, pair.data["archive"])
                 staged.seek(0)
                 source = staged
-            check_digest(images.inspect_archive(source, ident, pair.data["platform"]), pair.data["archive"])
+            item = self.data["images"][ident]
+            require(meta.agrees(item, pair.data), "Image selection mismatch.")
+            selected = item.get("selected_manifest") or pair.data.get("selected_manifest")
+            digest = images.inspect_archive(source, ident, pair.data["platform"], selected,
+                                            require_single="platform" not in item)
+            check_digest(digest, pair.data["archive"])
             if load:
                 staged.seek(0)
                 self.changed.append("image "+ident)
@@ -240,10 +241,25 @@ class Recovery:
         for tag, before in self.before.items():
             require(identity(tag) == before, "A tag changed since preflight. Reinspect before continuing.")
 
+    def matches(self, ident, info):
+        item = self.data["images"][ident]
+        if not info or info["Id"] != ident or not image_identity.consistent_descriptor(info):
+            return False
+        if "platform" in item:
+            if images.platform(info) != item["platform"]:
+                return False
+        elif image_identity.media(info) in image_identity.INDEXES:
+            # A parent ID without the deployed platform cannot choose a child.
+            return False
+        digest = item.get("selected_manifest")
+        if not digest or digest == ident:
+            return True
+        actual = image_identity.Lookup().read(ident, item["platform"])
+        return (actual.get("Id") == digest and
+                image_identity.child(actual.get("Descriptor")) == (digest, item["platform"]))
+
     def exact(self, ident):
-        info = inspect(ident)
-        expected = self.data["images"][ident].get("platform")
-        return info and info["Id"] == ident and (not expected or images.platform(info) == expected)
+        return self.matches(ident, inspect(ident))
 
     def apply(self):
         if self.args.no_images:

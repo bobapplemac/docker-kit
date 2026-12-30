@@ -16,7 +16,6 @@ import backup_run as run
 import backup_status as status
 import config
 import distribution
-import images
 import native
 from receiver import Refusal, require
 import repository as repo
@@ -88,11 +87,7 @@ def capture(stack, args, result, batch):
     hot = mode == "hot"
     if hot:
         result.warn("Hot backup. Writers stay active. Application consistency is not guaranteed.")
-    deployment = run.Deployment(stack, result.warn)
-    if not hot:
-        running = [deployment.original[i] for i in deployment.running]
-        require(len(images.regular(running)) == len(running) and not any(r["HostConfig"].get("AutoRemove") for r in running),
-                "Wait for transient or auto-remove containers before cold backup.")
+    deployment = run.Deployment(stack, result.warn, cold=not hot)
     layout = deployment.layout
     for source in sorted(layout.excluded):
         result.warn(f"Direct external source {source!r} excluded. Verify its mount and separate coverage.")
@@ -115,7 +110,6 @@ def capture(stack, args, result, batch):
         print("Dry run only. No write probes, image exports or container changes.")
         return
     with batch.stage.use() as work:
-        batch.deliver_images(work)
         batch.capacity(initial)
         with deployment.capture(hot):
             inventory = initial
@@ -130,6 +124,7 @@ def capture(stack, args, result, batch):
             result.warn("Files changed during hot capture. Review application consistency.")
         stats = inventory.verify(work.path/"stack.tar.gz", limit, hot)
         result.data.update(uncompressed_size=stats["uncompressed_size"], size=stats["size"])
+        batch.deliver_images(work, stats["size"])
         batch.publish(work, stats, inventory, deployment, mode)
 
 
@@ -141,6 +136,10 @@ def one(stack, args):
         batch = distribution.Distribution(stack, args, attempt)
         capture(stack, args, attempt, batch)
         code = batch.close()
+        if not args.dry_run:
+            attempt.data["data_preserved"] = any(item.result.data.get("data_preserved") for item in batch.targets)
+            attempt.data["image_outcomes"] = {item.dest.label:item.result.data["image_coverage"]
+                                              for item in batch.targets if item.result.data.get("data_preserved")}
         return attempt.finish(code, "Check destination outcomes." if code else None)
     except BaseException as exc:
         code, why = status.error(exc)

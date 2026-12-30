@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"lib"))
 import config
 import checks
+import image_identity
 import projects as inspection
 import lint
 import native
@@ -162,7 +163,8 @@ class Selection(unittest.TestCase):
         item = {"Name": "/demo", "Config": {"Labels": {"com.docker.compose.service": "demo"},
                 "Image": "demo:ghp_0123456789abcdef"}, "State": {"Status": "running"},
                 "HostConfig": {"RestartPolicy": {"Name": "no"}, "NetworkMode": "none"}}
-        inspection.deployed(review, data, full, full, [item])
+        with patch.object(native, "run", side_effect=PermissionError):
+            inspection.deployed(review, data, full, full, [item])
         inspection.summarize(data, args)
         text = lint.terminal(review, data)
         self.assertIn("Expected   always", text)
@@ -172,6 +174,8 @@ class Selection(unittest.TestCase):
         self.assertEqual(data["runtime"]["differenceCount"], 2)
 
     def test_optional_health_waivers(self):
+        self.enterContext(patch.object(image_identity.Lookup, "read", return_value={
+            "Id":"sha256:"+"b"*64, "Os":"linux", "Architecture":"amd64"}))
         root = self.stack
         directory = root/"demo"
         directory.mkdir()
@@ -186,9 +190,11 @@ class Selection(unittest.TestCase):
         labels = {checks.PREFIX + k: v for k, v in {
             "service": "demo", "project": "demo", "container-number": "1",
             "project.working_dir": str(directory), "project.config_files": str(path)}.items()}
-        item = dict(Id="a"*64, Name="/demo-demo-1", State={"Status": "running"},
+        item = dict(Id="a"*64, Image="sha256:"+"b"*64, Name="/demo-demo-1", Platform="linux",
+                    State=dict(Status="running", Running=True, Pid=123, StartedAt="2026-12-30T00:00:00Z"),
                     Config=dict(Labels=labels, Image="nginx:1", Hostname="a"*12, Cmd=None, Entrypoint=None), ImageConfig={"Env": []},
-                    HostConfig=dict(NetworkMode="none", RestartPolicy={"Name": "no"}), Mounts=[])
+                    HostConfig=dict(NetworkMode="none", IpcMode="private", PidMode="", AutoRemove=False,
+                                    RestartPolicy={"Name": "no"}), Mounts=[])
         spec = {"image": "nginx:1", "network_mode": "none"}
         full = {"name": "demo", "services": {"demo": spec}}
 
@@ -228,7 +234,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(next(f["waiver"] for f in data["findings"] if f["check"] == "healthcheck")["origin"]["source"], "recipe")
         item["State"]["Health"] = {"Status": "unhealthy"}
         inspect(4, "Unhealthy !")
-        item["State"] = {"Status": "exited", "ExitCode": 2}
+        item["State"] = {"Status": "exited", "ExitCode": 2, "Pid": 0, "Running": False}
         failed, _ = inspect(4, "Failed !")
         self.assertEqual([(f["check"], f["disposition"]) for f in failed["findings"] if f["rule"] == "HEALTH-01"],
                          [("state", "active"), ("healthcheck", "waived")])
@@ -242,6 +248,8 @@ class Selection(unittest.TestCase):
         self.assertTrue(all(f["disposition"] == "active" for f in required["findings"]))
 
     def test_readiness_matrix(self):
+        self.enterContext(patch.object(image_identity.Lookup, "read", return_value={
+            "Id":"sha256:"+"b"*64, "Os":"linux", "Architecture":"amd64"}))
         root = self.stack
         directory = root/"demo"
         directory.mkdir()
@@ -254,9 +262,13 @@ class Selection(unittest.TestCase):
         labels = {checks.PREFIX + k: v for k, v in {
             "service": "demo", "project": "demo", "container-number": "1",
             "project.working_dir": str(directory), "project.config_files": str(path)}.items()}
-        item = dict(Id="a"*64, Name="/demo-demo-1", State={"Status": "running", "Health": {"Status": "healthy"}},
+        item = dict(Id="a"*64, Image="sha256:"+"b"*64, ImageInfo={"Id":"sha256:"+"b"*64},
+                    Name="/demo-demo-1", Platform="linux",
+                    State=dict(Status="running", Running=True, Pid=123, StartedAt="2026-12-30T00:00:00Z",
+                               Health={"Status": "healthy"}),
                     Config=dict(Labels=labels, Image="nginx:1", Hostname="a"*12, Cmd=["private"], Entrypoint=None),
-                    HostConfig=dict(NetworkMode="none", RestartPolicy={"Name": "no"}), Mounts=[])
+                    HostConfig=dict(NetworkMode="none", IpcMode="private", PidMode="", AutoRemove=False,
+                                    RestartPolicy={"Name": "no"}), Mounts=[])
         spec = {"image": "nginx:1", "network_mode": "none"}
         full = {"name": "demo", "services": {"demo": spec}}
 
@@ -297,6 +309,15 @@ class Selection(unittest.TestCase):
             self.assertIn("Backup  Restore" if width == "120" else "B R M", overview)
             self.assertEqual(report["exitCode"], 0)
             self.assertEqual(report["stacks"][0]["limitations"], data["limitations"])
+        replica = dict(item, Name="/demo-demo-2", Id="b"*64,
+                       Config=dict(item["Config"], Hostname="b"*12,
+                                   Labels={**labels, checks.PREFIX+"container-number": "2"}))
+        with patch.object(native, "inventory", return_value=[item, replica]), patch.object(
+                native, "resolve", return_value=(full, full, [], False)), patch.object(
+                checks, "host_profile", return_value="regular"):
+            report, overview = inspection.host_report(root, host_args, lint.source_report, lint.terminal, lint.identifier)
+        self.assertIn("Compose may remove extra replicas.", overview)
+        self.assertEqual(report["exitCode"], 0)
         args.strict = True
         run("ready_with_limitations")
         self.write(BASE.replace("nginx:1", "nginx"), path)
@@ -312,7 +333,8 @@ class Selection(unittest.TestCase):
         item["State"]["Status"] = "running"
         self.assertEqual(mixed["summary"]["warnings"], 2)
         del spec["restart"]
-        item["ImageConfig"] = {"Cmd": ["private"]}
+        item["Config"]["Healthcheck"] = {"Test": ["CMD", "true"]}
+        item["ImageConfig"] = {"Cmd": ["private"], "Healthcheck": item["Config"]["Healthcheck"]}
         self.write(BASE, path)
         self.assertIn("✓ No configuration drift", run("ready")[1])
         del item["Mounts"]
@@ -329,13 +351,71 @@ class Selection(unittest.TestCase):
             self.assertEqual(data["exitCode"], code)
             self.assertEqual(data["readiness"]["backup"], "blocked")
 
+    def test_duplicate_container_inventory(self):
+        with patch.object(native,"run",return_value=((b"a"*64+b"\n")*2,b"")) as call:
+            self.assertRaises(native.Failure, native.inventory)
+            call.assert_called_once()
+
     def test_partial_image_batch(self):
         rows = [{"Image": "sha256:"+letter*64} for letter in "ab"]
-        found = [{"Id": rows[0]["Image"], "Config": {"Cmd": ["default"]}}]
+        found = [{"Id": rows[0]["Image"], "Os":"linux", "Architecture":"amd64", "Config": {"Cmd": ["default"]}}]
         with patch.object(native, "run", return_value=(json.dumps(found).encode(), b"missing")):
             native.attach_images(rows)
         self.assertEqual(rows[0]["ImageConfig"]["Cmd"], ["default"])
         self.assertNotIn("ImageConfig", rows[1])
+
+    def test_input_change_at_publication(self):
+        import io
+        self.write(BASE + "    env_file: ./service.env\n")
+        for name in (".env", "service.env", "compose.yaml", "compose.override.yaml", "docker-compose.yml"):
+            with self.subTest(name=name):
+                path = self.stack/name
+                before = path.read_bytes() if path.exists() else None
+                def flip(*args, **kwargs):
+                    self.write("changed", path)
+                    return b"nginx:1\n", b""
+                out = io.BytesIO()
+                with patch.object(native, "run", side_effect=flip), patch.object(sys, "stdout", argparse.Namespace(buffer=out)):
+                    with self.assertRaises(native.Failure):
+                        native.operation("images", self.stack, self.stack)
+                self.assertEqual(out.getvalue(), b"")
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(before)
+
+    def test_cleanup_selection_after_engine_lookup(self):
+        import io
+        root = self.stack/"stacks"
+        base = root/"demo"
+        base.mkdir(parents=True, mode=0o700)
+        self.write(BASE,base/"compose.yaml")
+        self.write("IMAGE=old:1",base/".env")
+        with patch.object(native,"run",return_value=(b"old:1\n",b"")), patch.object(
+                sys,"stdout",argparse.Namespace(buffer=io.BytesIO())):
+            native.operation("images",base,self.stack)
+        native.recheck_images(root,self.stack)
+        self.assertNotIn("old:1",(self.stack/"inputs").read_text())
+        self.write("IMAGE=new:1",base/".env")
+        self.assertRaises(native.Failure,native.recheck_images,root,self.stack)
+        self.write("IMAGE=old:1",base/".env")
+        (root/".added").mkdir()
+        self.write(BASE,root/".added/compose.yaml")
+        self.assertRaises(native.Failure,native.recheck_images,root,self.stack)
+
+    def test_optional_profile_inputs(self):
+        active = {"name":"demo","services":{"app":{"image":"nginx:1"}}}
+        full = {"name":"demo","services":dict(active["services"], other=dict(profiles=["extra"], env_file=["inactive.env"]))}
+        args = argparse.Namespace(file=self.path, profile=[], env_file=None, project=None)
+        args.plain, args.strict, args.redact, args.format, args.verbose = True,False,True,"text",False
+        self.write(BASE+"    env_file: inactive.env\n")
+        review, _ = lint.source_report(args)
+        for cause in (native.Failure("inputs","Missing file.","unknown"), ValueError("private"), PermissionError()):
+            with patch.object(native, "render", side_effect=[(full,False),(active,False),cause]):
+                _, selected, notices, _ = native.resolve([review],args)
+            self.assertIs(selected,active)
+            self.assertEqual(notices[0][0],"profile-inputs")
+            self.assertNotIn("private",str(notices))
 
     def test_control_variables(self):
         for key in ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "COMPOSE_FILE",

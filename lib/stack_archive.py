@@ -287,7 +287,7 @@ def placeholder(empty, real):
     os.utime(empty, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-def compress(command, path, compression, *, stdin=subprocess.DEVNULL, hot=False, env=None):
+def compress(command, path, compression, *, stdin=subprocess.DEVNULL, hot=False, env=None, budget=None):
     """Stream one producer into pigz. No shell, inherited tar options or ignored pipe failures."""
     env = env or dict(PATH="/usr/bin:/bin", LC_ALL="C")
     threads = compression["threads"]
@@ -295,11 +295,16 @@ def compress(command, path, compression, *, stdin=subprocess.DEVNULL, hot=False,
         threads = max(1, len(os.sched_getaffinity(0))//2)
     pigz = ["/usr/bin/nice", "-n", str(compression["nice"]), "/usr/bin/pigz",
             "-n", "-"+str(compression["level"]), "-p", str(threads), "-c"]
+    if budget is not None:
+        # Bound the optional compressed file in the writer itself. Never set a
+        # process-wide limit on the backup supervisor or stack archive.
+        require(budget > 0, "No staging space for the image above the stack reserve.")
+        pigz = ["/usr/bin/prlimit", f"--fsize={budget}:{budget}", "--", *pigz]
     with path.open("xb") as out, tempfile.TemporaryFile(dir=path.parent) as errors:
         source = pack = None
         try:
             source = subprocess.Popen(command, cwd="/", env=env, stdin=stdin, stdout=subprocess.PIPE,
-                                      stderr=errors, start_new_session=True)
+                                      stderr=errors if budget is None else subprocess.DEVNULL, start_new_session=True)
             pack = subprocess.Popen(pigz, cwd="/", env=dict(PATH="/usr/bin:/bin", LC_ALL="C"),
                                     stdin=source.stdout, stdout=out,
                                     stderr=subprocess.DEVNULL, start_new_session=True)

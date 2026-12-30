@@ -55,21 +55,27 @@ def inspect_fd(fd, path):
 
 
 @contextmanager
-def opened(path):
+def pinned(path, *, root_fd=None):
     """Pin a path without opening devices, blocking on FIFOs or following links."""
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError("Expected an unambiguous absolute path.")
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    fd = os.dup(root_fd) if root_fd is not None else os.open("/", os.O_PATH | os.O_DIRECTORY)
     try:
         for part in path.parts[1:]:
             child = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        yield fd, inspect_fd(fd, path)
+        yield fd
     except NotADirectoryError:
         raise ValueError("Parent is not a real directory. Inspect links and path components.") from None
     finally:
         os.close(fd)
+
+
+@contextmanager
+def opened(path):
+    with pinned(path) as fd:
+        yield fd, inspect_fd(fd, path)
 
 
 def probe(path):

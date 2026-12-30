@@ -546,6 +546,30 @@
         "backup"
       ]
     },
+    "backup-identifiers": {
+      "rule": "CFG-05",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "live-storage": {
+      "rule": "STOR-04",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
+    "cold-restart": {
+      "rule": "LIFE-01",
+      "stage": "runtime",
+      "severity": "warning",
+      "required_by": [
+        "backup"
+      ]
+    },
     "runtime-state": {
       "rule": "LIFE-01",
       "stage": "runtime",
@@ -571,6 +595,7 @@
       "hostname",
       "container_name",
       "image",
+      "probe",
       "environment",
       "command",
       "entrypoint",
@@ -613,6 +638,7 @@
     "DRIFT-01/command": "compose.md#images-and-builds",
     "DRIFT-01/entrypoint": "compose.md#images-and-builds",
     "DRIFT-01/image": "compose.md#images-and-builds",
+    "DRIFT-01/probe": "compose.md#lifecycle-and-health",
     "DRIFT-01/environment": "compose.md#configuration-and-secrets",
     "DRIFT-01/network": "compose.md#networks-dns-and-ports",
     "DRIFT-01/ports": "compose.md#networks-dns-and-ports",

@@ -93,6 +93,20 @@ class Management(Temp):
         backup.main(["delete",self.manifest,"--yes"])
         self.assertIn("LAST KNOWN-GOOD",self.text.getvalue())
 
+    def test_replica_names_in_limited_point(self):
+        data = point("2026-02-02T00:00:00Z", ident=SECOND)
+        data["images"][SECOND] = dict(archived=False, limitation="unavailable")
+        replicas = data["services"]["app"]["replicas"]
+        replicas.append(dict(replicas[0], name="web-2", number=2))
+        publish(self.dest, self.base, data)
+        row = library.inventory(self.dest, ["main"], "app", False)["records"][0]
+        self.assertEqual(row["image_coverage"], "incomplete")
+        for verbose in (True, False):
+            text = library.details(row, verbose)
+            self.assertIn(" · web-2", text)
+            self.assertIn(" · web", text.replace(" · web-2",""))
+            self.assertIn("exact image unavailable", text)
+
     def test_forbidden(self):
         for address in (self.images, self.manifest.replace("app-","*-"),self.manifest+".bak",
                         "/tmp/other.json","untrusted:/etc/settings.json",self.manifest.replace("stacks/","../")):

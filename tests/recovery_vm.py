@@ -46,6 +46,12 @@ def trial(kind):
     if kind == "child-loss":
         nested.mkdir()
         cmd("mount","--bind",work/"other",nested)
+        # Newly mounted on the host only. Confirm preflight refusal, then
+        # deliberately attach it before testing loss *during* downtime.
+        with patch.object(backup_run, "action", side_effect=AssertionError("unexpected downtime")):
+            assert backup.main([str(base), "--max-size", "3M"]) == 5
+        assert set(archive.iterdir()) == before
+        cmd("docker", "restart", "-t", "1", ident)
 
     def disrupt(verb, ids):
         if verb == "start":

@@ -126,6 +126,42 @@ diff -u "$work/original" "$work/after-failure"
 rm -- "$broken/compose.yaml"
 rmdir -- "$broken"
 
+# Change .env *after* the last Compose resolution, during a real image
+# lookup. The first pass protects publication, the second protects removal.
+wrapper=/usr/local/bin/docker
+[[ ! -e $wrapper && ! -L $wrapper ]]
+cp -p "$stack/.env" "$work/environment"
+cat > "$work/docker" <<'SH'
+#!/bin/bash
+set -eu
+/usr/bin/docker "$@"
+if [[ ${!#} == cleanup-test:compose && $* == *'image inspect'* ]]; then
+    echo lookup >>"$TRIAL/count"
+    if [[ $(wc -l <"$TRIAL/count") == "$AT" ]]; then
+        sed -i 's/cleanup-test:compose/cleanup-test:unused/' "$INPUT"
+    fi
+fi
+SH
+chmod 700 "$work/docker"
+ln -s "$work/docker" "$wrapper"
+trap 'if [[ $(readlink "$wrapper") == "$work/docker" ]]; then unlink "$wrapper"; fi; rm -r -- "$work"' EXIT
+for at in 1 2; do
+    : >"$work/count"
+    mode=--dry-run
+    if (( at == 2 )); then mode=--yes; fi
+    if TRIAL=$work AT=$at INPUT=$stack/.env cleanup --images "$mode" --keep cleanup-test:rollback >"$work/changed" 2>&1; then
+        exit 1
+    fi
+    grep -F 'Could not confirm stable Compose inputs' "$work/changed"
+    if (( at == 1 )) && grep -q 'Image candidates' "$work/changed"; then exit 1; fi
+    cp -p "$work/environment" "$stack/.env"
+done
+unlink "$wrapper"
+trap 'rm -r -- "$work"' EXIT
+snapshot > "$work/after-race"
+diff -u "$work/original" "$work/after-race"
+echo 'PASS deployment inputs changed during lookup, no stale plan or removal'
+
 cleanup --yes --keep cleanup-test:rollback | tee "$work/cleanup"
 for image in "$running" "$stopped" "$compose_image" "$profile_image" "$builder_image" "$rollback" "$multi" "$digest_image"; do
     docker image inspect --format '{{.Id}}' "$image" | grep -Fx "$image"

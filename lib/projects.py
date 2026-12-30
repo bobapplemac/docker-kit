@@ -159,8 +159,14 @@ PREFIX = "com.docker.compose."
 
 
 def deployed(review, data, full, active, inventory):
+    import image_identity
     import runtime
-    result = runtime.evaluate(full, active, inventory)
+    local = None
+    if inventory is not None:
+        lookup = getattr(review.args, "image_lookup", None) or image_identity.Lookup()
+        private = review.preferences.private_fields if hasattr(review, "preferences") else ()
+        local = lookup.collect(full, active, inventory, private)
+    result = runtime.evaluate(full, active, inventory, local)
     if hasattr(review, "preferences") and review.args.redact:
         disclosure.protect_runtime(result, review.preferences.private_fields)
     material = [d for d in result["differences"] if d["material"]]
@@ -173,6 +179,13 @@ def deployed(review, data, full, active, inventory):
              result={"warning": "deviation", "info": "info", "error": "invalid"}[diff["severity"]])
         row = data["findings"][-1]
         row.update(expected=diff["expected"], observed=diff["observed"])
+        for key in ("imageReference", "facts", "localId", "deployedId"):
+            if key in diff:
+                row[key] = diff[key]
+        if diff["check"] == "image":
+            row["action"] = "Review local image selection before deployment. A changed ID alone cannot establish a newer version."
+        if diff["check"] == "probe":
+            row["action"] = "Check the intended probe and its dependencies before redeploying."
         if diff["material"] and diff["check"] in ("command", "entrypoint"):
             row["action"] = "Review image defaults and deployed arguments privately before backing up."
         if diff["check"] == "coverage":
@@ -186,7 +199,7 @@ def deployed(review, data, full, active, inventory):
     if inventory is None:
         return
     safety = [row for row in data["findings"] if row["result"] == "deviation" and
-              row["check"] in ("runtime-path", "runtime-service", "runtime-bind", "runtime-extra")]
+              row["check"] in ("runtime-path", "runtime-service", "runtime-bind", "runtime-extra", "live-storage")]
     result["changes"] = sorted(set(result["changes"]).union(row["check"] for row in safety))
     result["differenceCount"] = len(material) + len(safety)
     data["runtime"] = result
@@ -229,10 +242,15 @@ def runtime_text(data, verbose):
     lines = ["  " + status, "  " + change]
     if verbose:
         for service in runtime["services"]:
-            profile = "" if service["active"] else " (inactive profile)"
+            profile = "" if service["active"] else " (outside selection)" if data["coverage"]["native"] == "complete" else " (check selection)"
             counts = ", ".join(f"{service[k] if service[k] is not None else '?'} {k}"
                                for k in ("expected", "running", "stopped", "missing", "completed"))
             lines.append(f"    {service['service']}{profile} · {counts}")
+    advice = [r for r in runtime.get("considerations", ()) if verbose or r["compact"]]
+    if advice:
+        lines.extend(["", "  Deployment considerations"])
+        for row in advice:
+            lines.append(f"    {'!' if row['compact'] else '·'} {row['service']} · {row['message']}")
     return lines
 
 
@@ -320,6 +338,10 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
     facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless,
                            files=[r.args.file for r in reviews], preferences=reviews[0].preferences)
     data["readiness"] = checks.readiness(facts)
+    if any(code == "profile-inputs" for code, _ in notices):
+        coverage["native"] = "partial"
+        if data["readiness"]["backup"] == "ready":
+            data["readiness"]["backup"] = "unknown"
     if active is None:
         coverage["native"] = "partial"
     if active is None or any(code == "unset" for code, _ in notices):
@@ -332,7 +354,11 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
             continue
         # In a portable recipe absent deployment paths are ordinary. Preserve
         # raw evidence, but report boundary uncertainty only for an installation.
+        # Without a host layout a live match cannot be attempted. Keep the raw
+        # unknown, but do not obscure the confirmed blocker that caused it.
         if row["status"] == "unknown" and (row["check"] == "storage-policy"
+                or row["check"] == "live-storage" and any(
+                    r["check"] in ("nested-mount", "bind-available") and r["status"] == "fail" for r in facts)
                 or row["check"] == "nested-mount" and (not installed or any(
                     r["check"] == "bind-available" and r["status"] == "fail" for r in facts))):
             continue
@@ -342,6 +368,8 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
              result=result, required=row["required_by"],
              action="Recheck the affected prerequisite with fresh local evidence." if row["required_by"]
              else "Review the effective service definition before changing it.")
+        if row["check"] == "live-storage" and row["status"] == "fail":
+            data["findings"][-1].update(action=checks.LIVE_GUIDANCE, bind=row.get("bind"))
     deployed(reviews[0], data, full, active, selected)
     if selected is not None:
         incomplete = any(r["stage"] == "runtime" and r["status"] == "unknown" for r in facts)
@@ -500,6 +528,8 @@ def host_report(root, args, source_report, terminal, identifier):
     failure = False
     requested = args.stage not in ("source", "resolved") or args.operation == "backup"
     if requested:
+        import image_identity
+        args.image_lookup = image_identity.Lookup()
         try:
             inventory = native.inventory()
         except (native.Failure, OSError, ValueError, KeyError, TypeError):
@@ -566,6 +596,8 @@ def host_report(root, args, source_report, terminal, identifier):
                and row.get("disposition") != "waived" for row in data["findings"]):
             health += " !"
         drift = drift_text(data)
+        if any(r["check"] == "coverage" and r["severity"] == "warning" for r in data["findings"]):
+            drift += " !"
         warnings = sum(row.get("disposition") != "waived" and row["severity"] == "warning" and row["rule"] not in ("DRIFT-01", "HEALTH-01")
                        for row in data["findings"])
         status = ("Error" if data["summary"]["errors"] else
@@ -588,10 +620,13 @@ def host_report(root, args, source_report, terminal, identifier):
             for row in data["findings"]:
                 if row.get("blocks") and row["result"] == "deviation":
                     lines.append("    " + ", ".join(row["blocks"]) + " · " + row["message"])
+            for item in rt.get("considerations", ()):
+                if item["compact"]:
+                    lines.append(f"    ! {item['service']} · {item['message']}")
     if not expanded:
         lines += ["", "  B Backup · R Restore · M Monitoring"]
     lines += ["", "  ✓ Ready or clear   ! Limited   ✗ Blocked",
-              "  ? Unknown   - Not applicable", "  + Partial drift count   Health ! Warning",
+              "  ? Unknown   - Not applicable", "  + Partial drift count   Health or drift ! Warning",
               "", "  Run docker-kit lint <stack> for details."]
     accounted = {r["stack"] for r in reports if "runtime" in r}
     if ignored:

@@ -244,6 +244,38 @@ class Trees(Temp):
             self.assertTrue(plan.manual)
             self.assertFalse(plan.network)
 
+    def test_later_library_for_another_platform_child(self):
+        from test_manifests import ARCHIVE, FACTS
+        data = point()
+        item = data["images"][FIRST]
+        item.update(archived=False,limitation="capacity",selected_manifest=SECOND)
+        args = SimpleNamespace(offline=True,no_images=False,dry_run=True)
+        library = meta.image_record(FIRST,ARCHIVE,dict(FACTS,selected_manifest="sha256:"+"d"*64))
+        with patch.object(images,"inspect",return_value=None), patch.object(
+                images.repo,"call",return_value={"data":library,"stamp":[ARCHIVE["size"]]}):
+            with self.assertRaisesRegex(fs.Refusal,"Exact image unavailable"):
+                images.Recovery(data,"",self.base,args)
+
+    def test_unqualified_image_index(self):
+        from test_manifests import ARCHIVE, FACTS
+        data = point()
+        data["services"] = {"app": data["services"]["app"]}
+        data["images"][FIRST] = dict(archived=False, limitation="unavailable")
+        meta.validate(data)
+        args = SimpleNamespace(offline=True, no_images=False, dry_run=True)
+        for arch in ("amd64", "arm64"):
+            index = dict(Id=FIRST, Os="linux", Architecture=arch, Descriptor=dict(
+                mediaType="application/vnd.oci.image.index.v1+json", digest=FIRST))
+            with patch.object(images, "inspect", return_value=index):
+                self.assertRaisesRegex(fs.Refusal, "platform", images.Recovery, data, "", self.base, args)
+            library = meta.image_record(FIRST, ARCHIVE, dict(FACTS, platform="linux/"+arch, selected_manifest=SECOND))
+            with patch.object(images, "inspect", return_value=None), patch.object(
+                    images.repo, "call", return_value={"data":library, "stamp":[ARCHIVE["size"]]}):
+                self.assertRaisesRegex(fs.Refusal, "Exact image unavailable", images.Recovery, data, "", self.base, args)
+        # An exact classic config ID already identifies one immutable image.
+        with patch.object(images, "inspect", return_value=dict(Id=FIRST, Os="linux", Architecture="amd64")):
+            self.assertTrue(images.Recovery(data, "", self.base, args).exact(FIRST))
+
     def test_final_tag_race(self):
         data = point()
         args = SimpleNamespace(offline=True,no_images=False,dry_run=False,yes=True)

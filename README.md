@@ -37,7 +37,7 @@ Run the last command yourself once the checks pass. [Setup](docs/setup.md) saves
 | [docker-monitor](docs/monitor.md) | Check `sudo docker-monitor status` or review cached image updates with `sudo docker-monitor outdated`. |
 | [docker-cleanup](docs/cleanup.md) | Preview protected and reclaimable resources with `sudo docker-cleanup --dry-run`. |
 
-Check the latest local results with `sudo docker-backup status`. Browse points and shared images with [docker-backup list](docs/backup-restore.md#browse-and-manage-points). Protect backups like your credentials. Test a [full recovery](docs/backup-restore.md#restore-one-recovery-point) in parallel with your existing backups. Check [scope and retention](standards/backup.md) before [scheduling](docs/backup-restore.md#scheduling).
+Check the latest local results with `sudo docker-backup status`. Browse points and shared images with [docker-backup list](docs/backup-restore.md#browse-and-manage-points). Protect backups like your credentials. Test a [full recovery](docs/backup-restore.md#restore-one-recovery-point) in parallel with your existing backups. Check [scope and retention](standards/backup.md) before [scheduling](docs/backup-restore.md#scheduling). Check image coverage separately from archive integrity. Exit 3 can mean that the stack was preserved but exact offline image recovery is incomplete.
 
 ```text
 Docker Kit · Compose Linter

@@ -84,3 +84,4 @@ compose down -t 1
 umount "$stack/store"
 mv "$stack" "$work/checked"
 echo "PASS archive scope and lifecycle"
+python3 -IB tests/live_vm.py --disposable-vm

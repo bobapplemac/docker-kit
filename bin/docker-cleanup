@@ -124,6 +124,7 @@ protect_reference() {
 
 protect_stacks() {
     local stack compose_file rendered reference
+    : > "$scratch/inputs"
     [[ -d $stack_root && -r $stack_root && -x $stack_root ]] || die 'Could not read the configured stack root.'
     for stack in "$stack_root"/* "$stack_root"/.[!.]* "$stack_root"/..?*; do
         if [[ -e $stack/.docker-kit/restore-incomplete.json || -L $stack/.docker-kit/restore-incomplete.json ]]; then
@@ -165,6 +166,12 @@ protect_pending() {
     done
 }
 
+recheck_selection() {
+    protect_pending
+    timeout 35 /usr/bin/python3 -I -B "$lib/native.py" recheck-images "$stack_root" "$scratch" ||
+        die 'Could not confirm stable Compose inputs. Run cleanup again.'
+}
+
 discover_protected_images() {
     local containers container id reference
     protected=()
@@ -199,7 +206,7 @@ review_images() {
             local_docker image ls --filter dangling=true --no-trunc --quiet
     } | sort -u) ||
         die 'Could not list local images.'
-    printf 'Image candidates (sizes can include shared layers)\n'
+    local -a candidates=()
     while IFS= read -r image; do
         [[ -n $image ]] || continue
         image_id "$image" || die 'Docker returned an unexpected image ID.'
@@ -212,12 +219,20 @@ review_images() {
             printf '  Keep %s (multiple tags or digest references)\n' "$image"
             continue
         fi
+        candidates+=("$image")
+        reviewed_images[$image]=$record
+    done <<< "$listed"
+    # Image lookups may take time. Recheck actual inputs at the point of use.
+    if (( ${#candidates[@]} )); then recheck_selection; fi
+    printf 'Image candidates (sizes can include shared layers)\n'
+    for image in "${candidates[@]}"; do
+        [[ -z ${protected[$image]+yes} ]] || continue
+        record=${reviewed_images[$image]}
         refs=$(jq -r '(.tags + .digests) | join(", ")' <<< "$record")
         size=$(jq -r '.size' <<< "$record")
         printf '  %s  %s  %s\n' "$image" "${refs:-<untagged>}" "$(human_size "$size")"
         image_plan+=("$image")
-        reviewed_images[$image]=$record
-    done <<< "$listed"
+    done
     printf '  %d image(s) selected\n' "${#image_plan[@]}"
 }
 
@@ -301,6 +316,12 @@ for image in "${image_plan[@]}"; do
     fi
     if ! record=$(image_record "$image" 2>/dev/null) || [[ $record != "${reviewed_images[$image]}" ]]; then
         warn "Kept $image because it changed or disappeared after review."
+        failed=1
+        continue
+    fi
+    recheck_selection
+    if [[ -n ${protected[$image]+yes} ]]; then
+        warn "Kept $image for pending recovery."
         failed=1
         continue
     fi

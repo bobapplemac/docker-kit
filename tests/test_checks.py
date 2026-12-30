@@ -6,14 +6,17 @@
 """Private checks with real local files, no Docker or host settings."""
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import checks
+import live_storage
 import settings
 
 
@@ -34,7 +37,8 @@ class Inspection(unittest.TestCase):
             "service": "workshop-db", "project": "workshop", "project.working_dir": str(self.root),
             "project.config_files": str(self.root / "compose.yaml")}.items()}
         self.mount = {"Type": "bind", "Source": str(self.data), "Destination": "/app", "RW": True}
-        self.inventory = [{"State": {"Status": "running"}, "Config": {"Labels": self.labels}, "Mounts": [self.mount]}]
+        self.inventory = [{"State": dict(Status="exited", Running=False, Pid=0),
+                           "Config": {"Labels": self.labels}, "Mounts": [self.mount]}]
 
     def inspect(self, **options):
         return checks.inspect(self.model, "workshop", self.root, self.inventory,
@@ -111,7 +115,7 @@ class Inspection(unittest.TestCase):
     def test_state_and_config_mounts(self):
         self.inventory[0]["State"]["Status"] = "paused"
         self.failure("runtime-state", ("backup",))
-        self.inventory[0]["State"]["Status"] = "running"
+        self.inventory[0]["State"]["Status"] = "exited"
         self.model["configs"] = {"sample": {"file": str(self.data)}}
         self.spec["configs"] = [{"source": "sample", "target": "/config"}]
         mount = dict(Type="bind", Source="/etc", Destination="/config", RW=True)
@@ -147,6 +151,60 @@ class Inspection(unittest.TestCase):
             link["aliases"] = [name + ".docker.internal"]
             self.assertFalse(any(r["status"] == "fail" for r in self.inspect()))
         self.assertEqual(checks.qualified("workshop", "db"), "workshop-db")
+
+    def test_backup_identifiers(self):
+        state = settings.Settings()
+        state.private_fields.add("configs")
+        rows = checks.inspect(self.model, "workshop", self.root, self.inventory,
+                              active_model=self.model, preferences=state)
+        self.assertEqual(checks.readiness(rows), {"backup":"blocked", "restore":"ready", "monitor":"ready"})
+        self.assertIn("backup-identifiers", [r["check"] for r in rows if r["status"] == "fail"])
+
+    def test_unavailable_live_proof_and_restart(self):
+        row = self.inventory[0]
+        row.update(Id="a"*64, State=dict(Status="running", Running=True, Pid=123, StartedAt="one"),
+                   Platform="linux", HostConfig=dict(AutoRemove=False, NetworkMode="none", IpcMode="", PidMode=""))
+
+        def replace(_row, layout, **kwargs):
+            layout.live["first"] = ()
+            self.data.rename(self.root/"old")
+            self.data.mkdir()
+
+        def expire(*args, **kwargs):
+            signal.raise_signal(signal.SIGALRM)
+
+        for failure in (PermissionError, ProcessLookupError, KeyError, expire, replace):
+            with patch.object(live_storage, "verify", side_effect=failure):
+                for cold in (True, False):
+                    self.assertEqual(checks.readiness(self.inspect(cold=cold))["backup"], "unknown")
+        with patch.object(live_storage, "verify", side_effect=live_storage.Mismatch("File changed.")):
+            self.failure("live-storage", ("backup",))
+        with patch.object(live_storage, "verify"):
+            for key in ("PidMode", "NetworkMode", "IpcMode"):
+                row["HostConfig"][key] = "container:" + "b"*64
+                self.failure("cold-restart", ("backup",))
+                self.assertEqual(checks.readiness(self.inspect(cold=False))["backup"], "ready")
+                row["HostConfig"][key] = ""
+            for timeout in (-1, 241, False):
+                row["Config"]["StopTimeout"] = timeout
+                self.failure("cold-restart", ("backup",))
+            row["Config"]["StopTimeout"] = 10
+            row["State"]["Pid"] = 0
+            self.assertEqual(checks.readiness(self.inspect())["backup"], "unknown")
+
+    def test_namespace_owners(self):
+        a, b = "a"*64, "b"*64
+        def member(key, mode):
+            return dict(Id=key, State=dict(Status="running"), Config={}, Platform="linux",
+                        HostConfig=dict(AutoRemove=False, NetworkMode=mode, IpcMode="", PidMode=""))
+        rows = [member(a, "container:"+b), member(b, "none")]
+        self.assertEqual(checks.restart_order(rows), ({a:{b}, b:set()}, [[b], [a]]))
+        rows[1]["HostConfig"]["PidMode"] = "container:"+a
+        with self.assertRaisesRegex(ValueError, "circular"):
+            checks.restart_order(rows)
+        rows[1]["State"]["Status"] = "exited"
+        with self.assertRaisesRegex(ValueError, "namespace owner"):
+            checks.restart_order(rows)
         self.assertEqual(checks.qualified("workshop", "workshop"), "workshop")
         self.assertEqual(checks.qualified("workshop", "workshop2"), "workshop-workshop2")
 

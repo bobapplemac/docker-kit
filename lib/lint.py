@@ -48,7 +48,7 @@ def arguments():
     mode = parser.add_mutually_exclusive_group()
     for stage, explanation in (("source", "Only authored source. No Docker or .env"),
                                ("resolved", "Require Compose resolution of a trusted stack"),
-                               ("runtime", "Require resolved evidence and local Docker inventory")):
+                               ("runtime", "Inspect resolved inputs, containers and local images without pulling")):
         mode.add_argument("--" + stage, dest="stage", action="store_const", const=stage, help=explanation)
     parser.add_argument("--for", dest="operation", choices=("backup", "restore", "monitor"),
                         help="Require read-only operation prerequisites")
@@ -1072,10 +1072,28 @@ def terminal(review, data):
                 pos = loc["file"] + ":" + pos
             blocked = " [blocks " + ", ".join(row["blocks"]) + "]" if row.get("blocks") and row["result"] == "deviation" else ""
             subject = row["target"].get("service") if not loc else None
+            if not verbose and subject and row["target"].get("container") and any(
+                    s["service"] == subject and s["observed"] > 1 for s in data.get("runtime", {}).get("services", [])):
+                subject += " · " + row["target"]["container"]
             description = (subject + " · " if subject else "") + row["message"]
             evidence = []
             if row["rule"] in ("DRIFT-01", "HEALTH-01") and row["expected"] is not None:
                 evidence = ["      Expected   " + excerpt(row["expected"]), "      Observed   " + excerpt(row["observed"])]
+            if row["check"] == "image" and "facts" in row:
+                if "reference" not in row["facts"] and "identity" in row["facts"]:
+                    evidence = ["      Declared   " + excerpt(row["imageReference"] or "unknown")]
+                if row.get("localId") and row.get("deployedId"):
+                    left, right = [row[k].removeprefix("sha256:") for k in ("localId", "deployedId")]
+                    width = 64 if verbose or left != right and left[:12] == right[:12] else 12
+                    evidence.extend(["      Local      " + left[:width], "      Deployed   " + right[:width]])
+            elif row.get("imageReference") and row["check"] == "coverage":
+                evidence.append("      Declared   " + excerpt(row["imageReference"]))
+            if row["check"] == "live-storage" and row["result"] == "deviation":
+                if bind := row.get("bind"):
+                    evidence.extend(["      Host       " + excerpt(bind["host"]),
+                                     "      Target     " + excerpt(bind["target"])])
+                if not verbose:
+                    evidence.append("      " + row["action"])
             if not verbose:
                 coord = (line.rjust(lw) + ":" + col.ljust(cw)) if col else " " * (lw + cw + 1)
                 if loc and (row["domain"] == "settings" or len(data["scope"]["files"]) > 1):

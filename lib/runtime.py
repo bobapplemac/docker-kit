@@ -9,6 +9,8 @@ from decimal import Decimal
 import re
 import socket
 
+import image_identity as images
+
 PREFIX = "com.docker.compose."
 
 
@@ -47,20 +49,38 @@ def aggregate(states):
     return "degraded"
 
 
-def healthcheck(spec, members, required, task, report):
+def probe(spec, image):
     config = spec.get("healthcheck") or {}
-    disabled = config.get("disable") or config.get("test") == ["NONE"]
+    if config.get("disable"):
+        return ["NONE"]
+    test = config.get("test")
+    if test:
+        return [v.replace("$$", "$") for v in test]
+    if image is not None:
+        return (image.get("Healthcheck") or {}).get("Test") or ["NONE"]
+    return None
+
+
+def healthcheck(spec, members, desired, required, task, report):
     if task and not required:
         return
-    if disabled:
+    explicit = probe(spec, None)
+    missing = [c for c in members if
+               (c["Config"].get("Healthcheck") or {}).get("Test") in (None, [], ["NONE"])
+               and not (c["State"].get("Health") or {}).get("Status")]
+    if explicit == ["NONE"]:
         reason = "Health check explicitly disabled."
-    elif members:
-        if all((c["Config"].get("Healthcheck") or {}).get("Test") not in (None, [], ["NONE"])
-               or (c["State"].get("Health") or {}).get("Status") for c in members):
-            return
-        reason = "No effective health check on a deployed container."
-    elif config.get("test"):
+    elif (required or not missing) and desired and all(d == ["NONE"] for d in desired):
+        reason = "No effective health check in the selected definition and image."
+    elif explicit or members and not missing or not members and desired and all(desired):
         return
+    elif missing:
+        reason = "No effective health check on a deployed container."
+        if required and not all(d == ["NONE"] for d in desired):
+            # Deployment evidence alone cannot invalidate a changed desired image.
+            if not all(desired):
+                report("dependency-health", reason + " Verify the required image probe.", severity="warning")
+            return
     else:
         report("healthcheck", "Image health check unknown. Verify after deployment.", severity="info")
         return
@@ -86,8 +106,8 @@ def environment(spec, container, image, report):
     if spec.get("env_file") and not spec.get("_resolved_env"):
         report("coverage", "Inactive service environment file unresolved.", severity="info", comparison="environment")
         return
-    if image is None:
-        report("coverage", "Image defaults unavailable for additional variables.", severity="info", comparison="environment")
+    if "Env" not in image:
+        report("coverage", "Cannot compare image defaults for additional variables.", severity="info", comparison="environment")
         return
     defaults = parse(image.get("Env"))
     # A null pass-through without a resolved value may still inherit an image default.
@@ -102,14 +122,23 @@ def environment(spec, container, image, report):
             report("environment", f"Additional variable {identifier(key)}.", "absent or image default", "set")
 
 
-def networking(model, spec, container, report):
+def networking(model, spec, container, owners, report):
     host = container["HostConfig"]
     mode = spec.get("network_mode")
     if mode in ("host", "none", "bridge"):
         if mode != host.get("NetworkMode"):
             report("network", "Network mode differs.", mode, identifier(host.get("NetworkMode")))
     elif mode:
-        report("coverage", "Shared network namespace comparison unavailable.", severity="info", comparison="network-namespace")
+        shared = mode.removeprefix("service:")
+        candidates = owners.get(shared, []) if mode.startswith("service:") else []
+        owner = candidates[0].get("Id") if len(candidates) == 1 else ""
+        if not re.fullmatch("[a-f0-9]{64}", owner or "") or not host.get("NetworkMode"):
+            report("coverage", "Shared network namespace comparison unavailable.", severity="info", comparison="network-namespace")
+        elif host["NetworkMode"].startswith("container:") and not re.fullmatch("container:[0-9a-f]{64}", host["NetworkMode"]):
+            report("coverage", "Cannot identify the deployed namespace owner by full ID.", severity="info",
+                   comparison="network-namespace")
+        elif host["NetworkMode"] != "container:" + owner:
+            report("network", "Shared network namespace owner differs.", identifier(shared), "different owner or mode")
     else:
         actual = (container.get("NetworkSettings") or {}).get("Networks")
         networks = {model["networks"][key].get("name", key): link or {}
@@ -131,16 +160,19 @@ def networking(model, spec, container, report):
                             container.get("Id", "")[:12]}
                 for alias in sorted(deployed - aliases - implicit):
                     report("network", f"Additional alias on {identifier(key)}.", "absent", identifier(alias))
-    expected = []
+    expected, ranges = [], set()
     for port in spec.get("ports", []):
         published = str(port.get("published") or "")
+        endpoint = str(port["target"]) + "/" + port.get("protocol", "tcp"), port.get("host_ip") or ""
         if "-" in published:
-            report("coverage", "Dynamic port range comparison unavailable.", severity="info", comparison="ports")
-            return
-        expected.append((str(port["target"]) + "/" + port.get("protocol", "tcp"),
-                         port.get("host_ip") or "", published))
+            ranges.add(endpoint)
+        expected.append((*endpoint, published))
     observed = [(target, binding["HostIp"], binding["HostPort"])
                 for target, bindings in (host.get("PortBindings") or {}).items() for binding in bindings or []]
+    if ranges:
+        report("coverage", "Dynamic port range comparison unavailable.", severity="info", comparison="ports")
+        expected = [p for p in expected if p[:2] not in ranges]
+        observed = [p for p in observed if p[:2] not in ranges]
     if Counter(expected) != Counter(observed):
         def display(ports):
             return ", ".join(f"{ip or '*'}:{number or 'auto'} → {target}"
@@ -193,11 +225,11 @@ def execution(spec, container, image, report):
         elif value or (field == "entrypoint" and value is not None):
             expected = [v.replace("$$", "$") for v in value]
             source = "declared arguments" if expected else "explicitly empty"
-        elif image is not None:
+        elif key in image:
             expected = image.get(key) or []
             source = "image default" if value is None else "image default (empty command)"
         else:
-            report("coverage", f"Image default unavailable for {field}.", severity="info", comparison=field)
+            report("coverage", f"Cannot compare the image default for {field}.", severity="info", comparison=field)
             continue
         if field == "entrypoint" and expected == [""]:
             expected, source = [], "cleared entrypoint"
@@ -206,25 +238,102 @@ def execution(spec, container, image, report):
             report(field, f"Deployed {field} differs.", source, "different arguments" if observed else "empty")
 
 
-def compare(model, spec, container, report):
+def comparable(deployed, desired):
+    """An image refresh can invalidate one default without affecting the others."""
+    if deployed is None or desired is None:
+        return {}
+    return {key: deployed.get(key) for key in ("Cmd", "Entrypoint", "Env")
+            if (deployed.get(key) or []) == (desired.get(key) or [])}
+
+
+def compare_image(model, spec, container, local, report, advise):
     config = container["Config"]
-    host = container["HostConfig"]
     labels = config["Labels"]
+    project = model.get("name") or labels.get(PREFIX + "project")
+    ref = images.declared(project, labels[PREFIX + "service"], spec)
+    created = config.get("Image")
+    intended, original = images.key(ref), images.key(created)
+    changed_name = intended and original and intended != original
+    defaults = container.get("ImageConfig")
+    if intended and intended == original and ref != created:
+        advise("spelling", "Equivalent image spelling changed. Compose may still recreate this service.")
+    if local is None:
+        if changed_name:
+            report("image", "Image reference differs.", ref, created)
+            return {}, None
+        return comparable(defaults, defaults), defaults
+
+    requested = spec.get("platform") or ""
+    target = local.get((ref, requested), {})
+    deployed = container.get("Image")
+    available = target.get("id")
+    missing_id = not isinstance(deployed, str) or not images.IMAGE_ID.fullmatch(deployed)
+    if not intended or not original:
+        report("coverage", "Image reference or generated name uncertain.", severity="info", comparison="image-reference")
+    if missing_id:
+        report("coverage", "Deployed image ID unavailable.", severity="info", comparison="deployed-image")
+    elif not container.get("ImageInfo") and defaults is None:
+        report("coverage", "Exact deployed image metadata unavailable. Offline recovery may be incomplete.",
+               severity="info", comparison="deployed-image")
+    if intended and not available:
+        missing = target.get("missing")
+        report("coverage", "Declared image unavailable locally. Cannot compare image identity." if missing else
+               "Could not establish local image identity.", severity="warning" if missing else "info",
+               comparison="local-image", imageReference=ref)
+        if missing and spec.get("pull_policy") == "never":
+            advise("pull", "Pulling is disabled. Deployment may need a local image or build first.")
+    if spec.get("pull_policy") == "always":
+        advise("pull", "Compose may pull a different image. Comparison uses local evidence only.")
+
+    system = target.get("platform")
+    running = images.child(container.get("ImageManifestDescriptor"))
+    selected = target.get("manifest")
+    same_platform = (system and (not requested or system == requested)
+                     and (not running or running[1] == system)
+                     and (not selected or running)
+                     and (not target.get("index") or running)
+                     and not (target.get("single") and available == deployed and running and running[0] != available)
+                     and ("ImageManifestDescriptor" not in container or running))
+    if available and not same_platform:
+        report("coverage", "Selected platform comparison unavailable.", severity="info", comparison="image-platform")
+        advise("platform", "Confirm the selected platform and its local availability before deploying.")
+    changed_id = available and not missing_id and deployed != available
+    child_diff = same_platform and selected and running and selected != running
+    if changed_name or changed_id or child_diff:
+        facts = []
+        if changed_name:
+            facts.append("reference")
+        if changed_id:
+            facts.append("identity")
+        if child_diff:
+            facts.append("manifest")
+        message = ("Image reference and local identity differ." if changed_name and changed_id else
+                   "Image reference differs." if changed_name else
+                   "Local image differs from deployed image." if changed_id else "Selected platform manifest differs.")
+        if changed_id and selected and running == selected:
+            message += " Selected platform manifest unchanged."
+        expected, observed = ((ref, created) if changed_name else
+                              (available, deployed) if changed_id else (selected[0], running[0]))
+        report("image", message, expected, observed, imageReference=ref, facts=facts,
+               localId=available, deployedId=None if missing_id else deployed)
+    # Never borrow creation defaults from a replacement image.
+    same = not missing_id and available == deployed and same_platform and not child_diff
+    desired = target.get("config") if same_platform and isinstance(target.get("config"), dict) else None
+    if same:
+        defaults = defaults if defaults is not None else desired
+        if desired is None:
+            desired = defaults
+    changed = changed_id or child_diff or changed_name and not same or (requested or available) and not same_platform
+    return comparable(defaults, desired if changed else defaults), desired
+
+
+def compare(model, spec, container, local, owners, report, advise):
+    host = container["HostConfig"]
+    labels = container["Config"]["Labels"]
     project = model.get("name") or labels.get(PREFIX + "project")
     service = labels[PREFIX + "service"]
     identity(spec, container, project, service, report)
-    image = container.get("ImageConfig")
-    reference_name = spec.get("image")
-    if not reference_name and project and "build" in spec:
-        reference_name = f"{project}-{service}"
-        if config.get("Image") == f"{project}_{service}":
-            reference_name = config["Image"]
-    if reference_name and reference_name != config.get("Image"):
-        def reference(value):
-            return value if re.fullmatch(r"[a-zA-Z0-9_./:-]{1,160}(@sha256:[a-f0-9]{64})?", value or "") else "<withheld>"
-        report("image", "Image reference differs.", reference(reference_name), reference(config.get("Image")))
-        # The deployed image cannot establish defaults for another reference.
-        image = None
+    image, desired = compare_image(model, spec, container, local, report, advise)
     execution(spec, container, image, report)
     policy = host["RestartPolicy"]
     actual = policy.get("Name") or "no"
@@ -253,27 +362,60 @@ def compare(model, spec, container, report):
         if int(expected) != actual and not (field == "pids_limit" and expected in (0, -1) and actual in (0, -1)):
             report("limits", f"{key} differs.", str(expected), str(actual))
     environment(spec, container, image, report)
-    networking(model, spec, container, report)
+    networking(model, spec, container, owners, report)
+    test = probe(spec, desired)
+    actual = (container["Config"].get("Healthcheck") or {}).get("Test") or ["NONE"]
+    if test and test != actual:
+        report("probe", "Deployed health check differs.", "disabled" if test == ["NONE"] else "configured probe",
+               "absent" if actual == ["NONE"] else "different probe")
+    return test
 
 
-def evaluate(full, active, inventory):
+def evaluate(full, active, inventory, local=None):
     """Inventory is project-filtered. None requests definition-only health evidence."""
     services = full["services"]
     selected = active["services"] if active is not None else {}
     dependencies = defaultdict(set)
-    for spec in services.values():
-        for name, dep in (spec.get("depends_on") or {}).items():
-            dependencies[name].add(dep.get("condition"))
     members = defaultdict(list)
+    probes = defaultdict(list)
+    advice = []
+    unavailable = set()
     observed = []
     differences = []
     summaries = []
     states = []
 
-    def report(check, message, expected=None, observed=None, severity=None, comparison=None):
+    def report(check, message, expected=None, observed=None, severity=None, comparison=None, **facts):
+        if comparison == "local-image":
+            if name in unavailable:
+                return
+            unavailable.add(name)
         differences.append(dict(check=check, message=message, service=identifier(name),
                                 expected=expected, observed=observed, material=severity is None,
-                                severity=severity or "warning", container=current, comparison=comparison))
+                                severity=severity or "warning", container=None if comparison == "local-image" else current,
+                                comparison=comparison, **facts))
+
+    def advise(check, message, compact=False):
+        row = dict(service=identifier(name), check=check, message=message, compact=compact)
+        if (active is not None and (name in selected or check == "profile")
+                and row not in advice):
+            advice.append(row)
+
+    for container in inventory or []:
+        labels = container["Config"].get("Labels") or {}
+        name = labels.get(PREFIX + "service")
+        if name in services and labels.get(PREFIX + "oneoff", "").lower() != "true":
+            members[name].append(container)
+
+    for consumer, definition in services.items():
+        spec = selected.get(consumer, definition)
+        for name, dep in (spec.get("depends_on") or {}).items():
+            condition = dep.get("condition")
+            if condition == "service_healthy" and (dep.get("required") is False or
+                    consumer not in members and (consumer not in selected or
+                    not spec.get("scale", (spec.get("deploy") or {}).get("replicas", 1)))):
+                continue
+            dependencies[name].add(condition)
 
     for container in inventory or []:
         labels = container["Config"].get("Labels") or {}
@@ -286,13 +428,12 @@ def evaluate(full, active, inventory):
         if oneoff or name not in services:
             report("coverage", "One-off or unmatched container excluded from comparison.", severity="info", comparison="inventory")
             continue
-        members[name].append(container)
         states.append(status)
         if status in ("unhealthy", "failed"):
             report("state", f"Container is {status}.", severity="warning")
         elif status == "unknown":
             report("coverage", "Container state unavailable.", severity="info", comparison="state")
-        compare(full, selected.get(name, services[name]), container, report)
+        probes[name].append(compare(full, selected.get(name, services[name]), container, local, members, report, advise))
 
     deployed = bool(members)
     for name, definition in services.items():
@@ -300,7 +441,13 @@ def evaluate(full, active, inventory):
         spec = selected.get(name, definition)
         task = "service_completed_successfully" in dependencies[name]
         group = members[name]
-        healthcheck(spec, group, "service_healthy" in dependencies[name], task, report)
+        if (not group and local is not None and name in selected and
+                spec.get("scale", (spec.get("deploy") or {}).get("replicas", 1))):
+            ref = images.declared(full.get("name"), name, spec)
+            info = local.get((ref, spec.get("platform") or ""), {})
+            if info.get("platform") and info.get("config") is not None:
+                probes[name].append(probe(spec, info["config"]))
+        healthcheck(spec, group, probes[name], "service_healthy" in dependencies[name], task, report)
         if inventory is None or (name not in selected and not group):
             continue
         deploy = spec.get("deploy") or {}
@@ -310,15 +457,41 @@ def evaluate(full, active, inventory):
             expected = None
             report("coverage", "Replica target unavailable.", severity="info", comparison="replicas")
         count = len(group)
+        if not count and expected and local is not None:
+            ref = images.declared(full.get("name"), name, spec)
+            info = local.get((ref, spec.get("platform") or ""), {})
+            if ref and not info.get("id"):
+                missing = info.get("missing")
+                report("coverage", "Declared image unavailable locally." if missing else
+                       "Could not establish local image availability.", severity="warning" if missing else "info",
+                       comparison="local-image", imageReference=ref if images.key(ref) else None)
+                if missing and spec.get("pull_policy") == "never":
+                    advise("pull", "Pulling is disabled. Deployment may need a local image or build first.")
+            elif spec.get("platform") and not info.get("platform"):
+                report("coverage", "Selected platform availability unknown.", severity="info", comparison="image-platform")
+                advise("platform", "Check local platform availability before deploying.")
         missing = max(0, expected - count) if expected is not None else None
-        if deployed and expected is not None and expected != count:
+        if name not in selected:
+            expected = missing = None
+            advise("profile", "Existing members are outside the selected profiles. Review them separately.")
+        elif deployed and expected is not None and expected != count:
             if not explicit and count > expected:
-                report("coverage", "Additional replicas may reflect a scale override.", str(expected), str(count),
+                report("coverage", "Additional replicas may reflect a scale override.",
                        severity="info", comparison="replicas")
+                expected = missing = None
             else:
                 report("replicas", "Replica count differs.", str(expected), str(count))
                 states.append("degraded")
+            if count > (expected if explicit else 1):
+                limit = f"declared count is {expected}" if explicit else "default is 1"
+                advise("reduction", f"{count} container{'s' if count != 1 else ''} present, {limit}. "
+                       "Compose may remove extra replicas.", True)
         totals = Counter(lifecycle(c["State"], task) for c in group)
+        if name in selected and expected != 0:
+            if totals["completed"]:
+                advise("completed", "A completed initialization task may run again.")
+            if totals["stopped"]:
+                advise("stopped", "Compose may start stopped containers.")
         summaries.append(dict(service=identifier(name), active=name in selected, expected=expected, observed=count,
                               running=sum(c["State"].get("Status") == "running" for c in group),
                               missing=missing, stopped=totals["stopped"], completed=totals["completed"],
@@ -326,4 +499,4 @@ def evaluate(full, active, inventory):
     return dict(containers=len(inventory or []), inventory=observed, services=summaries,
                 health=[aggregate(states) if states or not inventory else "unknown"],
                 changes=sorted({d["check"] for d in differences if d["material"]}), differences=differences,
-                partial=any(d["check"] == "coverage" for d in differences))
+                considerations=advice, partial=any(d["check"] == "coverage" for d in differences))

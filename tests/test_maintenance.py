@@ -133,6 +133,39 @@ class Maintenance(Temp):
         self.assertTrue(all(catalog.vacant(n) for n in (second, old, older)))
         self.assertNotIn("1 unreferenced",self.action("prune --gc"))
 
+    def test_retain_latest_evidence_and_complete_deployment(self):
+        good = self.put(1)
+        old = self.put(2, history=True)
+        limited = point(TIME.replace("01T","03T"), ident=SECOND)
+        limited["images"][SECOND].update(archived=False, limitation="unavailable")
+        recent = publish(self.dest,self.base,limited)
+        unknown = point(TIME.replace("01T","04T"))
+        unknown["images"].clear()
+        service = unknown["services"]["app"]
+        service["unidentified"] = [service["replicas"].pop()]
+        del service["unidentified"][0]["image_id"]
+        observed = publish(self.dest,self.base,unknown)
+        historical = self.put(5,history=True)
+        self.action("prune --gc")
+        catalog = meta.Catalog(self.dest)
+        self.assertTrue(catalog.vacant(old))
+        self.assertEqual(set(catalog.images),{FIRST})
+        self.assertEqual([p.name for p in catalog.stacks["app"]],[historical,observed,recent,good])
+        self.assertIn(SECOND,catalog.references())
+
+    def test_other_platform_is_not_damage(self):
+        import backup_monitor
+        limited = point()
+        limited["images"][FIRST].update(archived=False,platform="linux/arm64",limitation="platform")
+        publish(self.dest,self.base,limited)
+        catalog = meta.Catalog(self.dest)
+        summary = catalog.integrity(catalog.latest("app"))
+        self.assertEqual(summary["components"][1]["integrity"],"verified")
+        self.assertTrue(any("another platform" in s for s in summary["limitations"]))
+        signal = backup_monitor.snapshot(self.dest)["stacks"]["app"]
+        self.assertTrue(signal["image_incomplete"])
+        self.assertFalse(signal["damaged"])
+
     def test_scoped_chain_still_classifies_every_series(self):
         self.put()
         self.put(stack="missing")

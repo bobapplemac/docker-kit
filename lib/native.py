@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: 0BSD
 """Bounded calls to the local Docker CLI. Never forward native output directly."""
 import sys
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -72,7 +73,7 @@ def unavailable(message):
     raise Failure("inputs", message, "unknown")
 
 
-def run(args, *, cwd="/", network=False, variables=None):
+def run(args, *, cwd="/", network=False, variables=None, timeout=30, limit=8 << 20):
     """Keep stdout and stderr private. Bound wall time and both streams."""
     isolation = ["/usr/bin/unshare"]
     if os.geteuid() != 0:
@@ -89,14 +90,14 @@ def run(args, *, cwd="/", network=False, variables=None):
                               stderr=subprocess.PIPE) as proc:
             output = bytearray()
             errors = bytearray()
-            poll.register(proc.stdout, selectors.EVENT_READ, (output, 8 << 20))
+            poll.register(proc.stdout, selectors.EVENT_READ, (output, limit))
             poll.register(proc.stderr, selectors.EVENT_READ, (errors, 65536))
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + timeout
             try:
                 while poll.get_map():
                     if time.monotonic() >= deadline:
                         raise Failure("timeout", "Docker inspection timed out.")
-                    for key, _ in poll.select(0.5):
+                    for key, _ in poll.select(min(0.5, max(0, deadline-time.monotonic()))):
                         chunk = os.read(key.fd, 65536)
                         buf, limit = key.data
                         buf.extend(chunk)
@@ -114,7 +115,7 @@ def run(args, *, cwd="/", network=False, variables=None):
         # A missing image makes the whole batch exit 1, but the CLI still
         # returns JSON for found IDs. Only accept exact matches in attach_images.
         if network and args[:2] == ["image", "inspect"] and proc.returncode == 1:
-            return bytes(output), bytes(errors)
+            return bytes(output), bytes(errors) or b"Image inspection failed."
         if network:
             raise Failure("inventory", "Cannot inspect all containers on the local Docker socket.")
         if b"env file" in errors and b"required variable" not in errors and b"required value" not in errors:
@@ -131,7 +132,7 @@ def inventory(project=None, *, defaults=True):
     filters = ["--filter", "label=com.docker.compose.project=" + project] if project else []
     ids = run(["container", "ls", "--all", "--no-trunc", *filters, "--format", "{{.ID}}"],
               network=True)[0].splitlines()
-    if len(ids) > 4096 or any(not re.fullmatch(rb"[0-9a-f]{64}", i) for i in ids):
+    if len(ids) > 4096 or len(ids) != len(set(ids)) or any(not re.fullmatch(rb"[0-9a-f]{64}", i) for i in ids):
         raise Failure("inventory", "Unexpected or oversized local container inventory.")
     if not ids:
         return []
@@ -146,16 +147,30 @@ def inventory(project=None, *, defaults=True):
 
 def attach_images(rows):
     # Image defaults are supplemental evidence. Only local immutable IDs, never pull.
-    ids = sorted({r["Image"] for r in rows if re.fullmatch("sha256:[a-f0-9]{64}", r.get("Image", ""))})
+    import image_identity as identity
+    for row in rows:
+        row.pop("ImageConfig", None)
+        row["ImageInfo"] = None
+    ids = sorted({r["Image"] for r in rows if isinstance(r.get("Image"), str)
+                  and identity.IMAGE_ID.fullmatch(r["Image"])})
     if not ids:
         return
     try:
-        images = json.loads(run(["image", "inspect", *ids], network=True)[0])
-        configs = {i["Id"]: i["Config"] for i in images if isinstance(i, dict) and isinstance(i.get("Config"), dict)}
+        images = json.loads(run(["image", "inspect", *ids], network=True, timeout=5)[0])
+        if not isinstance(images, list):
+            return
+        by_id = {}
+        for info in images:
+            if isinstance(info, dict) and info.get("Id") in ids:
+                ident = info["Id"]
+                by_id[ident] = None if ident in by_id else info
         for row in rows:
-            if row.get("Image") in configs:
-                row["ImageConfig"] = configs[row["Image"]]
-    except (Failure, OSError, ValueError, TypeError, KeyError):
+            info = by_id.get(row.get("Image"))
+            if info and identity.compatible(row, info):
+                row["ImageInfo"] = info
+                if (config := identity.defaults(info)) is not None:
+                    row["ImageConfig"] = config
+    except (Failure, OSError, ValueError, TypeError, KeyError, RecursionError):
         return
 
 
@@ -320,6 +335,8 @@ def expand_profiles(full, active, base, command):
         resolved, missing = render(base, command, ["*"])
         if missing:
             unavailable("Review service environment files in optional profiles.")
+        if not full["services"].keys() <= resolved["services"].keys():
+            unavailable("Compose omitted an optional profile definition.")
         for name, spec in full["services"].items():
             if name not in active["services"] and spec.get("env_file"):
                 spec["environment"] = resolved["services"][name].get("environment", {})
@@ -331,15 +348,24 @@ def resolve(reviews, args):
     command, inputs, sources, env = prepare(reviews, args)
     full, missing = render(base, command, ["*"], definitions=True)
     verify_paths(full, inputs, base)
+    notices = []
     try:
         active, active_missing = render(base, command, args.profile) if args.profile or any(
             s.get("profiles") or s.get("env_file") for s in full["services"].values()) else (full, missing)
         missing = missing or active_missing
-        expand_profiles(full, active, base, command)
     except Failure as error:
         if error.result != "unknown":
             raise
         active = None  # Keep independent storage results. Monitor must fail closed.
+    if active is not None:
+        try:
+            expand_profiles(full, active, base, command)
+        except Failure as error:
+            # A second render for inactive service environments cannot erase
+            # the active render or waive the missing input checks.
+            notices.append(("profile-inputs", str(error)))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            notices.append(("profile-inputs", "Cannot inspect optional service environments. Check profile inputs."))
     # Only compare deployment-shaped shell settings in a second isolated render.
     # Other ambient inputs are reported as candidates, never copied into the process.
     source = "\n".join(sources)
@@ -350,7 +376,6 @@ def resolve(reviews, args):
                and k not in CONTROLS and not k.startswith(("LD_", "PYTHON", "BASH", "GIT_"))
                and not re.search("TOKEN|PASS|SECRET|KEY|AUTH", k)
                and re.fullmatch("[A-Za-z0-9_.,+-]{1,128}", os.environ[k])}
-    notices = []
     if allowed and active is not None:
         try:
             if render(base, command, args.profile, allowed)[0] != active:
@@ -366,8 +391,43 @@ def resolve(reviews, args):
     return full, active, notices, inputs[env] is not None
 
 
+def check_selection(base, files, digests):
+    if (base.resolve() != base or files != operational_files(base)
+            or not trusted(base, directory=True)):
+        unavailable("Compose selection changed during resolution.")
+    for path, expected in digests.items():
+        if (path.resolve() != path or
+                any(not trusted(base/d, directory=True) for d in path.relative_to(base).parents)):
+            unavailable("Compose input path changed during resolution.")
+        raw = read_local(path, optional=True)
+        if (hashlib.sha256(raw).hexdigest() if raw is not None else None) != expected:
+            unavailable("Compose inputs changed during resolution.")
+
+
+def recheck_images(root, work):
+    """Recheck all selections after Engine lookups, without rendering a second time."""
+    expected = set()
+    with (work/"inputs").open() as stream:
+        for line in stream:
+            name, sources, inputs = json.loads(line)
+            base = root/name
+            expected.add(base)
+            check_selection(base, [base/name for name in sources], {base/p:d for p,d in inputs.items()})
+    actual = set()
+    for base in root.iterdir():
+        if base.is_dir():
+            if incomplete(base):
+                unavailable("Restore in progress. Recheck cleanup eligibility.")
+            if conventional(base, ("compose.yaml",)):
+                actual.add(base)
+    if actual != expected:
+        unavailable("Stack selection changed. Run cleanup again.")
+
+
 def operation(action, base, work):
     """Use the same source and control checks, without running any standards rules."""
+    if action == "recheck-images":
+        return recheck_images(base, work)
     from argparse import Namespace
     import lint
     files = operational_files(base)
@@ -378,10 +438,16 @@ def operation(action, base, work):
         review.root = review.parse(review.raw.decode("utf-8-sig"))
         reviews.append(review)
     command, inputs, _, _ = prepare(reviews, Namespace(file=files[0], env_file=None))
+    digests = {p:hashlib.sha256(raw).hexdigest() if raw is not None else None for p,raw in inputs.items()}
+
     if action == "images":
         out, err = run(command + ["--profile", "*", "config", "--no-env-resolution", "--images"], cwd=base)
         if err or not out.strip():
             unavailable("Cannot protect every image. Check Compose warnings.")
+        check_selection(base, files, digests)
+        with (work/"inputs").open("a") as stream:
+            print(json.dumps([base.name, [p.name for p in files],
+                              {str(p.relative_to(base)):d for p,d in digests.items()}]), file=stream)
         sys.stdout.buffer.write(out)
         return
     if action != "monitor":
@@ -391,10 +457,9 @@ def operation(action, base, work):
     active, active_missing = render(base, command, [])
     if missing or active_missing:
         unavailable("Resolve unset deployment variables before proceeding.")
+    check_selection(base, files, digests)
     (work/"definitions.json").write_text(json.dumps(full))
     (work/"compose.json").write_text(json.dumps(active))
-    if files != operational_files(base) or any(read_local(path, True) != raw for path, raw in inputs.items()):
-        unavailable("Compose inputs changed during resolution.")
 
 
 if __name__ == "__main__":

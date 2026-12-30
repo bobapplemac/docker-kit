@@ -55,7 +55,7 @@ Related rules · ID-03, ID-04
 
 Specify an explicit tag or digest. A deliberate `:latest` counts. A registry port alone does not. Prefer a meaningful upstream version. Preserve image variants when updating. `postgres:${VERSION}` declares a tag position. A whole-image variable needs resolved evidence. Build-only services need no invented reference. Keep the Dockerfile and a small .dockerignore beside the build context. Centralize upstream version arguments when this simplifies updates. Do not put secrets in build arguments or layers.
 
-Check the image defaults before adding or removing `command` or `entrypoint`. An entrypoint override can suppress the image command. Removing it can restore both the executable and its arguments. An empty list and an omitted property need not have the same effect. Compare actual container behavior after a deliberate recreation.
+Check the image defaults before adding or removing `command` or `entrypoint`. An entrypoint override can suppress the image command. Removing it can restore both the executable and its arguments. An empty list and an omitted property need not have the same effect. Compare actual container behavior after a deliberate recreation. The saved reference, deployed immutable ID and locally available selection are distinct. Pulling or rebuilding locally can change the selected image without changing any running container. Compare immutable IDs and relevant platform manifests separately. A tag change can matter even when the IDs agree.
 
 Related rules · IMG-01
 
@@ -112,7 +112,7 @@ Related rules · NET-01, NET-02, NET-03, NET-04, NET-05, NET-06, NET-07, NET-08
 
 ## Storage and permissions
 
-Use stack-relative bind mounts for persistent infrastructure data. Backup and restore require supported storage. Compliant infrastructure MUST NOT use Docker named or anonymous volumes, including volumes implied by image VOLUME declarations. Check the actual mounts. Use tmpfs for disposable data. Create the correct file or directory before deployment and grant only the UID, GID and modes the image requires. Avoid blanket write permission and unnecessary root overrides.
+Use stack-relative bind mounts for persistent infrastructure data. Backup and restore require supported storage. Compliant infrastructure MUST NOT use Docker named or anonymous volumes, including volumes implied by image VOLUME declarations. Check the actual mounts. Use tmpfs for disposable data. Create the correct file or directory before deployment and grant only the UID, GID and modes the image requires. Avoid blanket write permission and unnecessary root overrides. An existing container can still use an earlier filesystem object after a host directory, mount, symlink or regular file is replaced. Reconcile live objects and required canaries before backup, including read-only binds and external data outside archive scope.
 
 Direct host resources such as `/etc/localtime` and required devices need deliberate review. Docker socket access is privileged even through a read-only mount.
 
@@ -150,7 +150,7 @@ Native [pre_start](https://docs.docker.com/reference/compose-file/services/#pre_
 
 ## Lifecycle and health
 
-Long-running services should have meaningful checks, including suitable inherited image checks. Prefer `restart: unless-stopped` for persistent workloads. A running process alone cannot establish application health. Choose a lightweight local probe that the image actually supplies. Prefer a real readiness endpoint or database utility over a command that always succeeds.
+Long-running services should have meaningful checks, including suitable inherited image checks. Prefer `restart: unless-stopped` for persistent workloads. A running process alone cannot establish application health. Choose a lightweight local probe that the image actually supplies. Prefer a real readiness endpoint or database utility over a command that always succeeds. Assess dependencies against the intended effective check. Keep actual runtime degradation visible independently. Review manual scaling, stopped members and completed initialization tasks before redeployment.
 
 ```yaml
 healthcheck:

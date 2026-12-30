@@ -23,7 +23,8 @@ def container(service="app", status="running", health="healthy", code=0):
     if health:
         state["Health"] = {"Status": health}
         config["Healthcheck"] = {"Test": ["CMD", "true"]}
-    return dict(Id="a"*64, Name="/demo-" + service + "-1", State=state, Config=config, ImageConfig={"Env": ["PATH=/bin"]},
+    return dict(Id="a"*64, Name="/demo-" + service + "-1", State=state, Config=config,
+                Image="sha256:"+"b"*64, ImageConfig={"Env": ["PATH=/bin"], "Healthcheck":config.get("Healthcheck")},
                 HostConfig={"RestartPolicy": {"Name": "no"}, "NetworkMode": "none"})
 
 
@@ -46,6 +47,9 @@ class Runtime(unittest.TestCase):
         extra = self.evaluate([self.live, container()])
         self.assertEqual(extra["changes"], [])
         self.assertTrue(extra["partial"])
+        uncertain = next(d for d in extra["differences"] if d["comparison"] == "replicas")
+        self.assertIsNone(uncertain["expected"])
+        self.assertIsNone(extra["services"][0]["expected"])
         self.app["deploy"] = {"replicas": 2}
         missing = self.evaluate([self.live])
         self.assertEqual(missing["health"], ["degraded"])
@@ -220,6 +224,51 @@ class Runtime(unittest.TestCase):
         self.assertFalse(self.evaluate([self.live])["changes"])
         aliases.append("extra.local")
         self.assertEqual(self.evaluate([self.live])["changes"], ["network"])
+
+    def test_health_is_not_a_desired_probe(self):
+        consumer = {"depends_on":{"app":{"condition":"service_healthy"}}}
+        self.full["services"]["client"] = consumer
+        member = container(health=None)
+        result = self.evaluate([member])
+        self.assertIn("dependency-health", [d["check"] for d in result["differences"]])
+        self.app.update(healthcheck={"test":["CMD","private"]})
+        result = self.evaluate([member])
+        self.assertNotIn("error", [d["severity"] for d in result["differences"]])
+        self.assertIn("probe", result["changes"])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertIn("probe", self.evaluate([self.live])["changes"])
+        del self.app["healthcheck"]
+        active = {"services":{"app":self.app}}
+        self.assertNotIn("error", [d["severity"] for d in self.evaluate([member], active)["differences"]])
+        consumer["depends_on"]["app"]["required"] = False
+        self.assertNotIn("error", [d["severity"] for d in self.evaluate([member])["differences"]])
+
+    def test_range_and_fixed_ports(self):
+        self.app["ports"] = [dict(target=53, protocol="udp", published="5000-5010"),
+                             dict(target=53, published="5553")]
+        bindings = self.live["HostConfig"]["PortBindings"] = {
+            "53/udp":[dict(HostIp="",HostPort="5001")], "53/tcp":[dict(HostIp="",HostPort="5553")]}
+        result = self.evaluate([self.live])
+        self.assertTrue(result["partial"])
+        self.assertFalse(result["changes"])
+        bindings["53/tcp"][0]["HostPort"] = "8853"
+        self.assertEqual(self.evaluate([self.live])["changes"], ["ports"])
+
+    def test_shared_namespace_evidence(self):
+        self.full["services"]["vpn"] = dict(self.app)
+        self.app["network_mode"] = "service:vpn"
+        owner = container("vpn")
+        owner["Id"] = "b"*64
+        owner["Config"]["Hostname"] = "b"*12
+        self.live["HostConfig"]["NetworkMode"] = "container:" + owner["Id"]
+        self.assertFalse(self.evaluate([self.live, owner])["differences"])
+        self.live["HostConfig"]["NetworkMode"] = "container:" + "c"*64
+        self.assertEqual(self.evaluate([owner,self.live])["changes"], ["network"])
+        self.assertTrue(self.evaluate([owner,owner,self.live])["partial"])
+        self.live["HostConfig"]["NetworkMode"] = "container:alias"
+        result = self.evaluate([owner,self.live])
+        self.assertTrue(result["partial"])
+        self.assertFalse(result["changes"])
 
 
 if __name__ == "__main__":

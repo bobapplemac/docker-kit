@@ -44,7 +44,7 @@ A full verification can clear narrower failed checks it covers. An age-limited p
 
 The monitor emits alerts on changes and notices on recovery. Push monitors continue to receive scheduled heartbeats. Repository evidence can be cached for ten minutes and is refreshed when applicable results change. Incomplete restoration markers, integrity failures, unreadable policy and unavailable repositories are actionable. Retaining an unmanaged point alone is informational. Monitoring does not rehash payloads. Inspect actual verification times in `docker-backup list -v`.
 
-Health can keep last-observed image IDs and original observation times for enrolled deployments. Absence does not erase them. Monitoring is optional for capture. It never establishes storage safety or permission to delete.
+Health can keep last-observed image IDs and original observation times for enrolled deployments. Absence does not erase them. Monitoring is optional for capture. It never establishes storage safety or permission to delete. A partial capture and incomplete image coverage on the latest deployed point remain actionable. A newer historical or files-only capture cannot establish recovery. Repository damage is assessed independently. No persistent configuration drift alert is added.
 
 ## Expected services
 

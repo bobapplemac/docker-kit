@@ -40,6 +40,8 @@ Use a local manifest or SSH-ALIAS:/absolute/path.json. Restore into a NEW
 directory. Choose --local to materialize included datasets inside it, or
 map them to new paths or verified empty dedicated mounts. No automatic start.
 --offline prevents registry pulls. --no-images skips Docker completely.
+Check image coverage separately from integrity. Reconcile missing images
+manually before deployment if you choose a files-only restore.
 --verify checks applicable archives before confirmation. --yes accepts the
 plan. Conflicting tags stay untouched. Where required, use exact image IDs
 in Compose and keep .original files. --allow-metadata-loss permits limited

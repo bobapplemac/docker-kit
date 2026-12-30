@@ -233,6 +233,24 @@ def prune(dest, catalog, scope, result, now):
         try:
             reasons = {}
             expired_pairs = expired(pairs, stack.policy["retention"], now, reasons=reasons)
+            # A later point can preserve every file but lack an image. Keep
+            # the last complete deployment, including its verification evidence.
+            covered = [p for p in pairs if meta.coverage(p.data) == "complete"
+                       and meta.parse(p.data["started"]) <= now]
+            safeguards = [next(iter(covered), None),
+                          next((p for p in covered if catalog.integrity(p)["integrity"] == "verified"), None),
+                          next((p for p in covered if (v := catalog.integrity(p))["integrity"] == "verified"
+                                and not v["limitations"]), None)]
+            for survivor in safeguards:
+                if survivor and survivor in expired_pairs:
+                    expired_pairs.remove(survivor)
+                    reasons[survivor.name] = "preserve last complete image coverage"
+            # A historical-only capture cannot clear an incomplete observation.
+            latest = next((p for p in pairs if meta.confirmed(p.data) or meta.unidentified(p.data)), None)
+            if latest in expired_pairs:
+                expired_pairs.remove(latest)
+                reasons[latest.name] = "latest deployed image evidence"
+                safeguards.append(latest)
             rows.append((name, len(pairs)-len(expired_pairs), len(expired_pairs),
                          size(sum(p.stamp[-1] for p in expired_pairs))))
             if scope.verbose:
@@ -240,13 +258,12 @@ def prune(dest, catalog, scope, result, now):
                 for pair in pairs:
                     verb = "Expire" if pair.name in expired_names else "Keep"
                     details.append(f"    {verb:<6} {pair.name} · {reasons[pair.name]}")
-            # Pin a surviving successful point and the last confirmed deployment.
-            # The receiver checks both plus their archived images immediately before unlink.
+            # The receiver checks survivors and their images immediately before unlink.
             proofs = {}
             if expired_pairs:
                 expiring = {p.name for p in expired_pairs}
                 keep = [p for p in pairs if p.name not in expiring]
-                for survivor in (keep[0], next((p for p in keep if meta.confirmed(p.data)), None)):
+                for survivor in (keep[0], next((p for p in keep if meta.confirmed(p.data)), None), *safeguards):
                     if survivor:
                         proofs[survivor.name] = survivor.proof()
                         for ident, image in survivor.data["images"].items():
@@ -381,6 +398,15 @@ def verify(dest, catalog, scope, result, age, now, *, selected_pair=None):
     else:
         pairs = [pair for group in selected(catalog, scope.only).values() for pair in group]
     refs = {ident for pair in pairs if pair.data["schema"] == meta.STACK for ident in pair.data["images"]}
+    limited = [pair for pair in pairs if pair.data["schema"] == meta.STACK
+               and meta.coverage(pair.data) == "incomplete"]
+    if limited:
+        result.data["image_incomplete"] = len(limited)
+        result.warn(f"{status.count(len(limited),'recovery point')} with incomplete image coverage. Checking available archives.")
+        if scope.verbose or selected_pair:
+            for point in limited:
+                for issue in meta.coverage_limits(point.data):
+                    print(f"    {point.name} · {issue}")
     if not selected_pair or selected_pair.data["schema"] == meta.STACK:
         pairs.extend(pair for ident, pair in sorted(catalog.images.items())
                      if ident in refs or not (scope.only or selected_pair))

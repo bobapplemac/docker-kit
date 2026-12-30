@@ -501,6 +501,7 @@ def runtime_preview(docs, args):
     if args.no_runtime or args.env_file or args.override or not Path("/var/run/docker.sock").exists():
         return
     import checks
+    import image_identity
     import runtime
     base = Path(args.file).parent
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", base.name):
@@ -510,7 +511,8 @@ def runtime_preview(docs, args):
         if base.parent != host_root() or native.operational_files(base) != [Path(d.args.file) for d in docs]:
             return
         rows = native.inventory(base.name)
-        if not any(r["State"]["Status"] == "running" for r in rows):
+        if not any(r["State"]["Status"] == "running" and
+                   labels(r).get(checks.PREFIX+"oneoff", "").lower() != "true" for r in rows):
             return
         if not all(checks.canonical(labels(r), base, [d.args.file for d in docs]) for r in rows):
             return
@@ -520,13 +522,20 @@ def runtime_preview(docs, args):
             return
         if any(native.read_local(p, optional=True) != raw for p, raw in inputs.items()):
             return
-        report = runtime.evaluate(model, model, rows)
-        disclosure.protect_runtime(report, disclosure.properties(docs, args.secrets))
-        changes = [d for d in report["differences"] if d["material"]]
+        regular = [r for r in rows if labels(r).get(checks.PREFIX+"oneoff", "").lower() != "true"
+                   and labels(r).get(checks.PREFIX+"service") in model["services"]]
+        running = {r["Name"].lstrip("/") for r in regular if r["State"]["Status"] == "running"}
+        if not running:
+            return
+        private = disclosure.properties(docs, args.secrets) if args.redact else {"*"}
+        local = image_identity.Lookup().collect(model, model, regular, private)
+        report = runtime.evaluate(model, model, regular, local)
+        changes = [d for d in report["differences"] if d["material"] and d["container"] in running]
+        disclosure.protect_runtime(report, private)
         if changes:
             count = len(changes)
             services = len({d["service"] for d in changes})
-            kinds = ", ".join(report["changes"])
+            kinds = ", ".join(sorted({d["check"] for d in changes}))
             print("⚠ Running deployment differs from saved configuration.", file=sys.stderr)
             print(f"  {count} difference{'s' if count != 1 else ''} across {services} "
                   f"service{'s' if services != 1 else ''} ({kinds}).", file=sys.stderr)

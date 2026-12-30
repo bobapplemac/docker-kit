@@ -4,14 +4,35 @@
 # Description: Identify significant archive boundaries and required startup storage.
 # SPDX-License-Identifier: 0BSD
 """Resolve storage from current observations. Never use a setup result or lint waiver."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import signal
 import stat
 
 import filesystem
 import receiver as fs
 import repository
 from receiver import Refusal, require
+
+
+@contextmanager
+def deadline(seconds):
+    """Stop the entire observation, even when a single file error is recoverable."""
+    class Expired(Exception):
+        pass
+
+    def timeout(*_):
+        raise Expired
+    old = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(seconds)
+        yield
+    except Expired:
+        raise Refusal("Storage inspection timed out. Verify mount and device access.") from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def clean(text):
@@ -189,6 +210,7 @@ class Layout:
         self.consumed = {p.resolve(strict=True) for p in self.protected} | set(self.roots.values())
         self.protected = [physical(p, self.table) for p in sorted(self.consumed)]
         self.unsafe = False
+        self.live = {}
         self.proof = self.evidence(self.table)
         for point in self.proof[1].values():
             if point[0] not in self.consumed:

@@ -39,6 +39,7 @@ def point(when=TIME, stack="app", ident=FIRST, protected=False, history=False):
         data = images.observe(MODEL, [container(ident)] if ident else [], now=when)
     if history:
         data["services"]["app"]["replicas"][0].update(source="manifest", observed=TIME)
+    data["images"] = {key:dict(value, archived=True) for key,value in data["images"].items()}
     result = meta.stack_record(Path("/opt")/stack, when, 120, dict(ARCHIVE,uncompressed_size=112),
                                dict(project=stack, files=["compose.yaml"], profiles=[], drift=None),
                                {}, [], data["services"], data["images"], mode="cold", protected=protected)
@@ -61,7 +62,7 @@ def layer(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def bundle(*, tags=None, alias=False, mismatch=False):
+def bundle(*, tags=None, alias=False, mismatch=False, index=False):
     config = b'{"os":"linux","architecture":"amd64"}'
     ident = "sha256:"+layer(config)
     path = "blobs/sha256/"+ident[7:]
@@ -69,11 +70,17 @@ def bundle(*, tags=None, alias=False, mismatch=False):
     oci = json.dumps(dict(schemaVersion=2, layers=[], config=dict(
         digest="sha256:"+layer(other), size=len(other)))).encode()
     descriptor = dict(digest="sha256:"+layer(oci), size=len(oci))
+    extra = {}
+    if index:
+        parent = json.dumps(dict(schemaVersion=2, manifests=[descriptor])).encode()
+        ident = "sha256:"+layer(parent)
+        extra["blobs/sha256/"+layer(parent)] = parent
+        descriptor = dict(digest=ident, size=len(parent))
     if alias:
         descriptor["annotations"] = {"org.opencontainers.image.ref.name":"moved"}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as archive:
-        for name, raw in {path:config, "blobs/sha256/"+layer(other):other,
+        for name, raw in {**extra, path:config, "blobs/sha256/"+layer(other):other,
                           "blobs/sha256/"+layer(oci):oci, "manifest.json":json.dumps([dict(Config=path, Layers=[], RepoTags=tags)]).encode(),
                           "index.json":json.dumps(dict(manifests=[descriptor])).encode()}.items():
             member = tarfile.TarInfo(name)
@@ -90,6 +97,11 @@ class Manifests(Temp):
         for stream, image_id in [bundle(tags=["moved"]), bundle(alias=True), bundle(mismatch=True), (bundle()[0], SECOND)]:
             self.assertRaises(fs.Refusal, images.inspect_archive, stream, image_id, "linux/amd64")
         self.assertRaises(fs.Refusal, images.inspect_archive, bundle()[0], ident, "linux/arm64")
+        images.inspect_archive(bundle()[0], ident, "linux/amd64", require_single=True)
+        stream, parent = bundle(index=True)
+        images.inspect_archive(stream, parent, "linux/amd64")
+        with self.assertRaisesRegex(fs.Refusal, "Unknown deployed child"):
+            images.inspect_archive(bundle(index=True)[0], parent, "linux/amd64", require_single=True)
 
     def test_v1(self):
         record = point()
@@ -115,7 +127,14 @@ class Manifests(Temp):
         self.assertEqual([r["state"] for r in data["services"]["app"]["replicas"]], ["running","exited"])
         self.assertEqual(data["services"]["disabled"]["replicas"], [])
         self.assertTrue(data["services"]["build"]["build"])
-        self.assertRaises(fs.Refusal, images.observe, MODEL, [container("wrong")])
+        limited = images.observe(MODEL, [container("wrong")])
+        self.assertTrue(meta.unidentified(limited))
+        self.assertEqual(meta.coverage(limited), "incomplete")
+        self.assertNotIn("wrong", json.dumps(limited))
+        index = dict(Id=FIRST, Os="linux", Architecture="amd64", Size=10, Created=TIME,
+                     Descriptor=dict(mediaType="application/vnd.oci.image.index.v1+json", digest=FIRST))
+        data = images.observe(MODEL, [dict(container(), ImageInfo=index)])
+        self.assertTrue(data["images"][FIRST]["platform_uncertain"])
 
     def test_history(self):
         self.init()

@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class Reports(Temp):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch.object(repo, "SYSTEM", "ajmapp01"))
         self.init()
         self.enterContext(patch.object(status.schedule,"CRON",self.base/"schedule"))
         defaults = copy.deepcopy(policy.DEFAULTS)
@@ -62,6 +63,22 @@ class Reports(Temp):
             status.display(data,verbose)
         self.assertEqual(before,data)
         return out.getvalue()
+
+    def test_heading_count_groups(self):
+        for hostname in ("dkit21", "ajmapp01", "ocisvc01", "p1l-prc-auth01", "dockerhost01", "a"*63):
+            for width in (0, 20, 46, 130):
+                with self.subTest(host=hostname,width=width), patch.object(repo,"SYSTEM",hostname), (
+                        patch.object(status.sys.stdout,"isatty",return_value=bool(width))), (
+                        patch.object(status.shutil,"get_terminal_size",return_value=os.terminal_size((width,24)))):
+                    for stacks, targets, first, second in (
+                            (1,1,"1 enrolled stack","1 destination"), (5,2,"5 enrolled stacks","2 destinations")):
+                        header = status.heading(stacks, targets)
+                        self.assertIn(first, header)
+                        self.assertIn(second, header)
+                        if width:
+                            self.assertTrue(all(len(line) <= width for line in header.splitlines()))
+                        if width in (0,130):
+                            self.assertEqual(header, f"  {hostname} · {first} · {second}")
 
     def test_multiple_results_and_warnings(self):
         other = repo.Repository({"ssh":"example","path":"/vault"})

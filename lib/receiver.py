@@ -62,17 +62,23 @@ def mount_id(fd):
     raise Refusal("Cannot verify mount ID.")
 
 
-def mounts():
+def mounts(pathname="/proc/self/mountinfo"):
+    """Read a complete, bounded mount table. Mount IDs belong to this view only."""
     table = {}
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as info:
-        for line in info:
-            fields = line.split()
-            i = fields.index("-")
-            def path(text):
-                return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
-            # Cover source, mount root, propagation and flags without disclosing mount options.
-            table[int(fields[0])] = dict(root=path(fields[3]), point=path(fields[4]),
-                                         fs=fields[i+1], signature=hashlib.sha256(os.fsencode(line)).hexdigest())
+    with open(pathname, "rb") as info:
+        raw = info.read((4 << 20) + 1)
+    require(len(raw) <= 4 << 20 and raw.endswith(b"\n") and raw.count(b"\n") <= 16384,
+            "Missing or oversized mount table.")
+    def path(text):
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), text)
+    for line in raw.splitlines(keepends=True):
+        fields = os.fsdecode(line).split(" ")
+        i = fields.index("-", 6)
+        mid = int(fields[0])
+        require(mid not in table and len(fields) >= i + 4, "Invalid mount record.")
+        # Cover source, mount root, propagation and flags without disclosing mount options.
+        table[mid] = dict(root=path(fields[3]), point=path(fields[4]),
+                          fs=fields[i+1], signature=hashlib.sha256(line).hexdigest())
     return table
 
 
@@ -428,7 +434,11 @@ def stack_version(rows):
 
 
 def fingerprint(data):
-    return hashlib.sha256(encode({k:v for k,v in data.items() if k != "verification"})).hexdigest()
+    stable = {k:v for k,v in data.items() if k != "verification"}
+    if "image_id" in data:
+        # Permit a newer successful verification but detect interrupted proofs.
+        stable["verification"] = (data.get("verification") or {}).get("result")
+    return hashlib.sha256(encode(stable)).hexdigest()
 
 
 def pairs(root, proofs):
@@ -523,7 +533,10 @@ def execute(request, src=None, dest=None):
             pairs(root, request.get("proofs", {}))
             for part in ("images", "stacks"):
                 with descend(root, [part], secure=True) as fd:
-                    require(os.access(".", os.W_OK | os.X_OK, dir_fd=fd), "Check destination write access.")
+                    # Setup still verifies both. A stack backup can reuse
+                    # read-only images or report a supplementary write failure.
+                    if part == "stacks" or request["probe"] and not request.get("stack"):
+                        require(os.access(".", os.W_OK | os.X_OK, dir_fd=fd), "Check destination write access.")
             require(info["writable"], "Read-only destination.")
             if request["probe"]:
                 write(root, "unused", {}, guard=lambda: check_base(root, path, request), probe=True)

@@ -58,7 +58,10 @@ if sys.argv[1] == "list":
     publish(dest,root,manifests.image_record(FIRST,ARCHIVE,FACTS))
     publish(dest,root,point())
     publish(dest,root,point("2026-02-01T06:00:01Z"))
-    config.HOST.write_text("defaults: {backup: {destinations: {primary: {path: "+str(here)+", default: true}}}}")
+    # The driver runs unprivileged. Only a real administrator can supply host defaults.
+    local = Path.cwd()/".docker-kit"
+    local.mkdir(mode=0o700)
+    (local/"config.yaml").write_text("backup: {destinations: {primary: {path: "+str(here)+", default: true}}}")
     sys.exit(backup_inventory.main(root,backup.arguments(sys.argv[1:])))
 sys.exit(backup_setup.main(root,backup.arguments(sys.argv[1:])))
 """

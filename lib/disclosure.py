@@ -171,6 +171,9 @@ def protect_runtime(result, fields):
     if {"*", "name", "networks", "network_mode", "container_name"} & fields:
         fields = fields | {"network"}
     if fields & {"*", "scale", "deploy"}:
+        for item in result.get("considerations", ()):
+            if item["check"] == "reduction":
+                item["message"] = "Compose may remove extra replicas. Check the saved scale."
         for service in result["services"]:
             service["expected"] = service["missing"] = None
     if names:
@@ -180,12 +183,17 @@ def protect_runtime(result, fields):
         if names and row["container"]:
             row["container"] = MASK
         check = row["check"]
+        if fields & {"*", "image", "name", "build"}:
+            for key in ("imageReference", "localId", "deployedId"):
+                if row.get(key):
+                    row[key] = MASK
         if check == "network" and "network" in fields:
             row["message"] = "Network configuration differs."
         if check == "environment" and ({"*", "variable-name"} & fields):
             row["message"] = "Environment variable differs."
         if ("*" in fields or check in fields or check == "container_name" and names
-                or check == "image" and "name" in fields
+                or check == "image" and fields & {"name", "build"}
+                or row.get("comparison") == "replicas" and fields & {"scale", "deploy"}
                 or check in ("limits", "replicas", "restart") and
                 fields.intersection({"deploy", "scale", "cpus", "mem_limit", "pids_limit"})):
             for key in ("expected", "observed"):

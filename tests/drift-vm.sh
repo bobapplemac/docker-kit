@@ -64,3 +64,4 @@ YAML
 done
 mv "$stack" "$work/recipe"
 echo 'Removed command and entrypoint warned unattended. Backup preserved running IDs.'
+python3 -IB "$kit/../tests/image_vm.py" --disposable-vm

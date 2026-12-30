@@ -32,7 +32,9 @@ def snapshot(destination):
         pairs = catalog.stacks.get(stack,[])
         refs = {ident for p in pairs for ident,i in p.data["images"].items() if i["archived"]}
         required = pairs + [catalog.images[i] for i in refs if i in catalog.images]
+        latest = next((p for p in pairs if meta.confirmed(p.data) or meta.unidentified(p.data)), None)
         stacks[stack] = dict(damaged=stack in catalog.affected,
+                             image_incomplete=bool(latest and meta.coverage(latest.data) == "incomplete"),
                              interrupted=any(p.verification.get("result") == "interrupted" for p in required))
     return dict(stacks=stacks, issues=bool(catalog.errors), bad_images=any(not i.usable for i in catalog.images.values()))
 
@@ -83,7 +85,7 @@ def evaluate(scope, now, save):
         label = ", ".join(names)
         if sum(others == names for _,others in scope) > 1:
             label += " ("+dest.label+")"
-        revision = repo.key(changes[dest.label],dest.spec.get("require_mount"))
+        revision = repo.key("image-coverage",changes[dest.label],dest.spec.get("require_mount"))
         data = evidence(dest,revision,now,save)
         if data.get("issues"):
             messages.add(("",f"backup {label} · incomplete or unrecognized inventory"))
@@ -92,6 +94,8 @@ def evaluate(scope, now, save):
         for name, facts in data.get("stacks",{}).items():
             if facts["damaged"]:
                 messages.add((name,f"backup {label} · integrity failure"))
+            if facts.get("image_incomplete"):
+                messages.add((name,f"backup {label} · latest deployment backup has incomplete image coverage"))
             if facts["interrupted"]:
                 messages.add((name,f"backup {label} · verification interrupted"))
         if data.get("unavailable"):

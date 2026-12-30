@@ -31,6 +31,8 @@ These are independent examples. Engine-only setup defaults to upstream settings.
 
 ### Migrate earlier installations
 
+**From r20 or r21** use the ordinary update. Keep the existing v1 repositories, ownership records and schedules. No new package or image policy is required. Before the next unattended run, check `sudo docker-kit lint STACK --for backup` and `sudo docker-backup STACK --dry-run` on the Docker host. Investigate [live storage mismatches](checks.md) before any restart. A verified stack can now return exit 3 for [incomplete deployed image coverage](backup-restore.md#image-recovery-and-tags). Check scripts that interpret partial results. Use current tools for new points and retain existing archives.
+
 **From r19** leave the v1 archives, markers, ownership records and cron jobs in place. Arrange a quiet window and review the following changes before resuming jobs.
 
 1. Remove `max_age`, `max_verification_age`, `max_prune_age` and `max_gc_age` from `monitor.backup` in recipe and local settings and `defaults.monitor.backup` on the host. Remove empty sections or set `grace_period: 5m`. This is time allowed to **start** a cron job. There is no automatic conversion from age limits. The top-level host `monitor.updates.max_age_seconds` still controls the image update cache.
@@ -69,7 +71,7 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/backup/` | Operation and invocation results, staging receipts, pending recovery image holds, observations and monitor baselines. Preserve unresolved receipts. |
 | `/etc/cron.d/docker-kit-backup` | Optional operator-managed schedule. Disable obsolete jobs before removal. |
 
-[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt.
+[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt. The shared modules `image_identity.py` and `live_storage.py` provide local image evidence and live bind verification.
 
 Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
 

@@ -69,7 +69,8 @@ def inventory(dest, names, only, images, *, catalog=None):
                 recorded_size=pair.data["archive"]["size"] if pair else None,
                 platform=pair.data["platform"] if pair else None,
                 last_verified=pair.verification.get("last_success") if pair else None,
-                integrity=pair.integrity if pair else "incomplete" if required else "unavailable",
+                integrity=pair.integrity if pair else "incomplete" if required or not catalog.vacant(meta.library(ident))
+                else "unavailable",
                 components=[pair.component()] if pair else []))
     return dict(destination=dest.label, names=names, records=records, issues=problems,
                 totals=dict(archives=archive_bytes, images=image_bytes, total=archive_bytes+image_bytes,
@@ -121,8 +122,8 @@ def deletion(catalog, pair, manifest, yes):
     full = [name for name,info in verified.items() if not info["limitations"]]
     if list(verified) == [pair.name] or full == [pair.name]:
         status.warn("LAST KNOWN-GOOD recovery point by artifact verification. This does not prove recovery.")
-    elif pair.name in verified and meta.confirmed(data) and not any(
-            p.name != pair.name and p.name in verified and meta.confirmed(p.data) for p in series):
+    elif pair.name in verified and meta.coverage(data) == "complete" and not any(
+            p.name != pair.name and p.name in verified and meta.coverage(p.data) == "complete" for p in series):
         status.warn("LAST KNOWN-GOOD point with confirmed deployment evidence. Only limited evidence remains.")
     if sys.stdin.isatty():
         try:
@@ -253,6 +254,8 @@ def details(row, verbose):
         field("Last success", age(row["last_verified"]))
     else:
         field("Oldest verification", age(row["last_verified"]) if row["last_verified"] else "Not established")
+        if "image_coverage" in row:
+            field("Deployed images", row["image_coverage"].replace("_", " ").capitalize())
     lines.extend("    ! "+item for item in row.get("limitations",[]))
     if row["recorded_size"] != row["size"]:
         field("Recorded", size(row["recorded_size"])+" expected")
@@ -274,8 +277,9 @@ def details(row, verbose):
         lines += ["", "  "+row["restore"]]
         for service, facts in row["provenance"]["services"].items():
             for replica in facts["replicas"]:
+                member = f" · {replica['name']}" if verbose or len(facts["replicas"]) > 1 else ""
                 lines.append(f"    {service} · {replica.get('image') or 'untagged'} · {replica['image_id'][7:19]}"
-                             + (f" · {replica['name']} · {replica['state']} · {replica['source']}" if verbose else ""))
+                             + member + (f" · {replica['state']} · {replica['source']}" if verbose else ""))
     if verbose:
         for item in row["components"]:
             check = item["verification"]

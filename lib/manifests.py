@@ -11,16 +11,23 @@ from pathlib import Path
 import re
 
 import backup_policy as policy
+from image_identity import IMAGE_ID, PLATFORM, REFERENCE
 import receiver as fs
 from receiver import require
 import repository as repo
 
 STACK = "docker-kit.backup/1"
 IMAGE = "docker-kit.image/1"
-IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+IMAGE_LIMITS = {
+    "unavailable": "exact image unavailable",
+    "capacity": "insufficient image space above stack and reserve requirements",
+    "export": "local image export or validation failed",
+    "transfer": "image transfer or publication failed",
+    "damaged": "existing library entry damaged or inconsistent",
+    "unverified": "existing library entry unverified",
+    "platform": "deployed platform uncertain or inconsistent",
+}
 SAFE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}")
-PLATFORM = re.compile(r"[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*){1,2}")
-REFERENCE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,440}(?:@sha256:[a-f0-9]{64})?")
 LIB = Path(__file__).resolve().parent
 REVISION = (Path("/usr/local/share/docker-kit") if LIB == Path("/usr/local/lib/docker-kit")
             else LIB.parent) / "REVISION"
@@ -113,7 +120,12 @@ def consistent(data, key):
 
 def image_details(data):
     return (PLATFORM.fullmatch(data["platform"]) and isinstance(data["repository_digests"], list)
+            and ("selected_manifest" not in data or IMAGE_ID.fullmatch(data["selected_manifest"]))
             and all(REFERENCE.fullmatch(d) and "@sha256:" in d for d in data["repository_digests"]))
+
+
+def agrees(item, data):
+    return all(item[k] == data[k] for k in ("platform", "selected_manifest") if k in item and k in data)
 
 
 def storage_entry(name, item):
@@ -137,14 +149,20 @@ def storage_entry(name, item):
     return True
 
 
-def deployment(services, images):
+def deployment(services, images, *, observation=False):
     used = set()
     current = set()
     for name, service in services.items():
         if (not SAFE.fullmatch(name) or type(service["build"]) is not bool or
                 service.get("image") is not None and not REFERENCE.fullmatch(service["image"]) or
-                not isinstance(service["replicas"], list)):
+                not isinstance(service["replicas"], list) or not isinstance(service.get("unidentified", []), list)):
             return False
+        for row in service.get("unidentified", []):
+            if ("image_id" in row or row["source"] != "container" or not SAFE.fullmatch(row["name"])
+                    or not SAFE.fullmatch(row["state"]) or row.get("image") is not None and not REFERENCE.fullmatch(row["image"])
+                    or row.get("number") is not None and not number(row["number"])):
+                return False
+            parse(row["observed"])
         for row in service["replicas"]:
             ident = row["image_id"]
             used.add(ident)
@@ -161,11 +179,13 @@ def deployment(services, images):
     if used != images.keys():
         return False
     for ident, item in images.items():
-        if type(item["archived"]) is not bool or ident in current and not item["archived"]:
+        if ((not observation or "archived" in item) and (type(item["archived"]) is not bool or
+                "limitation" in item and (item["archived"] or item["limitation"] not in IMAGE_LIMITS)
+                or ident in current and not item["archived"] and "limitation" not in item)):
             return False
         if "image_size" in item and not number(item["image_size"]):
             return False
-        if (item["archived"] or "platform" in item or "repository_digests" in item) and not image_details(item):
+        if (item.get("archived") or {"platform", "repository_digests", "selected_manifest"} & item.keys()) and not image_details(item):
             return False
     return True
 
@@ -227,6 +247,29 @@ def validate(data, expected=None):
 def confirmed(data):
     return any(row["source"] == "container" for service in data["services"].values()
                for row in service["replicas"])
+
+
+def unidentified(data):
+    return any(spec.get("unidentified") for spec in data["services"].values())
+
+
+def coverage(data):
+    """Presence at capture, independent of current integrity or subsequent library arrivals."""
+    if unidentified(data) or confirmed(data) and not all(i["archived"] for i in data["images"].values()):
+        return "incomplete"
+    if not confirmed(data):
+        return "historical" if data["images"] else "files_only"
+    return "complete"
+
+
+def coverage_limits(data):
+    for service, spec in data["services"].items():
+        for row in spec.get("unidentified", ()):
+            yield f"{service} · {row['name']} · deployed image ID unidentified"
+    for ident, record in sorted(data["images"].items()):
+        if not record["archived"]:
+            reason = IMAGE_LIMITS.get(record.get("limitation"), "historical evidence")
+            yield f"Image {ident[7:19]} was not archived at capture · {reason}"
 
 
 @dataclass
@@ -326,10 +369,11 @@ class Catalog:
                 for ident, item in pair.data["images"].items():
                     image = self.images.get(ident)
                     if not item["archived"]:
-                        if image and not image.usable:
+                        if (image and not image.usable
+                                or not image and not self.vacant(library(ident))):
                             self.affected.add(stack)
                         continue
-                    if not image or item["platform"] != image.data["platform"]:
+                    if not image or not agrees(item, image.data):
                         self.errors[pair.name+".json"] = "Missing or inconsistent referenced image."
                         self.affected.add(stack)
                     elif not image.usable:
@@ -359,31 +403,34 @@ class Catalog:
     def integrity(self, point):
         """Derive integrity from this destination. Coverage and application recovery are separate."""
         components = [dict(point.component(), required=True)]
-        limits = []
-        if not confirmed(point.data):
+        limits = list(coverage_limits(point.data))
+        if coverage(point.data) in ("files_only", "historical"):
             limits.append("Historical image evidence only" if point.data["images"] else "Files only")
         for service, spec in point.data["services"].items():
-            if not spec["replicas"] and point.data["images"]:
+            if not spec["replicas"] and not spec.get("unidentified") and point.data["images"]:
                 limits.append(f"No observed image for {service}")
             elif len({row["image_id"] for row in spec["replicas"]}) > 1:
                 limits.append(f"Mixed replicas for {service}")
         for ident, record in sorted(point.data["images"].items()):
             pair = self.images.get(ident)
             required = record["archived"]
-            if not required:
-                limits.append(f"Image {ident[7:19]} was not archived at capture")
             if pair:
                 component = pair.component()
-                if record.get("platform", pair.data["platform"]) != pair.data["platform"]:
+                if not agrees(record, pair.data):
                     component["problem"] = "Image platform mismatch"
-                    if pair.stamp is not None:
+                    if not required:
+                        limits.append(f"Image {ident[7:19]} · library contains another platform or manifest")
+                    elif pair.stamp is not None:
                         component["integrity"] = "failed"
             else:
                 component = dict(archive=library(ident)+".tar.gz", verification={},
-                                 integrity="incomplete" if required else "unavailable")
+                                 integrity="incomplete" if required or not self.vacant(library(ident)) else "unavailable")
+            if not required and component["integrity"] in ("failed", "incomplete"):
+                limits.append(f"Image {ident[7:19]} · damaged or incomplete library entry")
             components.append(dict(component, image_id=ident, required=required))
         needed = [item for item in components if item["required"]]
         states = {item["integrity"] for item in needed}
         overall = next(k for k in ("incomplete", "failed", "unverified", "verified") if k in states)
         at = min(item["verification"]["last_success"] for item in needed) if overall == "verified" else None
-        return dict(integrity=overall, last_verified=at, components=components, limitations=limits)
+        return dict(integrity=overall, last_verified=at, components=components, limitations=limits,
+                    image_coverage=coverage(point.data))

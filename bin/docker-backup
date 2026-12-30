@@ -53,6 +53,9 @@ An explicit stack name, . or path allows a one-off capture. With no selector,
 back up only the enrolled current stack. Cold by default. Size authorizes
 estimated uncompressed files. Never put secrets in notes, paths or aliases.
 Review storage and initialize destinations with setup before the first write.
+Live binds must match the host. Missing or unsafe evidence prevents capture.
+Exact image preservation is attempted separately. Exit 3 can mean verified
+stack data with incomplete images. Check status and list before relying on it.
 HELP
         exit 0 ;;
 esac

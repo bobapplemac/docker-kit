@@ -77,6 +77,18 @@ def wrap(line):
                          subsequent_indent="      ", break_on_hyphens=False)
 
 
+def heading(enrolled, destinations):
+    """Wrap at group boundaries so a count stays with its label."""
+    line = wrap("  " + safe(repo.SYSTEM))
+    width = max(20, shutil.get_terminal_size().columns) if sys.stdout.isatty() else None
+    for group in (count(enrolled, "enrolled stack"), count(destinations, "destination")):
+        if width and len(line.rsplit("\n", 1)[-1]) + 3 + len(group) > width:
+            line += "\n" + ("      " if len(group) + 6 <= width else "  ") + group
+        else:
+            line += " · " + group
+    return line
+
+
 def error(exc):
     """Map known failures without dumping external programs, raw YAML or exceptions."""
     if isinstance(exc, repo.Busy):
@@ -178,7 +190,8 @@ class Attempt:
                 if record and (old.get("early") or old.get("prior_early") or interrupted(old)):
                     self.data["prior_early"] = True
                     self.data["prior_lock"] = old.get("code") == 4 or old.get("prior_lock",False)
-                for field in ("orphans","inspected","observed_ns","full_inventory","last_full_success_ns","last_success_ns"):
+                for field in ("orphans","inspected","observed_ns","full_inventory","last_full_success_ns","last_success_ns",
+                              "last_data_success"):
                     if field in old:
                         self.data[field] = old[field]
                 if operation == "artifact":
@@ -204,10 +217,12 @@ class Attempt:
             except (OSError, ValueError):
                 warn("Cannot save local operation status. Check /var/lib/docker-kit/backup.")
 
-    def warn(self, text):
+    def warn(self, text, *context):
         warn(text)
+        for line in context:
+            print("      " + safe(line), file=sys.stderr)
         if len(self.data["warnings"]) < 128:
-            self.data["warnings"].append(safe(text))
+            self.data["warnings"].append(safe(" ".join([text, *context])))
 
     def finish(self, code, reason=None, **fields):
         if self.result is not None:
@@ -219,6 +234,8 @@ class Attempt:
         state = {0:"success", 3:"partial", 129:"interrupted", 130:"interrupted", 143:"interrupted"}
         self.data.update(state=state.get(code, "failure"), code=code, completed=meta.utc(),
                          duration_seconds=int(time.monotonic()-self.elapsed), **fields)
+        if self.data.get("data_preserved"):
+            self.data["last_data_success"] = self.data["completed"]
         if code and self.data["operation"] == "verify" and self.data["destination"]:
             # A failed preflight or unfinished pass may leave unknown work. Only
             # a completed pass can narrow that uncertainty to named artifacts.
@@ -650,6 +667,10 @@ def execution(row, labels):
         evidence.append("File data     "+size(row["uncompressed_size"]))
     if "size" in row:
         evidence.append("Archive       "+size(row["size"]))
+    if row.get("last_data_success"):
+        evidence.append("Data verified "+when(row["last_data_success"]))
+    if row.get("image_coverage"):
+        evidence.append("Images        "+row["image_coverage"].replace("_", " ").capitalize())
     if row.get("manifest") or row.get("artifact"):
         evidence.append(row.get("manifest") or row["artifact"]+".json")
     if "verified" in row:
@@ -682,7 +703,7 @@ def display(data,verbose=False):
     labels = destination_labels({d["destination"]:d["names"] for d in destinations if d["names"]})
     enrolled = sum(s["enrolled"] for s in stacks)
     print("Docker Kit · Backup Status\n")
-    print(wrap(f"  {safe(repo.SYSTEM)} · {count(enrolled,'enrolled stack')} · {count(len(destinations),'destination')}"))
+    print(heading(enrolled, len(destinations)))
     if stacks:
         print()
         rows = []
