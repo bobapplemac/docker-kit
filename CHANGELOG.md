@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r25 · 2026-12-31
+
+- Require explicit `host` or `none` networking on newly commissioned [networkless Engines](docs/networkless.md). Guard package installation, daemon startup and reload. Refuse historical state and preserve administrator bridges, forwarding and firewall policy.
+- Keep authorization with Docker through release, uninstall and purge. Use `--repair-networkless` for host-side recovery. Only explicitly adopt previously commissioned installations with verified live enforcement.
+- Add host-specific runtime and build guidance, inspect live authorization in doctor and report worker outages at host scope. Strengthen Proxmox detection and test the profile on Debian and virtualized Proxmox VE.
+
 ## r24 · 2026-12-31
 
 - Separate [Engine and shared network management](docs/engine.md). Adopt and release either independently. Ordinary toolkit removal preserves management. [Purge](docs/host.md#doctor-repair-and-uninstall) releases it and requires acknowledgement before resetting a custom discovery root.

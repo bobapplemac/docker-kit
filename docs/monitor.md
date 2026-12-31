@@ -16,6 +16,8 @@ Health and status use the shared Compose model checks in [checks.py](checks.md).
 
 If the daemon is stopped, the socket cannot be verified or inventory is incomplete, health reports **one host outage**. Individual missing-service checks pause for that sample. An explicit pusher selection still gets a DOWN heartbeat for the host outage. Pushes continue at their configured cadence. The local health job emits one alert on transition and one recovery message when inventory returns. Independent backup and configuration problems remain visible. Status leaves this transition state alone. Updates keep their previous cache on inventory failure.
 
+On a [networkless host](networkless.md#repair-authorization), a missing authorization socket or failed unit also produces one host outage. Monitoring avoids known plugin retries and sends no authorization test requests. Use doctor to diagnose an outage.
+
 ## Backup health
 
 Run `sudo docker-backup status -v` to review starts, results and the recognized jobs. Use `sudo docker-backup list` for a live repository inventory. `docker-monitor health` records expectations and reports changes through the existing notification path. `docker-monitor status` inspects without advancing that baseline. Neither command runs backup jobs.

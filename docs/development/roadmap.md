@@ -28,7 +28,9 @@ Require live bind agreement for cold and hot backups. Preserve exact original co
 
 r23 guards the whole Engine before interruption, verifies destructive package transactions, checks local listeners passively and consolidates host outages. Keep those checks independent of standards exceptions and package ownership separate from utility installation.
 
-r24 separates Engine and bridge management and supports deliberate release. Doctor checks current defaults and operator overrides. Preview [activation](../engine.md#logging-and-activation) separately from toolkit updates. Preserve native network identities, recorded assignments, existing container logging and administrator-led Netkeeper retirement. The next step is explicit host-or-none enforcement and qualification of networkless installations on infrastructure hosts. Profile transitions and broader package migrations remain separate work.
+r24 separates Engine and bridge management and supports deliberate release. Doctor checks current defaults and operator overrides. Preview [activation](../engine.md#logging-and-activation) separately from toolkit updates. Preserve native network identities, recorded assignments, existing container logging and administrator-led Netkeeper retirement. Profile transitions and broader package migrations remain separate work.
+
+r25 commissions [networkless Docker](../networkless.md) on clean installations. The Engine retains explicit host-or-none enforcement across toolkit removal. Keep runtime policy separate from BuildKit internals and administrator-authorized application privileges. Continue field qualification of infrastructure-specific storage, cluster networking, firewall backends and future upstream behavior. Preserve ordinary APT upgrades.
 
 ## Monitoring and upgrades
 

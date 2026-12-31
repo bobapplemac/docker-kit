@@ -49,7 +49,7 @@ def eligible(row):
         return row["check"] == "healthcheck"
     return row["evidence"] == "source" or row["check"] in (
         "shared-alias", "external-link", "external-bind", "storage-policy", "mount-type", "volumes-from",
-        "networkless", "expectation")
+        "networkless", "networkless-build", "expectation")
 
 
 def matches(row):

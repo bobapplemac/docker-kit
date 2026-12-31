@@ -13,7 +13,7 @@ The [catalog](../standards/rules.json) records mandatory phases in `inspection.r
 | Backup and both restore phases | Bind or tmpfs storage, no inherited volumes, normalized bind paths and stack-local configuration inputs (`volumes-from`, `mount-type`, `bind-location`, `input-location`). |
 | Monitor, backup and restore-start | Verify [declared storage](../standards/setup.md#external-storage) including symlink targets, required mounts and canaries (`declared-storage`). |
 | Backup and restore-start | Required paths exist (`bind-available`, `input-available`). Optional service environment files are exempt. |
-| Restore-start | On networkless hosts, use host or disconnected networking without published ports (`networkless`). |
+| Restore-start | On [networkless hosts](networkless.md), explicitly use `host` or `none` without network attachments, links or published ports (`networkless`). Build network guidance is advisory. |
 | Backup | Check required resource types, archive boundaries and the mount table for nested filesystems and bind mounts (`nested-mount`). Unreviewed safe defaults (`storage-policy`) are advisory. Require running, exited or created states (`runtime-state`). Match project container paths, ordered Compose files and services against all profiles (`runtime-path`, `runtime-service`). |
 | Backup | Compare deployed bind sources, targets and access, recognize config and secret targets, reject unsupported mounts and check availability (`runtime-type`, `runtime-bind`, `runtime-extra`, `runtime-location`, `runtime-available`). |
 | Backup | Keep classified values out of project, image and storage identifiers (`backup-identifiers`). Require live agreement for running bind mounts (`live-storage`). |
@@ -44,6 +44,8 @@ Restore-stage and restore-start describe deployment prerequisites in inspection.
 Before changing a running Engine, Docker Kit checks the local daemon process and effective service arguments, storage configuration, open metadata files and live container inventory. This includes standalone containers and stacks outside the configured root. It compares host objects and nested mounts with running bind mounts and ordinary local volumes using the live bind checks above. Stopped members still need available host sources. Custom volume drivers, unresolved process evidence, unsupported storage settings or an ambiguous switch between overlay2 and the containerd image store require native review.
 
 The check runs again after confirmation. During Debian package replacement Docker Kit also compares a temporary record of host objects and mount identities before releasing first-start protection. These checks do not freeze the host. Keep workload definitions, mounts, files, packages and service configuration stable throughout maintenance and until any deferred activation. Recheck storage before a later native restart. There is no automatic application migration or guarantee that a workload will accept changed infrastructure. Resolve mismatches while the original live data is still accessible.
+
+A commissioned networkless Engine retains its authorization worker independently of management. Inspect component and root identities, service guards, worker decisions and live denial separately. Never create a network to test enforcement. A failed authorization service can prevent inventory entirely. Use [host-side repair](networkless.md#repair-authorization) before any operation requiring live evidence.
 
 ## Changing a prerequisite
 

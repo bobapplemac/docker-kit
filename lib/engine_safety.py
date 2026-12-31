@@ -219,7 +219,8 @@ def daemon_process():
 def check_store(info, candidate):
     root, driver = info["DockerRootDir"], info["Driver"]
     features = candidate.get("features", {})
-    require(isinstance(features, dict) and not features.get("containerd-migration") and
+    require(isinstance(features, dict) and not features.get("containerd-migration")
+            and not features.get("embedded-containerd") and
             not {"userns-remap", "containerd-namespace", "containerd-plugins-namespace",
                  "storage-opts", "exec-root"}.intersection(candidate),
             "Custom Engine storage or migration options require native maintenance.")

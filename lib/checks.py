@@ -15,7 +15,7 @@ import sys
 
 # Pair the evaluator with exactly the reviewed requirements. Unrelated catalog
 # changes need no update. This detects mismatches, it does not authenticate code.
-REQUIREMENTS = "1e53df0be6ba2896e007ab1ff413717f261220ff07e894117574735630b557cf"
+REQUIREMENTS = "e4e8b1bf4b6ab641a4d8534b6246853881ecd6d0e90f39a1b1d8dcddc82b7d52"
 PREFIX = "com.docker.compose."
 OPERATIONS = ("backup", "restore", "monitor")
 
@@ -95,6 +95,16 @@ def host_profile():
     path = Path("/var/lib/docker-kit/host/identity")
     try:
         import stat
+        # This identifies the intended profile only. Engine-only provisioning
+        # and released hosts retain it independently of management ownership.
+        from networkless import STATE, HOOK
+        if os.path.lexists(STATE):
+            info = STATE.lstat()
+            if stat.S_ISDIR(info.st_mode) and not info.st_uid and not info.st_mode & 0o022:
+                return "networkless"
+            raise ValueError("Review networkless state ownership.")
+        if os.path.lexists(HOOK):
+            raise ValueError("Incomplete networkless installation.")
         info = path.lstat()
         if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_size <= 4096:
             choice = path.read_text().splitlines()[1]
@@ -108,7 +118,8 @@ def host_profile():
 
 
 def needs_bridge(spec):
-    return spec.get("network_mode") not in ("host", "none") or bool(spec.get("ports"))
+    return (spec.get("network_mode") not in ("host", "none") or
+            any(spec.get(key) for key in ("networks", "ports", "links", "external_links")))
 
 
 def replicas(spec):
@@ -250,6 +261,8 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 if service not in services or type(count) != int or count < 0:
                     record("active-services", "fail", "Declare a nonnegative replica count.", service)
         completed.add("active-services")
+        if networkless is None:
+            record("networkless", "unknown", "Cannot determine the host networking profile.")
         if phase != "restore-stage":
             import filesystem
             try:
@@ -289,12 +302,14 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                     path_check(entry, "input", service)
                 elif entry.get("required") is not False:
                     path_check(entry["path"], "input", service)
-            if networkless is None:
-                record("networkless", "unknown", "Cannot determine the host networking profile.")
-            elif networkless:
+            if networkless:
                 if needs_bridge(spec):
-                    record("networkless", "fail", "Use host or none networking without published ports.", service)
-            else:
+                    record("networkless", "fail", "Use network_mode host or none. Omit networks, links and ports.", service)
+                build = spec.get("build")
+                if build is not None and (not isinstance(build, dict) or build.get("network") not in ("host", "none")):
+                    record("networkless-build", "fail",
+                           "Set build.network to host or none on this networkless host.", service)
+            elif networkless is False:
                 for key, link in spec.get("networks", {}).items():
                     network = model.get("networks", {}).get(key) or {}
                     if network.get("external") and network.get("name", key) == "docker-internal":
@@ -335,7 +350,7 @@ def inspect(model, project, root, inventory=None, *, catalog=None, networkless=F
                 record("nested-mount", "fail", "Check required resource types, mount identities and backup policy.")
         completed.update(("external-bind", "volumes-from", "mount-type", "input-location",
                           "input-available", "bind-location", "bind-available", "host-resource",
-                          "external-link", "shared-alias", "networkless"))
+                          "external-link", "shared-alias", "networkless", "networkless-build"))
 
     def runtime():
         import live_storage

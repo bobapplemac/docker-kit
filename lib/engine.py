@@ -17,14 +17,13 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import engine_network as bridge
+import engine_policy as enforcement
 import engine_safety as safety
 import install
 import native
+import networkless
 from engine_safety import HOST, DAEMON, command, digest, regular
 from receiver import Refusal, require
-
-RESTRICTED = {"bridge":"none", "iptables":False, "ip6tables":False, "ip-forward":False,
-              "ip-masq":False, "userland-proxy":False}
 
 
 def desired(standalone=False):
@@ -87,7 +86,7 @@ def propose(current, profile, recommended, snapshotter, standalone):
     else:
         require(current.get("firewall-backend", "iptables") == "iptables",
                 "Networkless requires the default Docker firewall backend.")
-        candidate.update(RESTRICTED)
+        candidate.update(networkless.POLICY)
     if snapshotter:
         features = current.get("features", {})
         require(isinstance(features, dict) and snapshotter in ("true", "false") and
@@ -173,6 +172,8 @@ def retire(scope, preview):
             print(f"Retire {engine} Engine management on package removal. Keep daemon settings and workload data.")
         elif preview:
             print(f"Release {engine} Engine management. Keep packages, configuration, service and data.")
+            if enforcement.associated() and not purge:
+                print("Keep networkless enforcement and independent recovery files with the Engine.")
     if network and preview:
         print(f"Release bridge management. Keep {bridge.NAME} {network['id']} and all consumers.")
     require(engine or network or purge or scope == "removed", "No corresponding management authority.")
@@ -250,20 +251,36 @@ def diagnosis(repo_ok):
             issues.append("Daemon settings staged. Review activation with docker-kit engine repair --dry-run.")
     check = issues if managed else limits
     disk = safety.disk()[1]
+    restricted = (profile == "networkless" or enforcement.associated() or
+                  networkless.NAME in disk.get("authorization-plugins", []) or
+                  all(disk.get(k) == v for k,v in networkless.RESTRICTED.items()))
+    available = True
+    if restricted:
+        if profile == "regular" or saved:
+            issues.append("Networkless enforcement conflicts with existing regular or bridge management.")
+        available = enforcement.diagnosis(disk, details, issues)
+        if os.path.lexists("/sys/class/net/docker0"):
+            issues.append("Unexpected docker0 interface. Review host networking before activation.")
     want = desired()
     target = logging_text("json-file", want)
     actual = logging_text(disk.get("log-driver","json-file"), disk.get("log-opts", {}))
     details.append(f"Logging on disk · {actual}")
     if actual != target:
         if managed:
-            issues.append(f"Expected {target}. Preview docker-kit engine repair --dry-run.")
+            hint = "" if restricted and issues else " Preview docker-kit engine repair --dry-run."
+            issues.append(f"Expected {target}.{hint}")
         else:
-            details.append(f"Recommendation · {target}. Review docker-kit engine install --dry-run if adopting.")
+            profile_option = " --profile networkless" if restricted else ""
+            hint = "" if issues else f" Review docker-kit engine install{profile_option} --dry-run if adopting."
+            details.append(f"Recommendation · {target}.{hint}")
     try:
         version = native.run(["compose","version"], timeout=8)[0].decode().strip()
         require(version and version.isprintable(), "Compose version unavailable.")
     except (OSError, ValueError, native.Failure):
         check.append("Compose unavailable. Install the Compose plugin for resolved inspection.")
+    if not available and enforcement.associated():
+        limits.append("Live Docker network and workload inventory unavailable for safe inspection.")
+        return profile, saved, details, limits, issues
     try:
         info = safety.fs.decode(native.run(["info", "--format", "{{json .}}"], network=True)[0])
     except (OSError, ValueError, native.Failure):
@@ -281,18 +298,22 @@ def diagnosis(repo_ok):
                 safety.check_store(info, disk)
                 daemon_review(issues, limits)
                 propose(disk, profile, True, "", False)
-                if profile == "networkless":
-                    require(all(disk.get(k) == v for k,v in RESTRICTED.items())
-                            and not Path("/sys/class/net/docker0").exists()
-                            and all(r["Driver"] in {"null","host"} for r in bridge.inventory()),
-                            "Unexpected networking. Review the restricted profile and Docker networks.")
             except (Refusal, OSError, subprocess.SubprocessError) as error:
                 issues.append(str(error) if isinstance(error, Refusal) else "Cannot validate the Docker unit and daemon settings.")
+        if restricted:
+            try:
+                networks = sorted((r["Name"], r["Driver"]) for r in bridge.inventory())
+                if networks != [("host", "host"), ("none", "null")] or info["Swarm"]["LocalNodeState"] != "inactive":
+                    issues.append("Unexpected Docker networks or Swarm state. Inspect before activation.")
+                else:
+                    details.append("Docker networks · host and none")
+            except (ValueError, TypeError, KeyError, OSError, native.Failure, subprocess.SubprocessError):
+                issues.append("Cannot verify networkless Engine inventory.")
         try:
             details.extend(log_summary(native.inventory(defaults=False), target))
         except (OSError, ValueError, native.Failure):
             limits.append("Container logging inventory unavailable.")
-        if profile != "networkless":
+        if not restricted:
             try:
                 network = bridge.review()
                 if saved and network["action"] != "keep":

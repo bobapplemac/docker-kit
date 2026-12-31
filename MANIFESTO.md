@@ -26,6 +26,8 @@ Getting a container running is only the beginning. A deployment should be unders
 
 Docker already does a great job of running containers. Let it. Docker Compose remains the authoritative deployment definition. Docker Kit enhances the experience without becoming an obligatory wrapper, another orchestrator or a permanent dependency of running applications.
 
+If you ask the Engine to enforce a host policy, that policy stays with the Engine. Uninstalling a convenience should never undo a safeguard.
+
 If Docker Kit disappears tomorrow, your applications should still work.
 
 ### 5. Prefer conventions over complexity

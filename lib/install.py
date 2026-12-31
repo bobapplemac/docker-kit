@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 STATE = Path('/var/lib/docker-kit')
 TOOLS = STATE / 'tools'
 HOST = STATE / 'host'
+ENFORCEMENT = Path('/var/lib/docker-kit-networkless')
 RECEIPT = STATE / 'installed.json'
 LEDGER = TOOLS / 'integrity.json'
 MARKER = STATE / 'in-progress.json'
@@ -476,6 +477,8 @@ def uninstall(args, current, modified, ledger, pending, old, public):
         print('Remove', path)
     print('Keep Docker, workloads, schedules and saved edits.' if args.purge else
           'Keep Docker, host management records, workloads, schedules and historical saved edits.')
+    if info(ENFORCEMENT):
+        print('Keep networkless authorization, systemd protection and recovery records at', ENFORCEMENT)
     for path in [Path('/etc/crontab'), *Path('/etc/cron.d').glob('*'),
                  *Path('/var/spool/cron/crontabs').glob('*')]:
         if info(path) and stat.S_ISREG(path.lstat().st_mode) and re.search(
@@ -543,9 +546,10 @@ def doctor(args, issues, current, modified, missing, pending):
     status = 'absent'
     network = 'managed' if info(STATE/'network.json') else 'independent'
     checks = dict(details=[], limitations=[], issues=[])
-    if host != 'absent' or network == 'managed' or info(HOST):
+    if host != 'absent' or network == 'managed' or info(HOST) or info(ENFORCEMENT):
         status = 'unchecked'
-        needed = {'bin/docker-kit', 'lib/engine_safety.py', 'lib/engine.py', 'lib/engine_network.py', 'lib/native.py'}
+        needed = {'bin/docker-kit', 'lib/engine_safety.py', 'lib/engine.py', 'lib/engine_network.py',
+                  'lib/engine_policy.py', 'lib/networkless.py', 'lib/native.py'}
         if pending or modified or not needed <= current.keys():
             checks['issues'].append('Engine checks unavailable. Repair Docker Kit first.')
         else:
@@ -580,7 +584,7 @@ def doctor(args, issues, current, modified, missing, pending):
         print('\n  '+SUMMARY[assessment])
     if args.check or args.json or healthy:
         return int(not healthy)
-    if not issues:
+    if not issues and not (args.repair and info(ENFORCEMENT)):
         if managed and not args.yes and ask('Preview Engine repair? [y/N] ') in ('y', 'yes'):
             subprocess.run([FIXED['bin/docker-kit'], 'engine', 'repair', '--dry-run'], check=True)
         return 1
@@ -626,6 +630,20 @@ def menu(existing, issues, ledger):
     return choices[choice]
 
 
+def maintain_policy(args, files, candidate):
+    """Host-side recovery also works with no installed commands or usable Docker API."""
+    require({'lib/networkless.py', 'lib/engine_policy.py'} <= files.keys(),
+            'Use the current bootstrap to recover networkless enforcement.')
+    options = ['preview'] if args.dry_run else ['replace'] if args.replace_modified else []
+    with tempfile.TemporaryDirectory(dir='/run') as work:
+        for name, content in files.items():
+            if name.startswith('lib/'):
+                (Path(work)/Path(name).name).write_bytes(content)
+        result = subprocess.call(['/usr/bin/python3', '-IB', Path(work)/'engine_policy.py',
+                                  'repair', candidate['revision'], *options], timeout=150)
+        require(not result, 'Check networkless enforcement. Retry with install.sh --repair-networkless.')
+
+
 def engine_only(args, lock):
     if not args.dry_run:
         prerequisites(missing_packages(ENGINE_PACKAGES))
@@ -657,6 +675,9 @@ def run(args, lock):
             print('  Source        github.com/bobapplemac/docker-kit (main)', flush=True)
         elif args.checkout:
             print('  Source        Local checkout', flush=True)
+        if args.repair_networkless:
+            maintain_policy(args, *snapshot(args))
+            return 0
         if args.engine_only or args.dry_run:
             return engine_only(args, lock)
     for path in {STATE, LIB, Path('/usr/local/sbin'), *(p.parent for p in FIXED.values())}:
@@ -790,6 +811,18 @@ def run(args, lock):
             current[name] = value
     hashes = {name: digest(data) for name, data in current.items()}
     report = compare(ledger, candidate, hashes, missing)
+    service_policy = False
+    if info(ENFORCEMENT):
+        if args.action == 'doctor':
+            service_policy = True
+        elif ledger and 'lib/engine_policy.py' in owned:
+            # The independent publication may have been interrupted after the
+            # toolkit ledger committed. Never execute an unchecked local helper.
+            service_policy = bool(issues or report['update_available']) or subprocess.run(
+                ['/usr/bin/python3', '-IB', LIB/'engine_policy.py', 'matches'],
+                stderr=subprocess.DEVNULL, timeout=15).returncode != 0
+    if service_policy:
+        print('Also verify and service the existing networkless authorization component. Keep Docker running.')
     report['retired_components'] = sorted(retired)
     authorize(args, modified, {destination(name) for name in retired} | old.keys())
     preview(report, current)
@@ -797,7 +830,7 @@ def run(args, lock):
         if not issue.startswith(('Missing toolkit component', 'No installation record')):
             print(issue)
     interactive_refresh = sys.stdin.isatty() and (ledger or pending or old or tracking)
-    if (args.action != 'install' or interactive_refresh) and (issues or report['update_available']):
+    if (args.action != 'install' or interactive_refresh) and (issues or report['update_available'] or service_policy):
         require(args.yes or ask('Apply the proposed toolkit changes? [y/N] ') in ('y', 'yes'),
                 'Cancelled. Review changes or use --yes.')
     prerequisites(missing)
@@ -816,6 +849,8 @@ def run(args, lock):
         publish(files, candidate, current, old, tracking, retired)
     else:
         print('Docker Kit is up to date.')
+    if service_policy:
+        maintain_policy(args, files, candidate)
     if args.action == 'doctor':
         args.check = True
         fcntl.flock(lock, fcntl.LOCK_SH)
@@ -830,9 +865,13 @@ def engine_action(args, lock, operation):
         if info(HOST / 'identity'):
             return subprocess.call([entry, 'engine', 'doctor'])
         if engine_present():
-            subprocess.call([entry, 'engine', 'doctor'])
+            result = subprocess.call([entry, 'engine', 'doctor'])
+            if info(ENFORCEMENT):
+                if result:
+                    return result
+                args.engine_options = ['--profile', 'networkless']
             print('Review the following plan before adopting Docker Engine.', flush=True)
-        result = subprocess.call([entry, 'engine', 'install', '--dry-run'])
+        result = subprocess.call([entry, 'engine', 'install', '--dry-run', *args.engine_options])
         if result or ask('Proceed with Engine configuration? [y/N] ') not in ('y', 'yes'):
             return result
         operation = 'engine'
@@ -851,6 +890,7 @@ def main():
     install.add_argument('--archive', type=Path)
     install.add_argument('--tools-only', action='store_true')
     install.add_argument('--with-engine', action='store_true')
+    install.add_argument('--repair-networkless', action='store_true')
     for flag in ('--engine-only', '--uninstall', '--purge', '--yes', '--dry-run'):
         install.add_argument(flag, action='store_true')
     install.add_argument('options', nargs='*')

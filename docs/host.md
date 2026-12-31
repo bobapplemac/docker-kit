@@ -16,7 +16,8 @@ On a fresh machine, press Enter for Docker Engine and Docker Kit. With Docker pr
 |---|---|
 | `--tools-only` | Install the five commands and supporting files. Leave Docker as it is. |
 | `--with-engine` | Install the toolkit and request managed Engine setup or adoption. |
-| `--engine-only` | On a clean host, install an independently managed Engine without installing Docker Kit. |
+| `--engine-only` | Install an independent Engine on a clean host. The networkless profile includes its required authorization component. |
+| `--repair-networkless` | Review or repair existing enforcement without requiring the toolkit or Docker API. Use `--dry-run` for the file preview. |
 | `--uninstall` | Remove the toolkit after confirmation. |
 
 ```bash
@@ -30,6 +31,8 @@ sudo docker-kit doctor --check
 These are independent examples. Engine-only setup defaults to upstream settings. Networkless always restricts networking, even with upstream settings. Missing prerequisites can prevent an Engine preview. See [Engine profiles, Proxmox safeguards, adoption and shared networks](engine.md) before making infrastructure changes.
 
 ### Migrate earlier installations
+
+**Earlier networkless hosts.** A tools update leaves historical restrictions unchanged. Review [clean installation and transition](networkless.md#start-clean). A general update cannot convert a running Engine to enforced networking.
 
 **From r20 or r21** use the ordinary update. Keep the existing v1 repositories, ownership records and schedules. No new package or image policy is required. Before the next unattended run, check `sudo docker-kit lint STACK --for backup` and `sudo docker-backup STACK --dry-run` on the Docker host. Investigate [live storage mismatches](checks.md) before any restart. A verified stack can now return exit 3 for [incomplete deployed image coverage](backup-restore.md#image-recovery-and-tags). Check scripts that interpret partial results. Use current tools for new points and retain existing archives.
 
@@ -68,11 +71,12 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
 | `/var/lib/docker-kit/network.json` | Independent shared bridge approval and identity |
+| `/var/lib/docker-kit-networkless/` | Separate host enforcement integrity and storage identities. Retained on purge. |
 | `/var/lib/docker-kit/backup-owners/` | Durable per-address repository ownership evidence |
 | `/var/lib/docker-kit/backup/` | Operation and invocation results, staging receipts, pending recovery image holds, observations and monitor baselines. Preserve unresolved receipts. |
 | `/etc/cron.d/docker-kit-backup` | Optional operator-managed schedule. Disable obsolete jobs before removal. |
 
-[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt. The [Engine](engine.md) uses `engine.py`, `engine_apt.py`, `engine_safety.py` and `engine_network.py` for authority, package safeguards, activation and bridge review. The shared modules `image_identity.py` and `live_storage.py` provide local image evidence and live bind verification.
+[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt. The [Engine](engine.md) uses `engine.py`, `engine_apt.py`, `engine_safety.py` and `engine_network.py` for authority, package safeguards, activation and bridge review. `engine_policy.py` publishes the [host worker and systemd units](networkless.md#ownership-and-limits) using the same release's `networkless.py`. The shared modules `image_identity.py` and `live_storage.py` provide local image evidence and live bind verification.
 
 Use [engine.logging and network.subnet](engine.md) for host infrastructure preferences and the shared allocation. Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
 
@@ -90,6 +94,8 @@ sudo docker-kit update --yes
 Checks work without root. They fetch one main archive, discover the private modules and inspect designated assets without executing candidate code and compare actual installed bytes. A successful inspection exits zero even with changes. JSON includes `installed`, `available`, `changed_components`, `retired_components`, `missing_packages` and `update_available`. The installed receipt describes the last successful publication. The changed list uses current disk contents, including missing files and edits under unchanged revisions.
 
 The receipt records one global `revision`, ruleset, UTC installation time and component SHA-256 hashes. Its digest hashes sorted logical paths, a tab, the corresponding lowercase SHA-256 and a newline per component. A 40-character lowercase hexadecimal Git commit in archive PAX metadata identifies the observed upstream source when available. Checkout installations use no commit claim. Documentation-only upstream changes leave installed files and receipt untouched. These measures detect differences and describe provenance. They cannot authenticate a compromised upstream. Installation trusts the selected source and HTTPS transport.
+
+`update --check` compares the toolkit. Use `sudo docker-kit doctor --check` to assess installed networkless enforcement separately. An applied update also checks an existing component and can restart its authorization units. Allow for brief Docker API errors. The Engine and its workloads stay running. After a first toolkit install alongside an independently provisioned component, use doctor to review any differences.
 
 The protected receipt establishes ownership. Unchanged obsolete modules retire automatically. Missing retired files are harmless. Unknown regular files are reported and kept. Unexpected symlinks, unsafe ownership, unsupported objects and import shadows require manual review. Do not put local Python code or bytecode in the installed library.
 
@@ -132,9 +138,9 @@ The `docker-kit.doctor/2` JSON report retains `healthy`, `engine`, `engine_statu
 
 **Repair keeps the installed revision.** Verified local files can restore a missing public receipt or file permissions. For damaged components the installer checks the original Git commit when available. A checkout or the current main archive can supply the same bytes. Every selected component hash must match protected evidence. If exact recovery fails, an interactive operator can choose to review an upgrade instead. The default cancels. `--repair --yes` never accepts this fallback or replaces local edits. To use an original checkout interactively, run its `./install.sh` and choose repair.
 
-Missing prerequisites may be installed. If APT would upgrade installed packages, review that transaction separately. Toolkit repair never adopts an Engine, restarts a daemon or changes a stack. Use the separate [Engine repair preview](engine.md) before authorizing infrastructure changes.
+Missing prerequisites may be installed. If APT would upgrade installed packages, review that transaction separately. Toolkit repair never adopts an Engine, restarts Docker or changes a stack. It can service an existing [authorization worker](networkless.md#repair-authorization). Use the separate [Engine repair preview](engine.md) before authorizing infrastructure changes.
 
-Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. Ordinary uninstall preserves both management grants for reinstall. `--purge` relinquishes both, removes the validated host YAML and keeps existing Engine configuration and networks. Finish pending transactions first. Update older tools before managed purge. Both paths retain Debian prerequisites, preserved edits, legacy settings, protected configuration backups, monitoring history, Docker, volumes, stacks and backups. Local deployment files, data and declared system accounts remain. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
+Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. Ordinary uninstall preserves both management grants for reinstall. `--purge` relinquishes both, removes the validated host YAML and keeps existing Engine configuration and networks. Finish pending transactions first. Update older tools before managed purge. Both paths retain Debian prerequisites, preserved edits, legacy settings, protected configuration backups, monitoring history, Docker, volumes, stacks and backups. Local deployment files, data and declared system accounts remain. Networkless enforcement, its systemd units and recovery records stay with Docker. Ordinary toolkit use requires no service and installs no scheduled job. Check operator schedules for obsolete references.
 
 **Custom stack root?** Purge resets discovery to `/opt`. Save the settings and suspend scheduled tasks first. Preview `sudo docker-kit uninstall --purge --dry-run`. Confirm the exact old path when prompted, or add `--yes --confirm-stack-root /srv/Stacks` with your actual path. Reinstate `stack_root` after reinstall before resuming backup, cleanup or monitoring. Review `docker-cleanup --images --dry-run`. Images for undiscovered stacks without containers can become candidates. Use `--keep` when needed.
 

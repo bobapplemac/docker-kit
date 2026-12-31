@@ -112,6 +112,28 @@ class Inspection(unittest.TestCase):
         self.spec["network_mode"] = "none"
         self.assertEqual(checks.readiness(self.inspect(networkless=True))["restore"], "ready")
 
+    def test_networkless(self):
+        for case in ({"network_mode": "service:proxy"}, {"networks": {"db": {}}},
+                     {"ports": [{"target": 80}]}, {"links": ["worker"]}, {"external_links": ["app"]}):
+            with self.subTest(case=case):
+                self.spec.clear()
+                self.inventory.clear()
+                self.spec.update({"network_mode": "host"}, **case)
+                self.failure("networkless", ("restore",), networkless=True)
+        self.spec.clear()
+        self.spec.update(network_mode="none", build={"context": "."})
+        for build in (".", {"context": "."}, {"network": "private"}):
+            self.spec["build"] = build
+            self.failure("networkless-build", (), networkless=True)
+            self.assertFalse(any(row["status"] == "fail" for row in self.inspect()))
+        for mode in ("host", "none"):
+            self.spec["build"] = {"network": mode}
+            self.assertFalse(any(row["status"] == "fail" for row in self.inspect(networkless=True)))
+        self.model["services"]["sidecar"] = {}
+        rows = self.inspect(networkless=None)
+        self.assertEqual(checks.readiness(rows)["restore"], "unknown")
+        self.assertEqual([r["status"] for r in rows if r["check"] == "networkless"], ["unknown"])
+
     def test_state_and_config_mounts(self):
         self.inventory[0]["State"]["Status"] = "paused"
         self.failure("runtime-state", ("backup",))

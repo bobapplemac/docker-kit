@@ -736,7 +736,12 @@ done < "$work/unique"
 
 inventory_error=
 printf '[]\n' > "$work/containers.json"
-if ! ids=$(local_docker 8 container ls --all --no-trunc \
+# Avoid Docker's plugin retries during a known outage. No recurring API probes.
+if [[ -d /var/lib/docker-kit-networkless ]] &&
+    { [[ ! -S /run/docker/plugins/docker-kit-networkless.sock ]] ||
+        timeout 2 systemctl is-failed --quiet docker-kit-networkless.{socket,service}; }; then
+    inventory_error='Networkless authorization unavailable. Review docker-kit doctor --check.'
+elif ! ids=$(local_docker 8 container ls --all --no-trunc \
     --filter label=com.docker.compose.project --format '{{.ID}}' 2>/dev/null); then
     inventory_error='Docker inventory unavailable. Check the running Engine and socket access.'
 elif [[ -n $ids ]]; then

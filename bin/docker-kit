@@ -75,6 +75,7 @@ usage() {
     cat <<'HELP'
 Usage:
   ./install.sh [INSTALL OPTIONS]
+  ./install.sh --repair-networkless [--dry-run | --replace-modified]
   docker-kit install [--tools-only | --with-engine | --engine-only] [--replace-modified] [ENGINE OPTIONS]
   ./install.sh --uninstall [--dry-run] [--purge [--confirm-stack-root PATH]] [--yes] [--replace-modified]
   docker-kit update [--check [--json] | --yes] [--replace-modified]
@@ -102,9 +103,10 @@ Options:
   --tools-only                   Install the toolkit without offering Engine setup.
   --with-engine                  Install or adopt Docker Engine after installing the toolkit.
   --engine-only                  Install just Docker Engine on a clean host.
+  --repair-networkless           Verify or restore existing host enforcement independently.
   --upstream | --recommended     Engine only. Upstream defaults or bounded logs
                                  and a regular-profile docker-internal bridge.
-                                 Networkless always disables bridge setup and NAT.
+                                 Networkless always enforces explicit host or none.
   --profile regular|networkless  Select the profile for Engine install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
   --adopt-network ID             Confirm the reviewed docker-internal identity.
@@ -125,12 +127,14 @@ Options:
 With no --profile, managed hosts reuse their recorded profile. On new installs,
 Proxmox VE defaults to networkless, desktops prompt for a profile, and headless
 Debian defaults to regular. Unattended desktop installs require --profile.
-Engine-only defaults to upstream settings and requires a clean host, as does
-networkless. Managed regular install adopts official Docker packages or offers
-replacement of Debian packages. Approve downtime separately. Use engine network
-to provision docker-internal without adopting Docker. Unattended installs default
-to toolkit only. Toolkit uninstall leaves Docker running. The separate engine
-uninstall command removes managed Engine packages only.
+Engine-only defaults to upstream settings. Engine-only and new networkless
+installations require a clean Engine. Use --profile networkless to adopt a
+previously commissioned, verified networkless Engine. Managed regular install
+adopts official Docker packages or offers replacement of Debian packages.
+Approve downtime separately. Use engine network for an independent shared bridge.
+Unattended installs default to toolkit only. Toolkit uninstall retains Docker and
+required enforcement. Engine uninstall removes managed Engine packages and retires
+their networkless authorization component.
 HELP
 }
 
@@ -165,7 +169,7 @@ install_kit() (
     while (( $# )); do
         case $1 in
             --help|-h) usage; return ;;
-            --tools-only|--with-engine|--engine-only|--uninstall)
+            --tools-only|--with-engine|--engine-only|--uninstall|--repair-networkless)
                 [[ $mode == offer ]] || die 'Choose a single installation or removal mode.'
                 mode=$1 ;;
             --yes|--purge) removal+=("$1") ;;
@@ -208,7 +212,9 @@ install_kit() (
     elif (( ${#removal[@]} )); then
         die '--yes, --purge and --confirm-stack-root require --uninstall.'
     fi
-    if [[ $mode == --engine-only ]]; then
+    if [[ $mode == --repair-networkless ]]; then
+        (( ! ${#engine_options[@]} )) || die 'Review networkless repair separately from Engine setup.'
+    elif [[ $mode == --engine-only ]]; then
         [[ -z $restart ]] || die 'Engine-only setup requires a clean host.'
         [[ -z $selected_subnet || $defaults != --upstream ]] || die '--subnet requires --recommended.'
     elif [[ -n $defaults ]]; then
@@ -219,7 +225,11 @@ install_kit() (
     (( EUID == 0 )) || die 'Run sudo docker-kit install.'
     if (( dry_run )); then
         [[ -x /usr/bin/python3 ]] || die 'Install Python 3 before previewing Engine changes.'
-        if [[ -n $archive ]]; then options+=(--archive "$archive"); fi
+        if [[ -n $archive ]]; then
+            options+=(--archive "$archive")
+        elif [[ $mode == --repair-networkless && $source_script != "$entry" ]]; then
+            options+=(--checkout "${source_script%/*}/..")
+        fi
         maintenance install --dry-run "$mode" "${options[@]}" -- "${engine_options[@]}"
         return
     fi
@@ -365,6 +375,7 @@ if [[ $source_script == "$entry" ]]; then library=/usr/local/lib/docker-kit; fi
 safety() { timeout -k 2 100 /usr/bin/python3 -I -B "$library/engine_safety.py" "$@"; }
 engine_apt() { /usr/bin/python3 -I -B "$library/engine_apt.py" "$@"; }
 engine() { timeout -k 2 120 /usr/bin/python3 -I -B "$library/engine.py" "$@"; }
+policy() { timeout -k 2 100 /usr/bin/python3 -I -B "$library/engine_policy.py" "$@"; }
 check_socket_activation() { /usr/bin/python3 -I -B "$library/native.py" listener; }
 active() { timeout 15 systemctl is-active --quiet docker.service; }
 unit_property() { timeout 15 systemctl show --property="$2" --value "$1"; }
@@ -428,13 +439,15 @@ legacy_targets() (
 )
 
 proxmox_host() {
-    if pkg_present pve-manager; then return 0; fi
+    if pkg_present pve-manager || pkg_present proxmox-ve || pkg_present pve-cluster ||
+        available /usr/bin/pveversion || available /etc/pve/local; then return 0; fi
     local targets
     # Read enabled sources even before apt update has fetched their indexes.
     targets=$(timeout 10 apt-get indextargets --no-release-info --format "\$(REPO_URI)" \
         'Created-By: Packages' 2>/dev/null) || targets=$(legacy_targets 2>/dev/null) ||
         die 'Cannot check for Proxmox VE. Review APT before provisioning.'
-    grep -Eq '^https?://(download|enterprise)\.proxmox\.com/debian/pve/?$' <<< "$targets"
+    [[ -n $targets ]] || die 'No enabled APT package sources. Verify the host before provisioning.'
+    grep -Eiq '^https?://([^/]*@)?(download|enterprise)\.proxmox\.com\.?(:[0-9]+)?/+debian/+pve/*$' <<< "$targets"
 }
 
 graphical_host() {
@@ -721,10 +734,9 @@ ensure_network() {
 
 networkless_check() {
     local networks
-    networks=$(local_docker network ls --format '{{.Driver}}') || return 1
-    if grep -Evq '^(host|null)?$' <<< "$networks" || ip link show dev docker0 >/dev/null 2>&1; then
-        return 1
-    fi
+    networks=$(local_docker network ls --format '{{.Name}} {{.Driver}}' | sort) || return 1
+    [[ $networks == $'host host\nnone null' && $(local_docker info --format '{{.Swarm.LocalNodeState}}') == inactive ]] &&
+        ! ip link show dev docker0 >/dev/null 2>&1
 }
 
 apt_run() {
@@ -746,7 +758,11 @@ check_interruption() {
     local mark
     check_inputs
     if [[ -z $live_mark ]] && ! active; then
-        if (( first_start )) && ! available /var/lib/docker; then
+        if (( first_start )); then
+            if available /var/lib/docker; then
+                [[ $profile == networkless && -f $block ]] || die 'Unexpected Docker data before initial startup.'
+                policy empty || die 'Cannot verify clean Docker storage.'
+            fi
             return
         fi
         die 'No live storage evidence. Review mounts and Engine storage before a deliberate native start, then retry.'
@@ -992,6 +1008,8 @@ if (( standalone )); then
     fi
     settings=${settings:-upstream}
 elif available "$temporary_state"; then
+    ! available /var/lib/docker-kit-networkless ||
+        die 'Incomplete networkless setup. Preserve first-start guards and review recovery before activation.'
     die 'Incomplete Engine-only setup. Retry ./install.sh --engine-only with the original options.'
 fi
 block=$state/block-start
@@ -1044,6 +1062,7 @@ elif [[ $operation == doctor || $operation == network ]]; then
     profile=regular
 else
     [[ $operation == install ]] || die 'Docker Kit has no managed host state.'
+    requested_profile=$profile
     if [[ -z $profile ]]; then choose_profile; fi
     kind=fresh
     if pkg_present docker-ce; then
@@ -1053,8 +1072,17 @@ else
     fi
     [[ $kind == fresh || $standalone == 0 ]] ||
         die 'Docker already exists. Engine-only setup will not take it over. Review docker-kit engine install --dry-run for adoption.'
-    [[ $kind == fresh || $profile == regular ]] ||
-        die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
+    if [[ $kind != fresh && $profile == networkless ]]; then
+        # Only resume management of a running, previously commissioned host.
+        # Never add this policy to a pre-existing Engine or infer consent on PVE.
+        [[ $kind == adopted && -d /var/lib/docker-kit-networkless ]] ||
+            die 'Networkless requires a clean installation. Cannot enroll an existing Engine.'
+        [[ $requested_profile == networkless ]] ||
+            die 'To resume management of the enforced Engine, review engine install --profile networkless --dry-run.'
+        if ! active || ! policy matches || ! policy verify; then
+            die 'Cannot confirm the existing enforced Engine. Review docker-kit doctor before adoption.'
+        fi
+    fi
 fi
 
 if [[ $operation != uninstall && $profile == regular ]] && proxmox_host; then
@@ -1066,8 +1094,21 @@ if [[ $operation != uninstall && $profile == regular ]] && proxmox_host; then
     fi
 fi
 
+retire_policy=
 if [[ $profile == networkless ]]; then
     [[ -z $subnet && -z $adopt_network ]] || die 'Networkless does not provision a shared bridge.'
+    if (( managed )); then
+        [[ -f $state/complete ]] || die 'Interrupted networkless setup. Review guards, stores and service state before native recovery.'
+        if [[ $operation == uninstall ]]; then
+            retire_policy=$(policy removal)
+        elif available /var/lib/docker-kit-networkless; then
+            policy verify || die 'Review the networkless component. Recover it with ./install.sh --repair-networkless.'
+        else
+            die 'No verified networkless installation. Historical restrictive Engines require a clean transition.'
+        fi
+    fi
+else
+    policy regular
 fi
 if [[ $profile == networkless || $standalone == 1 ]] && available /var/lib/docker-kit/network.json; then
     die 'Review the existing shared bridge authority before provisioning a new Engine.'
@@ -1109,6 +1150,9 @@ uninstall() {
     note 'Removing these packages will stop Docker and containerd. Confirm no other clients depend on them.'
     jq -r '.remove | to_entries[] | "  \(.key)  \(.value | join(" "))"' <<< "$package_plan"
     note 'Keep Docker Kit commands, daemon settings, APT source/key and workload data.'
+    if [[ $retire_policy == retire ]]; then
+        note 'Retire authorization only after package removal. Keep restricted defaults. A native reinstall would lack enforcement.'
+    fi
     engine retire removed preview
     if [[ -f $state/docker.list.original || -f $state/daemon.json.original ]]; then
         note "Original configuration backups will remain under $state."
@@ -1122,6 +1166,7 @@ uninstall() {
     safety records "$state"
     check_unit
     engine_apt apply "$package_plan" "$disk_mark" "$live_mark"
+    if [[ $retire_policy == retire ]]; then policy retire; fi
     clear_guard
     engine retire removed apply
     note 'Docker Engine packages and management state removed.'
@@ -1151,6 +1196,7 @@ elif [[ $kind == replaced ]]; then
     fi
 else
     check_fresh_host
+    if (( first_start )) && [[ $profile == networkless ]]; then policy clean; fi
     if [[ -x /usr/bin/dockerd ]]; then check_unit; fi
 fi
 
@@ -1182,6 +1228,9 @@ fi
 
 if [[ $settings == upstream && -n $subnet ]]; then die '--subnet requires --recommended.'; fi
 note "Plan: $operation $profile ($kind)."
+if [[ $profile == networkless ]]; then
+    note 'Require explicit host or none networking. Retain authorization with Docker even after toolkit removal.'
+fi
 if (( standalone )); then
     note "Engine only ($settings). No toolkit or ongoing management."
     if [[ $profile == networkless ]]; then note 'Disable automatic bridge, firewall, forwarding, masquerading and userland proxy.'; fi
@@ -1250,6 +1299,11 @@ apply_repo
 if [[ $kind == fresh ]] && ! pkg_installed docker-ce; then
     guard_start_units
     place_guard
+    if [[ $profile == networkless ]]; then
+        revision_file=$library/../REVISION
+        if [[ $source_script == "$entry" ]]; then revision_file=/usr/local/share/docker-kit/REVISION; fi
+        policy prepare "$(cat "$revision_file")"
+    fi
 fi
 if [[ $kind == fresh ]]; then
     if [[ -f $block ]]; then guard_start_units; fi
@@ -1279,6 +1333,7 @@ fi
 check_inputs
 write_daemon
 check_inputs
+if [[ $profile == networkless ]]; then policy guard; fi
 if (( transitioned )); then safety recheck "$handoff"; fi
 clear_guard
 
@@ -1312,6 +1367,7 @@ fi
 if ! pending_restart; then rm -f -- "$state/restart-from" "$state/daemon-target"; fi
 
 if [[ $profile == networkless ]]; then
+    policy active
     networkless_check || die 'Unexpected Docker networking on this networkless host.'
 fi
 

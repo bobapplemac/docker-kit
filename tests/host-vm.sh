@@ -90,6 +90,8 @@ UNIT
     systemctl daemon-reload
     printf '%s\n' 'deb http://download.proxmox.com/debian/pve trixie pve-no-subscription' > "$legacy_source"
     plan_profile networkless
+    printf '%s\n' 'deb https://DOWNLOAD.PROXMOX.COM:443/debian/pve// trixie pve-no-subscription' > "$legacy_source"
+    plan_profile networkless
     rm "$legacy_source"
 
     printf '%s\n' 'broken source' > "$legacy_source"
@@ -184,6 +186,8 @@ case $kind in
                 capture_networking > "$root/before"
                 ./install.sh --engine-only --profile networkless --upstream
                 jq -e '.bridge == "none" and (has("log-opts") | not)' /etc/docker/daemon.json
+                sha256sum -c /var/lib/docker-kit-networkless/SHA256SUMS
+                reject docker network create forbidden
                 reject bin/docker-kit engine network
                 capture_networking > "$root/after"
                 diff -u "$root/before" "$root/after"
@@ -197,6 +201,12 @@ case $kind in
         reject ./install.sh --engine-only --upstream </dev/null
         ./install.sh --tools-only
         "$entry" doctor --json | jq -e '.engine == "unmanaged" and .healthy'
+        if [[ $kind == restricted ]]; then
+            "$entry" engine doctor | grep -F 'engine install --profile networkless --dry-run'
+            output=$(printf '4\nn\n' | script -qec './install.sh' /dev/null)
+            grep -F 'Plan: install networkless (adopted).' <<< "$output"
+            [[ ! -e $state/identity ]]
+        fi
         reject "$entry" engine repair --allow-restart
         reject "$entry" engine uninstall --yes
         if [[ $kind == upstream ]]; then
@@ -451,6 +461,11 @@ grep -F 'Docker Engine     ' <<< "$output"
 [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
 "$entry" engine uninstall --dry-run
 "$entry" engine uninstall --yes
+if [[ $kind == networkless ]]; then
+    [[ ! -e /var/lib/docker-kit-networkless && ! -e /usr/local/libexec/docker-kit-networkless.py ]]
+    jq -e '.bridge == "none" and (has("authorization-plugins") | not)' /etc/docker/daemon.json
+    reject systemctl is-active --quiet docker-kit-networkless.socket
+fi
 for command in "${commands[@]}"; do [[ -x /usr/local/bin/$command ]]; done
 [[ -d /var/lib/docker && -f /etc/docker/daemon.json ]]
 if dpkg-query -W -f='${db:Status-Status}\n' docker-ce 2>/dev/null | grep -qx installed; then exit 1; fi

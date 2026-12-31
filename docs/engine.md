@@ -4,7 +4,7 @@ Use a local rootful Engine on a Debian 13 Trixie systemd host. See [installation
 
 ## Choose ownership
 
-- **Engine only** installs the official Engine, CLI, containerd, Compose and Buildx on a clean host. Manage the result with Docker, systemd and APT. No Docker Kit commands, host record or monitoring setup are installed.
+- **Engine only** installs the official Engine, CLI, containerd, Compose and Buildx on a clean host. Manage the result with Docker, systemd and APT. It installs no public commands, Engine management grant or monitoring. Networkless includes its required authorization component.
 - **Toolkit only** leaves Engine ownership unchanged. A compatible unmanaged Engine supports ordinary operations. Source lint can run without Docker. Resolved inspection needs Compose and runtime operations need a reachable daemon. Check stack-specific prerequisites with lint.
 - **Engine and toolkit** installs or explicitly adopts Docker with recommended settings. Review any package replacement and daemon restart before continuing.
 
@@ -27,9 +27,9 @@ Engine-only defaults to upstream settings. An interactive run offers a choice un
 | `--upstream` | Vendor defaults, no daemon file or shared bridge added | Vendor logging with network restrictions |
 | `--recommended` | Bounded json-file logs and shared bridge | Bounded json-file logs with network restrictions |
 
-Recommended logging rotates at 20m and retains five files per container. See [logging](#logging-and-activation). Networkless sets `bridge` to `none` and disables `iptables`, `ip6tables`, `ip-forward`, `ip-masq` and `userland-proxy` before first start. Use prebuilt images with host networking or disconnected mode. No Docker bridge DNS or published port translation is available. Review host listeners and firewall rules. Privileged users can still create networks explicitly.
+Recommended logging rotates at 20m and retains five files per container. See [logging](#logging-and-activation). [Networkless](networkless.md) requires explicit `host` or `none` networking and rejects Docker-managed networks and port publication. Use the same explicit choices for build steps. A host-side authorization component enforces this profile even after toolkit removal. Earlier restrictive installations need a [clean transition](networkless.md#start-clean).
 
-Managed hosts reuse the recorded profile. The shared bridge has its own assignment and approval. On a new host, detected Proxmox VE (pve-manager or an enabled official PVE APT source) defaults to networkless. Regular installation there requires typing `regular` at a terminal. A graphical login or configured display manager prompts for a profile and requires explicit `--profile` in automation. Other hosts default to regular. Networkless requires a clean host. Profile migration is unsupported.
+Managed hosts reuse the recorded profile. The shared bridge has its own assignment and approval. On a new host, detected Proxmox VE (PVE packages, installation paths or an enabled official PVE APT source) defaults to networkless. An inconclusive APT check stops regular provisioning. Regular installation on PVE requires typing `regular` at a terminal. A graphical login or configured display manager prompts for a profile and requires explicit `--profile` in automation. Other hosts default to regular. Networkless requires a clean host. Profile migration is unsupported.
 
 ## Share a network without adopting the Engine
 
@@ -69,6 +69,8 @@ sudo docker-kit engine install --dry-run
 sudo docker-kit engine install
 sudo docker-kit engine repair --dry-run
 ```
+
+For the regular profile, use the commands above. To regain management of a running, previously commissioned networkless Engine, explicitly include `--profile networkless` in both install commands. Docker Kit must verify the retained policy first. No deployment is converted between profiles.
 
 When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. Adoption leaves an independent bridge alone by default. Review that separately or use `--adopt-network ID` for a compatible bridge. Use `--skip-network` for separate Engine maintenance on a host with managed networking.
 
@@ -120,13 +122,13 @@ Ordinary toolkit removal preserves both grants for reinstallation. [Purge](host.
 
 `sudo docker-kit engine uninstall --dry-run` lists the five managed official packages, versions and architectures. Review any shared users of Docker, containerd or runc. An extra containerd namespace, detected competing consumer, separate rootless extras, mixed installation or incomplete package state requires manual review. Local observations cannot prove exclusive use. If unsure, keep the packages.
 
-Applying the same command without `--dry-run` requires typing `uninstall` or explicitly passing `--yes`. It stops Docker and removes the five packages. This retires both grants. Data, daemon configuration, APT settings, recorded subnet and toolkit remain. No automatic dependency cleanup runs. On both removal and Debian replacement, Docker Kit checks the actual APT transaction immediately before dpkg. An additional package action, changed version or unavailable proof stops authorization. Check `dpkg --audit`, review package owners and inspect the proposed changes with native `apt-get -s` if the host needs other work.
+Applying the same command without `--dry-run` requires typing `uninstall` or explicitly passing `--yes`. It stops Docker and removes the five packages. This retires both grants. Data, APT settings, recorded subnet and toolkit remain. The daemon file stays in place. After managed removal of an enforced Engine, the installer retires the authorization component and removes only its registration. The remaining six settings alone cannot provide enforcement on a later native reinstall. No automatic dependency cleanup runs. On both removal and Debian replacement, Docker Kit checks the actual APT transaction immediately before dpkg. An additional package action, changed version or unavailable proof stops authorization. Check `dpkg --audit`, review package owners and inspect the proposed changes with native `apt-get -s` if the host needs other work.
 
 **Upgrading from r22 or earlier.** The toolkit update leaves Engine records alone. A managed installation without an exact package grant can continue using Docker. To authorize managed removal later, review `sudo docker-kit engine install --dry-run` first. Run the separate install only if you intend to confirm management and accept the proposed settings. Independent installations can use native APT.
 
 ## Recovery
 
-Check `systemctl status docker.service docker.socket`, `journalctl -u docker.service` and `dpkg --audit`. Leave first-start guards in place. An interrupted clean install can be retried with the original settings, profile and subnet while the guards are intact and the host has no activated storage. Interrupted Engine-only setup keeps recovery files under `/var/lib/docker-kit-engine-setup` until completion. Managed installation keeps records in `/var/lib/docker-kit/host`, including original daemon and legacy repository files when changed.
+Check `systemctl status docker.service docker.socket`, `journalctl -u docker.service` and `dpkg --audit`. Leave first-start guards in place. For interrupted [networkless provisioning](networkless.md#repair-authorization), preserve the first-start guards and recover under administrator control. An interrupted clean regular install can be retried with the original settings, profile and subnet while the guards are intact and the host has no activated storage. Interrupted Engine-only setup keeps recovery files under `/var/lib/docker-kit-engine-setup` until completion. Managed installation keeps records in `/var/lib/docker-kit/host`, including original daemon and legacy repository files when changed.
 
 If package replacement was interrupted after removal began, preserve the records and guard files. Verify both storage roots, the original image store and every affected mount before attempting native recovery. Review installed versions and package state separately. Restore the original host snapshot or reconcile the storage, configuration, units and matching packages under administrator control. A package transaction can leave partial changes. Never discard a guard or start Docker just to clear an error.
 

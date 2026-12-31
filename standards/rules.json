@@ -470,6 +470,12 @@
         "restore-start"
       ]
     },
+    "networkless-build": {
+      "rule": "NET-06",
+      "stage": "resolved",
+      "severity": "warning",
+      "required_by": []
+    },
     "runtime-path": {
       "rule": "ID-01",
       "stage": "runtime",

@@ -14,6 +14,8 @@ A fresh host offers Docker Engine and Docker Kit together. With Docker already p
 
 For a managed host, use `sudo docker-kit doctor --check` after updates. Review [Engine settings and bridge ownership](docs/engine.md) separately. A toolkit update leaves Docker and its networks running with their current settings.
 
+For infrastructure hosts, [networkless Docker](docs/networkless.md) enforces explicit `host` or `none` networking through the Engine. It requires a clean Docker installation. The small host-side authorization component stays with Docker when you remove the tools.
+
 **Upgrading from r19?** Keep your v1 recovery points. Review the [migration steps](docs/host.md#migrate-earlier-installations) for Debian's `python3-croniter` and the retired backup age settings. The [monitor](docs/monitor.md#backup-health) now checks starts against the actual jobs in `/etc/cron.d/docker-kit-backup`. Existing cron files stay in place.
 
 ## Prepare a trusted recipe

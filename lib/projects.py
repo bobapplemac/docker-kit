@@ -334,7 +334,6 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
             networkless = checks.host_profile() == "networkless"
         except ValueError:
             networkless = None
-            note(data, "profile", "Host network profile is unavailable.", result="unknown")
     facts = checks.inspect(full, expected, path.parent, selected, active_model=active, networkless=networkless,
                            files=[r.args.file for r in reviews], preferences=reviews[0].preferences)
     data["readiness"] = checks.readiness(facts)

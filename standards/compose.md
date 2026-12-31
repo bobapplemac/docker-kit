@@ -104,9 +104,9 @@ Prefer the host-gateway mapping on compatible bridge services for consistent acc
 
 Use `ports` for publication and `expose` for internal listener documentation. Include explicit transport protocols. Short entries may be quoted or unquoted. Keep quoting consistent across ports and expose throughout the file. Either quote style counts. Long mappings specify protocol separately. Prefer narrow host bindings such as `"127.0.0.1:8080:80/tcp"`. Group ports logically. Expose does not enforce access control.
 
-On a networkless host use host networking or disconnected `none`. Avoid bridge attachments and published ports. Document host listeners with expose or comments and check host collisions and firewall policy. Host and disconnected services have no independent bridge alias. Do not assume a bridge gateway exists.
+On a Docker Kit networkless host explicitly specify `network_mode: host` or `network_mode: none` on every service. Omit networks, shared namespaces, links and port publication. Document host listeners with `expose` or comments and check collisions and firewall policy. Host and disconnected services have no independent bridge alias or guaranteed bridge gateway. For local builds on this profile, also choose `build.network: host` or `build.network: none` for execution steps. Image acquisition is separate. Regular hosts do not require an explicit build network.
 
-A service sharing another service's network namespace depends on that owner's lifecycle. Put listeners' published ports, expose entries, network attachments, aliases and host mappings on the owner. Omit independent hostname, DNS and network configuration on the consumer. Recheck consumers when recreating the owner.
+On regular hosts a service sharing another service's network namespace depends on that owner's lifecycle. Put listeners' published ports, expose entries, network attachments, aliases and host mappings on the owner. Omit independent hostname, DNS and network configuration on the consumer. Recheck consumers when recreating the owner.
 
 Related rules · NET-01, NET-02, NET-03, NET-04, NET-05, NET-06, NET-07, NET-08
 
