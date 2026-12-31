@@ -104,7 +104,7 @@ Options:
   --replace-modified             Authorize replacing or removing listed local implementation edits.
   --json                         Emit machine-readable inspection results.
   --purge                        Also remove the host YAML on uninstall.
-  --allow-restart                Approve replacement, restart, or recovery (install/repair).
+  --allow-restart                Approve required downtime for replacement or restart.
   --defer-restart                Stage settings for a planned restart (install/repair).
                                  Cannot be combined with --allow-restart.
   --yes                          Approve proposed changes. Local edits still need review.
@@ -137,8 +137,10 @@ maintenance() {
         # shellcheck source=/dev/null
         . /etc/os-release
         [[ $ID == debian && ${VERSION_ID:-} == 13 ]] || die 'Install python3 before continuing.'
+        audit=$(dpkg --audit)
+        [[ -z $audit ]] || die 'Resolve outstanding dpkg actions before installing prerequisites.'
         apt-get -o APT::Update::Error-Mode=any update </dev/null
-        DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove --no-install-recommends install python3 </dev/null
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -y --no-remove --no-install-recommends install python3 </dev/null
     fi
     [[ -f $library/install.py && -x /usr/bin/python3 ]] || die 'Missing installer or Python. Rerun the curl bootstrap.'
     /usr/bin/python3 -I -B "$library/install.py" "$action" "$@"
@@ -193,7 +195,6 @@ install_kit() (
     if [[ $mode == --engine-only ]]; then
         [[ -z $restart ]] || die 'Engine-only setup requires a clean host.'
         [[ -z $selected_subnet || $defaults != --upstream ]] || die '--subnet requires --recommended.'
-        if (( dry_run )); then engine_options+=(--engine-only); fi
     elif [[ -n $defaults ]]; then
         die '--upstream and --recommended require --engine-only.'
     elif [[ $mode != --with-engine ]] && (( dry_run || ${#engine_options[@]} )); then
@@ -201,7 +202,9 @@ install_kit() (
     fi
     (( EUID == 0 )) || die 'Run sudo docker-kit install.'
     if (( dry_run )); then
-        bash "$source_script" engine install --dry-run "${engine_options[@]}"
+        [[ -x /usr/bin/python3 ]] || die 'Install Python 3 before previewing Engine changes.'
+        if [[ -n $archive ]]; then options+=(--archive "$archive"); fi
+        maintenance install --dry-run "$mode" "${options[@]}" -- "${engine_options[@]}"
         return
     fi
 
@@ -322,13 +325,21 @@ atomic_write() {
     mv -fT -- "$tmp" "$target"
     tmp=
 }
-trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+handoff=
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi; if [[ -n $handoff ]]; then rm -f -- "$handoff"; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+library=${source_script%/*}/../lib
+if [[ $source_script == "$entry" ]]; then library=/usr/local/lib/docker-kit; fi
+safety() { timeout -k 2 100 /usr/bin/python3 -I -B "$library/engine_safety.py" "$@"; }
+engine_apt() { /usr/bin/python3 -I -B "$library/engine_apt.py" "$@"; }
+check_socket_activation() { /usr/bin/python3 -I -B "$library/native.py" listener; }
 active() { timeout 15 systemctl is-active --quiet docker.service; }
 unit_property() { timeout 15 systemctl show --property="$2" --value "$1"; }
-local_docker() { timeout 30 /usr/bin/docker --host unix:///var/run/docker.sock "$@"; }
+local_docker() {
+    check_socket_activation && timeout 30 /usr/bin/docker --host unix:///var/run/docker.sock "$@"
+}
 check_context() {
     [[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] ||
         die 'Unset DOCKER_HOST and DOCKER_CONTEXT before managing this local host.'
@@ -686,16 +697,7 @@ check_guard_files() {
         fi
     done
 }
-place_guard() {
-    local unit path
-    : > "$block"
-    for unit in docker.service docker.socket; do
-        path=$(guard_file "$unit")
-        install -d -m 0755 -- "${path%/*}"
-        guard_contents | atomic_write "$path" 0644
-    done
-    timeout 30 systemctl daemon-reload
-}
+place_guard() { safety guard "$state"; }
 clear_guard() {
     local unit path
     if [[ ! -f $block ]]; then return 0; fi
@@ -767,8 +769,32 @@ networkless_check() {
 }
 
 apt_run() {
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30 \
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=30 \
         -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+}
+
+disk_mark=
+live_mark=
+package_plan=
+first_start=0
+check_inputs() {
+    local current
+    current=$(safety disk) || die 'Check the Docker configuration file and its permissions.'
+    [[ $current == "$disk_mark" ]] || die 'Daemon configuration changed after review. Inspect it and retry.'
+}
+
+check_interruption() {
+    local mark
+    check_inputs
+    if [[ -z $live_mark ]] && ! active; then
+        if (( first_start )) && ! available /var/lib/docker; then
+            return
+        fi
+        die 'No live storage evidence. Review mounts and Engine storage before a deliberate native start, then retry.'
+    fi
+    mark=$(safety live "$disk_mark" <<< "$candidate") || die 'Cannot authorize Engine interruption.'
+    [[ -z $live_mark || $mark == "$live_mark" ]] || die 'Docker or workload evidence changed. Review the plan again.'
+    live_mark=$mark
 }
 
 install_packages() {
@@ -778,6 +804,9 @@ install_packages() {
         if ! pkg_installed "$package"; then needed+=("$package"); fi
     done
     (( ${#needed[@]} || ${#native_installed[@]} )) || return 0
+    local audit
+    audit=$(dpkg --audit)
+    [[ -z $audit ]] || die 'Resolve pending package transactions with the administrator first.'
     apt_run -o APT::Update::Error-Mode=any update
     local -a requests=()
     for package in "${needed[@]}"; do
@@ -794,6 +823,7 @@ install_packages() {
         requests+=("$package=$version")
     done
     local -a removal_policy=(--no-remove)
+    local -a versions_requested=("${requests[@]}")
     if (( ${#native_installed[@]} )); then
         removal_policy=()
         for package in "${native_installed[@]}"; do requests+=("$package-"); done
@@ -804,9 +834,16 @@ install_packages() {
         die 'Installing Docker would change an installed package version. Resolve prerequisites separately.'
     fi
     check_removals "$transaction" "${native_installed[@]}"
-    if [[ $kind == replaced && ! -f $state/complete ]]; then place_guard; fi
-    apt_run -y "${removal_policy[@]}" --no-install-recommends \
-        -o Dpkg::Options::=--force-confold install "${requests[@]}"
+    check_interruption
+    if (( ${#native_installed[@]} )); then
+        [[ -n $package_plan ]] || die 'Debian removal was not reviewed.'
+        handoff=$(mktemp /run/docker-kit-storage.XXXXXXXX)
+        safety freeze "$disk_mark" "$live_mark" > "$handoff"
+        engine_apt apply "$package_plan" "$disk_mark" "$live_mark" "${versions_requested[@]}"
+    else
+        apt_run -y --no-remove --no-install-recommends \
+            -o Dpkg::Options::=--force-confold install "${requests[@]}"
+    fi
     check_adopt_packages
 }
 
@@ -894,7 +931,19 @@ guard_start_units() {
 
 check_fresh_host() {
     local unit path listeners
-    if [[ -f $state/identity ]]; then return; fi
+    if [[ -f $state/identity ]]; then
+        if [[ -f $state/complete ]] || active; then return; fi
+        if [[ ! -f $block || -e $state/daemon-keys.json || -e $state/packages.json ]] ||
+            available /var/lib/docker || available "$daemon"; then
+            die 'Cannot establish an uninterrupted first-start guard. Recover the existing storage and service manually.'
+        fi
+        for unit in docker.service docker.socket; do
+            [[ -f $(guard_file "$unit") ]] || die 'Incomplete first-start guard. Review native recovery.'
+        done
+        guard_start_units
+        first_start=1
+        return
+    fi
     if available /usr/bin/dockerd || available /usr/sbin/dockerd; then
         die 'An existing dockerd binary is outside the supported Docker packages. Review its installation first.'
     fi
@@ -910,11 +959,12 @@ check_fresh_host() {
             die 'An existing Docker socket listener is outside the supported Docker packages. Review its installation first.'
         fi
     fi
+    ! available "$daemon" || die 'Existing daemon configuration. Review native recovery before first start.'
+    for path in /var/lib/docker /var/lib/containerd; do
+        ! available "$path" || die "Preserved state at $path. Verify storage and recover the Engine manually."
+    done
+    first_start=1
     if (( standalone )) || [[ $profile == networkless ]]; then
-        [[ ! -e $daemon ]] || die 'This setup requires a clean Docker configuration.'
-        for path in /var/lib/docker /var/lib/containerd; do
-            [[ ! -e $path ]] || die "This setup found existing data at $path."
-        done
         ! ip link show dev docker0 >/dev/null 2>&1 || die 'A pre-existing docker0 requires administrator review.'
     fi
 }
@@ -922,7 +972,7 @@ check_fresh_host() {
 verify_daemon() {
     local elapsed
     for ((elapsed=0; elapsed<10; elapsed++)); do
-        if timeout 3 /usr/bin/docker --host unix:///var/run/docker.sock info --format '{{.ServerVersion}}' \
+        if check_socket_activation && timeout 3 /usr/bin/docker --host unix:///var/run/docker.sock info --format '{{.ServerVersion}}' \
             >/dev/null 2>&1; then return 0; fi
         sleep 1
     done
@@ -976,6 +1026,7 @@ for path in "${state%/*}" "$state"; do
     fi
 done
 regular_file "$state/identity"
+safety records "$state"
 managed=0
 recorded_subnet=
 if [[ -f $state/identity ]]; then
@@ -1045,17 +1096,6 @@ if [[ $kind == replaced && -f $state/replacement.json ]]; then
     snapshotter=$(jq -er 'if .snapshotter then "true" else "false" end' <<< "$replacement")
 fi
 
-check_socket_activation() {
-    if ! active; then
-        # A read-only check must not start a stopped socket-activated daemon.
-        if timeout 15 systemctl is-active --quiet docker.socket &&
-            ! ss -H -xlpn | grep -E '[[:space:]]/(var/)?run/docker\.sock[[:space:]].*"dockerd"' >/dev/null; then
-            die 'Docker socket awaits activation. Start the daemon before checking runtime operations.'
-        fi
-        note 'docker.service is inactive. Checking the local socket directly.'
-    fi
-}
-
 ensure_network() {
     plan_network
     if [[ $operation == network ]]; then note "docker-internal: $network_action."; fi
@@ -1084,7 +1124,7 @@ doctor() {
     if (( ! managed )); then
         note 'Docker Engine is independently managed.'
         local result=0
-        if ! local_docker compose version; then
+        if ! timeout 15 /usr/bin/docker --host unix:///dev/null compose version; then
             note 'Compose unavailable. Resolved inspection and Compose operations require the plugin.'
             result=1
         fi
@@ -1130,21 +1170,23 @@ doctor() {
 }
 
 uninstall() {
-    local package transaction answer
-    local -a installed=()
-    [[ $kind != replaced || -f $state/complete ]] ||
-        die 'Package replacement is incomplete. Finish or recover the migration before uninstalling.'
-    for package in "${packages[@]}" docker-ce-rootless-extras; do
-        if pkg_present "$package"; then installed+=("$package"); fi
-    done
-    if (( ${#installed[@]} )); then
-        transaction=$(apt_run -s -o APT::Get::AutomaticRemove=false remove "${installed[@]}") ||
-            die 'APT could not plan removal.'
-        check_removals "$transaction" "${installed[@]}"
-        note "APT package removal will stop Docker and remove: ${installed[*]}."
-    else
-        note 'No official Docker packages remain.'
-    fi
+    local transaction answer
+    [[ -f $state/complete && ! -f $block ]] || die 'Incomplete Engine installation. Finish recovery before removal.'
+    [[ -f $state/packages.json ]] || die 'No exact package grant. Review engine install to confirm ownership or use native APT.'
+    [[ ! -f $state/restart-from ]] || die 'Resolve pending daemon activation before package removal.'
+    check_conflicts
+    (( ! ${#native_installed[@]} )) || die 'Mixed package families require native review.'
+    check_adopt_packages
+    check_unit
+    disk_mark=$(safety disk)
+    live_mark=$(safety live "$disk_mark" </dev/null)
+    package_plan=$(engine_apt review remove "${packages[@]}")
+    transaction=$(apt_run -s -o APT::Get::AutomaticRemove=false remove "${packages[@]}") ||
+        die 'APT could not plan removal.'
+    check_removals "$transaction" "${packages[@]}"
+    ! grep -Eq '^(Inst|Conf|Purg) ' <<< "$transaction" || die 'Unexpected package actions. Review with native APT.'
+    note 'Removing these packages will stop Docker and containerd. Confirm no other clients depend on them.'
+    jq -r '.remove | to_entries[] | "  \(.key)  \(.value | join(" "))"' <<< "$package_plan"
     note 'Keep Docker Kit commands, daemon settings, APT source/key and workload data.'
     if [[ -f $state/docker.list.original || -f $state/daemon.json.original ]]; then
         note "Original configuration backups will remain under $state."
@@ -1155,11 +1197,11 @@ uninstall() {
         read -r -p 'Type uninstall to remove Docker Engine: ' answer || die 'Engine removal cancelled.'
         [[ $answer == uninstall ]] || die 'Uninstall cancelled.'
     fi
-    if (( ${#installed[@]} )); then
-        apt_run -y -o APT::Get::AutomaticRemove=false remove "${installed[@]}"
-    fi
+    safety records "$state"
+    check_unit
+    engine_apt apply "$package_plan" "$disk_mark" "$live_mark"
     clear_guard
-    rm -f -- "$state"/{complete,daemon-keys.json,daemon-was-absent,daemon-target,restart-from,entry.sha256,identity,replacement.json}
+    rm -f -- "$state"/{complete,daemon-keys.json,daemon-was-absent,daemon-target,restart-from,entry.sha256,identity,replacement.json,packages.json}
     if [[ -f $state/docker.list.original ]]; then
         # Archive separately from active migration state.
         mv -- "$state/docker.list.original" "$(mktemp -- "$state/docker.list.backup.XXXXXXXX")"
@@ -1176,18 +1218,23 @@ case $operation in
 esac
 
 check_conflicts
+if [[ -f $state/complete ]]; then
+    check_adopt_packages
+    (( ! ${#native_installed[@]} )) || die 'Mixed package families. Review with native APT.'
+fi
 if [[ $operation == repair && ! -f $state/complete ]]; then
     die 'Installation was interrupted. Retry install with the same original options.'
 fi
 if [[ $kind == adopted ]]; then
     check_adopt_packages
     check_unit
-    if [[ $operation == repair ]] && ! active && [[ ! -f $state/restart-from ]]; then
-        die 'Start the existing Docker service under your current policy before adoption or repair.'
-    fi
 elif [[ $kind == replaced ]]; then
     prepare_replacement
     if pkg_installed docker-ce; then check_unit; fi
+    if [[ ! -f $state/complete ]]; then
+        (( ${#native_installed[@]} )) || die 'Interrupted package replacement. Preserve startup guards and verify both storage domains before native recovery.'
+        package_plan=$(engine_apt review replace "${native_installed[@]}")
+    fi
 else
     check_fresh_host
     if [[ -x /usr/bin/dockerd ]]; then check_unit; fi
@@ -1199,8 +1246,13 @@ if (( ! standalone )) && [[ -f $entry ]]; then
 fi
 
 check_repo
+disk_mark=$(safety disk)
+if [[ -f $state/daemon-target && $disk_mark != "$(cat "$state/daemon-target")" ]]; then
+    die 'Previously staged daemon settings changed. Review and reconcile the saved target before retrying.'
+fi
 plan_daemon
 if [[ -x /usr/bin/dockerd || ( $kind == replaced && -x /usr/sbin/dockerd ) ]]; then validate_daemon; fi
+if active; then check_interruption; fi
 if [[ $profile == regular && $settings == recommended ]]; then
     if active; then
         plan_network
@@ -1245,23 +1297,15 @@ if need_restart; then
         note 'Activating these settings requires restarting Docker and may interrupt running containers.'
     fi
 fi
-if [[ $kind == adopted ]] && ! active && [[ ! -f $state/restart-from ]]; then
-    note 'Docker Engine is stopped. Start it to complete adoption.'
+if (( ! first_start )) && ! active; then
+    note 'Docker is inactive. Review storage before deliberate native startup. Live evidence is required to apply this plan.'
 fi
 if [[ $profile == regular && $settings == recommended ]]; then note "docker-internal: $network_action."; fi
 if (( ! standalone )) && [[ ! -f $entry ]]; then note "Install the command at $entry."; fi
-(( ! dry )) || exit 0
-
-if [[ $kind == adopted && $operation == install ]] && ! active && [[ ! -f $state/restart-from ]] &&
-    (( ! allow_restart )); then
-    [[ -t 0 && $defer_restart == 0 ]] ||
-        die 'Docker Engine is stopped. Approve starting it with --allow-restart.'
-    read -r -p 'Start Docker Engine to complete adoption? [y/N] ' answer || answer=''
-    case ${answer,,} in
-        y|yes) allow_restart=1 ;;
-        *) die 'Engine adoption cancelled.' ;;
-    esac
+if (( ! standalone )) && [[ $operation == install && ! -f $state/packages.json ]]; then
+    note "Manage official packages: ${packages[*]}. Removal requires separate approval."
 fi
+(( ! dry )) || exit 0
 
 if [[ $kind == replaced && ! -f $state/complete ]] && (( ! allow_restart )); then
     (( ! defer_restart )) || die 'Debian package replacement requires a maintenance window and cannot defer restart.'
@@ -1271,10 +1315,7 @@ if [[ $kind == replaced && ! -f $state/complete ]] && (( ! allow_restart )); the
     case $answer in y|Y|yes|YES) allow_restart=1 ;; *) die 'Installation cancelled.' ;; esac
 fi
 require_restart_choice
-if ! active && [[ -f $state/complete || -f $state/restart-from ]] && (( ! allow_restart )); then
-    die 'Docker is inactive. Review its status and approve a recovery start with --allow-restart.'
-fi
-
+check_interruption
 if (( ! managed )); then
     install -d -m 0700 -- "$state"
     if (( standalone )); then printf '%s\n' "$settings" | atomic_write "$state/settings" 0600; fi
@@ -1297,42 +1338,58 @@ if [[ $kind == fresh ]]; then
     install_packages
     if [[ -f $block ]]; then guard_start_units; fi
 fi
-if [[ $kind == adopted ]]; then install_packages; fi
+if [[ $kind == adopted || ( $kind == replaced && -f $state/complete ) ]]; then install_packages; fi
+transitioned=0
 if [[ $kind == replaced && ! -f $state/complete ]]; then
     install_packages
     if [[ -f $block ]]; then guard_start_units; fi
     restore_enablement
+    safety recheck "$handoff"
+    transitioned=1
 fi
 
 check_unit
+if [[ -f $block ]]; then safety guarded "$state"; fi
+check_inputs
 plan_daemon
 require_restart_choice
 validate_daemon
+if (( ! transitioned )); then check_interruption; fi
 if [[ ! -f $state/daemon-keys.json ]]; then
     if [[ ! -f $daemon ]]; then : > "$state/daemon-was-absent"; fi
     printf '%s\n' "$owned" | atomic_write "$state/daemon-keys.json" 0600
 fi
+check_inputs
 write_daemon
+if (( daemon_change )); then
+    disk_mark=$(jq . <<< "$candidate" | sha256sum | cut -d ' ' -f 1)
+fi
+check_inputs
+if (( transitioned )); then safety recheck "$handoff"; fi
 clear_guard
 
 if pending_restart; then
     if (( allow_restart )); then
+        check_interruption
         note 'Restarting Docker to apply daemon settings.'
-        checksum "$daemon" | atomic_write "$state/daemon-target" 0600
         timeout 120 systemctl restart docker.service ||
             die 'Docker restart failed. Inspect the journal, then retry the operation.'
     elif ! active; then
-        die 'Docker is down with staged settings. Review the failure and approve a recovery start.'
+        die 'Docker is down with staged settings. Review storage and service state before native recovery.'
     else
         note 'Daemon defaults are staged. Apply them at the next planned Docker restart.'
     fi
 elif ! active; then
-    if [[ -f $state/complete ]]; then
-        (( allow_restart )) || die 'Docker is inactive. Approve a recovery start with --allow-restart.'
-    fi
+    [[ -z $live_mark || $transitioned == 1 ]] || die 'Docker stopped during maintenance. Inspect storage before recovery.'
+    check_inputs
+    if (( transitioned )); then safety recheck "$handoff"; fi
+    [[ ! -f $state/complete ]] || die 'Docker is inactive. Verify storage before native recovery.'
     timeout 120 systemctl start docker.service || die 'Docker service failed to start. Check the journal.'
 fi
 verify_daemon
+if [[ -n $live_mark ]]; then
+    safety live "$disk_mark" <<< "$candidate" >/dev/null
+fi
 if [[ $kind == replaced && ! -f $state/complete ]]; then
     expected_storage=$(jq -c 'del(.units)' <<< "$replacement")
     [[ $(engine_storage) == "$expected_storage" ]] ||
@@ -1351,6 +1408,8 @@ if (( standalone )); then
     rmdir -- "$state"
     note 'Docker Engine installed. Manage it independently with Docker and APT.'
 else
+    if [[ $operation == install ]]; then grant=$(engine_apt receipt); fi
     : > "$state/complete"
+    if [[ $operation == install ]]; then printf '%s\n' "$grant" | atomic_write "$state/packages.json" 0600; fi
     note "Docker Kit $profile profile is configured. Run docker-kit engine doctor to check it."
 fi

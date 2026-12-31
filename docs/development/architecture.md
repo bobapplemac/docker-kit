@@ -52,6 +52,10 @@ Keep separate commands where failures demand different recovery.
 
 ## Host and distribution
 
+Check the local Unix listener in `native.py` before Engine contact. Source resolution uses an inert endpoint. Accept a visible dockerd listener independently of systemd. With restricted process visibility, require corroboration from the active local service. Keep activation deliberate. As with storage inspection, a concurrent administrator can change the host between observation and use.
+
+`engine_safety.py` shares the Linux live mount comparison with backup and verifies the storage choice of the running service. `engine_apt.py` authorizes one destructive package transaction using [APT protocol v3](https://manpages.debian.org/trixie/apt/apt.conf.5.en.html). Compare the complete multiset of actions before dpkg. Never log the configuration stream or install a persistent hook. Retain APT as the package manager and trust the host's root-controlled repositories, hooks and package scripts.
+
 Distinguish Engine capability, Engine ownership and permission to manage a shared bridge. A compatible unmanaged Engine can run stacks and support toolkit operations. Engine-only provisioning creates no ongoing management obligation. Adopting packages, changing daemon settings, replacing a package family and restarting a daemon have separate consequences. Toolkit removal must leave Engine and applications intact. See [Engine management](../engine.md).
 
 Guard package-triggered daemon and socket startup before first networkless activation. Verify actual forwarding, bridge and firewall state. Preserve unrelated host policy and account for both Docker and containerd storage when reviewing a package transition.

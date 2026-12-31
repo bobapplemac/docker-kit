@@ -42,6 +42,7 @@ def identity(tag):
 
 
 def engine(args, source=subprocess.DEVNULL):
+    native.require_runtime()
     with tempfile.TemporaryDirectory(dir="/tmp") as home:
         proc = subprocess.run([*images.DOCKER, "image", *args], cwd="/", stdin=source, timeout=7200,
                               env=dict(PATH="/usr/bin:/bin", HOME=home, DOCKER_CONFIG=home, LC_ALL="C"),

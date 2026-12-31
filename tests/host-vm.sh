@@ -336,7 +336,7 @@ COMPOSE
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
         if output=$(printf '4\ny\nn\n' | script -qec './install.sh' /dev/null); then exit 1; fi
-        grep -F 'Start Docker Engine to complete adoption? [y/N]' <<< "$output"
+        grep -F 'Review storage before deliberate native startup' <<< "$output"
         [[ ! -e $state ]]
         reject systemctl is-active --quiet docker.service
         systemctl start docker.service

@@ -40,6 +40,7 @@ Use `--help` for the scenario list. Bootstrap requires a clean machine without D
 | Baseline | Test inside the guest | What to verify |
 |---|---|---|
 | Fresh Debian | `sudo tests/bootstrap-vm.sh --disposable-vm` | Checkout and streamed bootstrap, interruption recovery, local edits, exact repair and removal |
+| Independent official CE 29, default containerd store, no toolkit or daemon file, BusyBox 1.37 image and Debian python3-pexpect | `sudo tests/run.sh --integration --disposable-vm engine-safety` | Standalone file, directory and mount changes, missing evidence, adoption, altered APT removal, extra runtime users, armed socket and monitoring recovery |
 | Fresh clone for each profile or adoption scenario | `sudo tests/host-vm.sh --disposable-vm regular` | Repeatability and service state. Repeat separately with the other scenarios in [host-vm.sh](../../tests/host-vm.sh). |
 | Compose plugin and working namespace isolation | `KIT_NATIVE_TESTS=1 python3 -B -m unittest discover -s tests` | Real interpolation and controlled input selection |
 | Idle regular Engine without running containers or monitor history, installed host file, local busybox:1.37 and unused /srv/kit-settings-proof | `sudo tests/settings-vm.sh --disposable-vm` | Custom discovery root, ignored inventory, explicit archive, blocked storage, drift and monitoring |

@@ -341,6 +341,8 @@ def prerequisites(missing):
     os_release = platform.freedesktop_os_release()
     require(os_release.get('ID') == 'debian' and os_release.get('VERSION_ID') == '13',
             'Automatic prerequisite installation requires Debian 13 Trixie.')
+    require(not subprocess.check_output(['dpkg', '--audit'], timeout=30),
+            'Resolve outstanding package operations before installing prerequisites.')
     apt = ['apt-get', '-o', 'DPkg::Lock::Timeout=30', '-o', 'Acquire::http::Timeout=20',
            '-o', 'Acquire::https::Timeout=20', '-o', 'Acquire::Retries=2']
     print('Installing missing prerequisites:', *missing, flush=True)
@@ -349,10 +351,10 @@ def prerequisites(missing):
     plan = ['--no-remove', '--no-install-recommends', '-o',
             'Dpkg::Options::=--force-confold', 'install', *missing]
     simulation = subprocess.run(apt + ['-s', *plan], capture_output=True, check=True, timeout=60)
-    require(not re.search(rb'^Inst [^ ]+ \[', simulation.stdout, re.M),
-            'APT would upgrade installed packages. Review dependencies separately.')
+    require(not re.search(rb'^(Inst [^ ]+ \[|(?:Inst|Conf) (?:docker|containerd|runc))', simulation.stdout, re.M),
+            'APT would change installed packages or the Engine. Review dependencies separately.')
     subprocess.run(apt + ['-y', *plan],
-                   env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'),
+                   env=dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_SUSPEND='1'),
                    stdin=subprocess.DEVNULL, check=True)
     require(not missing_packages(missing), 'Incomplete APT installation.')
     print('Installed dependencies.')
@@ -516,7 +518,7 @@ def doctor(args, issues, current, modified, missing, pending):
     status = 'absent'
     if host != 'absent':
         status = 'unchecked'
-        if pending or FIXED['bin/docker-kit'] in modified or 'bin/docker-kit' not in current:
+        if pending or modified or not {'bin/docker-kit', 'lib/engine_safety.py', 'lib/native.py'} <= current.keys():
             detail = 'Engine checks unavailable. Repair Docker Kit first.'
         else:
             try:
@@ -558,7 +560,7 @@ def menu(existing, issues, ledger):
     if os.access('/usr/bin/docker', os.X_OK):
         try:
             with tempfile.TemporaryDirectory() as home:
-                compose = subprocess.run(['/usr/bin/docker', 'compose', 'version'], capture_output=True,
+                compose = subprocess.run(['/usr/bin/docker', '--host', 'unix:///dev/null', 'compose', 'version'], capture_output=True,
                                          env=dict(PATH='/usr/bin:/bin', HOME=home, DOCKER_CONFIG=home),
                                          timeout=10).returncode == 0
         except subprocess.TimeoutExpired:
@@ -587,12 +589,25 @@ def menu(existing, issues, ledger):
 
 
 def engine_only(args, lock):
-    prerequisites(missing_packages(ENGINE_PACKAGES))
-    # Both streamed and checkout installers already run from the selected source.
+    if not args.dry_run:
+        prerequisites(missing_packages(ENGINE_PACKAGES))
+    options = ['--dry-run'] if args.dry_run else []
+    if args.engine_only:
+        options.append('--engine-only')
     entry = FIXED['bin/docker-kit'] if Path(__file__) == LIB / 'install.py' else (
         Path(__file__).resolve().parents[1] / 'bin/docker-kit')
-    fcntl.flock(lock, fcntl.LOCK_UN)
-    return subprocess.call(['/bin/bash', entry, 'engine', 'install', '--engine-only', *args.engine_options])
+    # The streamed bootstrap extracts just its entry points. Use the same
+    # validated snapshot for private host checks without installing the toolkit.
+    with tempfile.TemporaryDirectory(dir='/run') as work:
+        if args.archive:
+            files, _ = snapshot(args)
+            for name, content in files.items():
+                target = Path(work)/name
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(content)
+            entry = Path(work)/'bin/docker-kit'
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        return subprocess.call(['/bin/bash', entry, 'engine', 'install', *options, *args.engine_options])
 
 
 def run(args, lock):
@@ -604,7 +619,7 @@ def run(args, lock):
             print('  Source        github.com/bobapplemac/docker-kit (main)', flush=True)
         elif args.checkout:
             print('  Source        Local checkout', flush=True)
-        if args.engine_only:
+        if args.engine_only or args.dry_run:
             return engine_only(args, lock)
     for path in {STATE, LIB, Path('/usr/local/sbin'), *(p.parent for p in FIXED.values())}:
         directory(path)
@@ -700,6 +715,7 @@ def run(args, lock):
         elif not args.tools_only:
             operation = menu(bool(ledger or pending or old or tracking), issues, ledger)
             if operation == 'engine-only':
+                args.engine_only = True
                 return engine_only(args, lock)
             if operation == 'uninstall':
                 uninstall(args, current, modified, ledger, pending, old, public)

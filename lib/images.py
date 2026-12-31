@@ -256,6 +256,7 @@ def export(work, ident, facts, compression, budget):
     require(meta.IMAGE_ID.fullmatch(ident), "Expected an immutable image ID.")
     path = work.path/"image.tar.gz"
     work.check()
+    native.require_runtime()
     with tempfile.TemporaryDirectory(dir="/tmp") as home:
         archive.compress([*DOCKER, "image", "save", ident], path, compression, budget=budget,
                          env=dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home))

@@ -97,11 +97,13 @@ trap 'rm -r -- "$scratch"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-local_docker() { timeout 30 docker --context default "$@"; }
+running() { /usr/bin/python3 -I -B "$lib/native.py" listener; }
+local_docker() { running && timeout 30 docker --context default "$@"; }
 image_id() { [[ $1 =~ ^sha256:[a-f0-9]{64}$ ]]; }
 human_size() { numfmt --to=iec --suffix=B "$1"; }
 
-endpoint=$(local_docker context inspect default --format '{{.Endpoints.docker.Host}}') ||
+running || exit 1
+endpoint=$(timeout 10 docker --context default context inspect default --format '{{.Endpoints.docker.Host}}') ||
     die 'Could not inspect the default Docker context.'
 [[ $endpoint == unix:///var/run/docker.sock || $endpoint == unix:///run/docker.sock ]] ||
     die 'The default Docker context must point to the local rootful socket.'
@@ -350,7 +352,7 @@ if (( ${#cache_plan[@]} )); then
             continue
         fi
         printf 'Pruning reviewed cache record %s\n' "$id"
-        if timeout 120 docker --context default buildx prune --builder default --force --filter "id=$id"; then
+        if running && timeout 120 docker --context default buildx prune --builder default --force --filter "id=$id"; then
             attempted_cache+=("$id")
         else
             warn "Buildx could not prune cache record $id."

@@ -295,7 +295,7 @@ def inspect_models(reviews, data, path, root, identifier, inventory, inventory_e
         if inventory_error:
             coverage["runtime"] = "unavailable"
             explicit = args.stage == "runtime" or args.operation == "backup"
-            note(data, "inventory", "Cannot read local containers. Check Docker socket access.",
+            note(data, "inventory", "Cannot read local containers. Check the running Engine and socket access.",
                  stage="runtime", result="failed" if explicit else "unknown")
         else:
             coverage["runtime"] = "blocked"

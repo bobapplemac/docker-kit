@@ -14,6 +14,8 @@ Trusted [ignored stacks](../standards/settings.md) drop out of automatic health 
 
 Health and status use the shared Compose model checks in [checks.py](checks.md). Validation warnings appear in the local report and do not affect service health or Kuma status. Use [lint](lint.md) to review stack layout and storage.
 
+If the daemon is stopped, the socket cannot be verified or inventory is incomplete, health reports **one host outage**. Individual missing-service checks pause for that sample. An explicit pusher selection still gets a DOWN heartbeat for the host outage. Pushes continue at their configured cadence. The local health job emits one alert on transition and one recovery message when inventory returns. Independent backup and configuration problems remain visible. Status leaves this transition state alone. Updates keep their previous cache on inventory failure.
+
 ## Backup health
 
 Run `sudo docker-backup status -v` to review starts, results and the recognized jobs. Use `sudo docker-backup list` for a live repository inventory. `docker-monitor health` records expectations and reports changes through the existing notification path. `docker-monitor status` inspects without advancing that baseline. Neither command runs backup jobs.

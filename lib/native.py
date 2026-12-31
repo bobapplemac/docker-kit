@@ -73,8 +73,45 @@ def unavailable(message):
     raise Failure("inputs", message, "unknown")
 
 
+def listener():
+    """Inspect the listener without opening a connection to a systemd activation socket."""
+    try:
+        if not stat.S_ISSOCK(os.lstat("/run/docker.sock").st_mode):
+            return None
+        lines = subprocess.check_output(
+            ["/usr/bin/ss", "-H", "-xlpn", "src /run/docker.sock or src /var/run/docker.sock"],
+            stderr=subprocess.DEVNULL, timeout=2).splitlines()
+        if len(lines) != 1:
+            return None
+        match = re.search(rb'\("dockerd",pid=([1-9][0-9]*),fd=', lines[0])
+        if match:
+            return int(match[1])
+        # Unprivileged ss normally hides other processes' descriptors. Only
+        # accept the running local service in that case, never its socket alone.
+        if os.geteuid() and b"users:" not in lines[0]:
+            fields = subprocess.check_output(
+                ["/usr/bin/systemctl", "show", "docker.service", "-p", "ActiveState,MainPID"],
+                stderr=subprocess.DEVNULL, timeout=2).splitlines()
+            pid, = (int(p[8:]) for p in fields if p.startswith(b"MainPID="))
+            if pid > 1 and b"ActiveState=active" in fields and Path(f"/proc/{pid}/comm").read_bytes() == b"dockerd\n":
+                return pid
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def require_runtime():
+    pid = listener()
+    if not pid:
+        raise Failure("inventory", "Cannot confirm a running local Docker Engine. "
+                      "Check docker.service and socket ownership before deliberately starting it.")
+    return pid
+
+
 def run(args, *, cwd="/", network=False, variables=None, timeout=30, limit=8 << 20):
     """Keep stdout and stderr private. Bound wall time and both streams."""
+    if network:
+        require_runtime()
     isolation = ["/usr/bin/unshare"]
     if os.geteuid() != 0:
         isolation += ["--user", "--map-root-user"]
@@ -465,7 +502,10 @@ def operation(action, base, work):
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        operation(sys.argv[1], *map(Path, sys.argv[2:]))
+        if sys.argv[1:] == ["listener"]:
+            require_runtime()
+        else:
+            operation(sys.argv[1], *map(Path, sys.argv[2:]))
     except Failure as error:
         sys.exit(f"docker-kit: {error}")
     except Exception:

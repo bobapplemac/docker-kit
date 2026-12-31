@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r23 · 2026-12-31
+
+- Check the running Engine, image store and [live storage](docs/checks.md#engine-maintenance) of every local workload before staging disruptive settings, restarting Docker or replacing packages. Preserve the first-start guards if storage changes during Debian package replacement.
+- Require explicit [package authority](docs/engine.md#package-removal) and verify actual APT actions before dpkg. Updating an earlier toolkit grants no new removal rights.
+- Check for a running local daemon before socket access. Keep offline inspection available and report an unavailable [monitoring](docs/monitor.md) inventory as a single host outage.
+
 ## r22 · 2026-12-30
 
 - Check [live binds](docs/checks.md) against current host storage before cold or hot backup. Refuse mismatches and inconclusive evidence, including replaced files. Recheck the running set, honor shared namespace dependencies and recover only the original containers.

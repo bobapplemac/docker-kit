@@ -102,6 +102,8 @@ Use [docker-kit setup](setup.md) on an individual trusted stack. Local setup nev
 
 Use [docker-kit lint](lint.md) for stack diagnostics, inventory and operational readiness. Doctor checks the host independently.
 
+Docker Kit checks the local listener passively before asking Docker for runtime evidence. An active `docker.socket` without a running daemon is insufficient. Source lint, configuration preview and other independent operations remain available. An installed lint inspection may report incomplete runtime coverage. Check service state and storage before any deliberate start. See [Engine maintenance](checks.md#engine-maintenance) and the [earlier installation note](engine.md#package-removal) before managing packages.
+
 ## Doctor, repair, and uninstall
 
 ```bash

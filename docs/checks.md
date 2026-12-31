@@ -39,6 +39,12 @@ Restricted procfs, a missing PID, an unrecognized cgroup, inaccessible mount or 
 
 Restore-stage and restore-start describe deployment prerequisites in inspection. `docker-restore` recovers files and selected images independently of installed-stack readiness. It validates the manifest, archive, targets and any image or tag changes and never deploys. Its postcheck helps an operator reconcile the restored stack. A remaining restore marker blocks setup and backup and is reported by lint and monitoring. Cleanup has its own resource protection and immediate deletion rechecks.
 
+## Engine maintenance
+
+Before changing a running Engine, Docker Kit checks the local daemon process and effective service arguments, storage configuration, open metadata files and live container inventory. This includes standalone containers and stacks outside the configured root. It compares host objects and nested mounts with running bind mounts and ordinary local volumes using the live bind checks above. Stopped members still need available host sources. Custom volume drivers, unresolved process evidence, unsupported storage settings or an ambiguous switch between overlay2 and the containerd image store require native review.
+
+The check runs again after confirmation. During Debian package replacement Docker Kit also compares a temporary record of host objects and mount identities before releasing first-start protection. These checks do not freeze the host. Keep workload definitions, mounts, files, packages and service configuration stable throughout maintenance and until any deferred activation. Recheck storage before a later native restart. There is no automatic application migration or guarantee that a workload will accept changed infrastructure. Resolve mismatches while the original live data is still accessible.
+
 ## Changing a prerequisite
 
 [checks.py](../lib/checks.py) consumes caller-owned evidence. A failed mandatory row blocks the phase. Missing or unknown mandatory results prevent approval even when there are no visible findings. A successful empty inventory differs from an unavailable one.

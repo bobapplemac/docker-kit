@@ -159,6 +159,13 @@ fi
 
 /usr/bin/python3 -I -B "$lib/config.py" "$mode" ${config:+"$config"} > "$work/config.json" || exit 1
 
+local_docker() {
+    local seconds=$1
+    shift
+    /usr/bin/python3 -I -B "$lib/native.py" listener &&
+        timeout -k 1 "$seconds" docker --host unix:///var/run/docker.sock "$@"
+}
+
 classify_registry_error() {
     local status=$1
     if (( status == 124 || status == 137 )); then
@@ -179,7 +186,7 @@ classify_registry_error() {
 registry_inspect() {
     local output=$1 status=0
     shift
-    timeout -k 1 12 docker --host unix:///var/run/docker.sock buildx --builder default \
+    local_docker 12 buildx --builder default \
         imagetools inspect "$@" > "$output" 2> "$work/registry-error" || status=$?
     (( status != 0 )) || return 0
     classify_registry_error "$status"
@@ -507,18 +514,19 @@ run_updates() {
     [[ ! -L $lock && ( ! -e $lock || ( -f $lock && -O $lock ) ) ]] || die 'Invalid updates lock file.'
     exec {update_lock}>>"$lock"
     flock -xn "$update_lock" || die 'Another registry update check is active.'
-    timeout -k 1 5 docker --host unix:///var/run/docker.sock buildx version >/dev/null 2>&1 ||
+    /usr/bin/python3 -I -B "$lib/native.py" listener || exit 1
+    local_docker 5 buildx version >/dev/null 2>&1 ||
         die 'Install the Docker Buildx plugin to check registry metadata.'
     local -a list_options=() containers images
     if jq -e '.include_stopped == true' "$work/config.json" >/dev/null; then list_options+=(--all); fi
-    ids=$(timeout -k 1 8 docker --host unix:///var/run/docker.sock container ls "${list_options[@]}" \
+    ids=$(local_docker 8 container ls "${list_options[@]}" \
         --no-trunc --format '{{.ID}}' 2>/dev/null) || die 'Docker inventory unavailable. Any previous cache was retained.'
 
     version_policy=$(jq -r '.versions.policy // ""' "$work/config.json")
     : > "$work/results"
     if [[ -n $ids ]]; then
         mapfile -t containers <<< "$ids"
-        timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
+        local_docker 8 container inspect "${containers[@]}" 2>/dev/null |
             jq -ce --rawfile ignored "$work/ignored" '($ignored | split("\n") | map(select(length > 0))) as $skip |
                 map(select((.Config.Labels["com.docker.compose.project"] // "") as $name |
                     ($skip | index($name)) == null) | {container:(.Name | ltrimstr("/")), reference:.Config.Image, local_id:.Image,
@@ -532,7 +540,7 @@ run_updates() {
     fi
     if [[ -s $work/ids ]]; then
         mapfile -t images < "$work/ids"
-        timeout -k 1 8 docker --host unix:///var/run/docker.sock image inspect "${images[@]}" 2>/dev/null |
+        local_docker 8 image inspect "${images[@]}" 2>/dev/null |
             jq -ce 'map({key:.Id,value:{os:.Os,architecture:.Architecture,variant:.Variant,digests:(.RepoDigests // [])}}) | from_entries' \
                 > "$work/images.json" 2>/dev/null ||
             die 'Docker image inspection failed. Any previous cache was retained.'
@@ -726,14 +734,17 @@ while IFS= read -r stack; do
     fi
 done < "$work/unique"
 
+inventory_error=
 printf '[]\n' > "$work/containers.json"
-if ! ids=$(timeout -k 1 8 docker --host unix:///var/run/docker.sock container ls --all --no-trunc \
+if ! ids=$(local_docker 8 container ls --all --no-trunc \
     --filter label=com.docker.compose.project --format '{{.ID}}' 2>/dev/null); then
-    issue '' 'Docker inventory unavailable'
+    inventory_error='Docker inventory unavailable. Check the running Engine and socket access.'
 elif [[ -n $ids ]]; then
     mapfile -t containers <<< "$ids"
-    if ! timeout -k 1 8 docker --host unix:///var/run/docker.sock container inspect "${containers[@]}" 2>/dev/null |
-        jq -ce 'map(
+    if ! local_docker 8 container inspect "${containers[@]}" 2>/dev/null |
+        jq -ce --arg ids "$ids" 'select((map(.Id) | sort) == ($ids | split("\n") | sort)
+            and all(.[]; (.State.Status | type == "string") and
+                (.Config.Labels["com.docker.compose.project"] | type == "string"))) | map(
             .Config.Labels as $labels | select(($labels["com.docker.compose.oneoff"] // "" | ascii_downcase) != "true") |
             {stack:$labels["com.docker.compose.project"], service:$labels["com.docker.compose.service"],
              dir:$labels["com.docker.compose.project.working_dir"], files:$labels["com.docker.compose.project.config_files"],
@@ -743,9 +754,28 @@ elif [[ -n $ids ]]; then
                     elif (.Config.Healthcheck.Test // [] | length) == 0 and .State.Health.Status == null
                     then "missing" else null end),
              exit:.State.ExitCode, started:.State.StartedAt})' > "$work/inspect.json" 2>/dev/null; then
-        issue '' 'Docker container inspection failed'
+        inventory_error='Docker container inspection failed. Check the Engine and retry.'
     else
         mv -T -- "$work/inspect.json" "$work/containers.json"
+    fi
+fi
+
+# Missing inventory is one host outage. Never synthesize missing services from it.
+if [[ -n $inventory_error ]]; then
+    jq -cn --arg reason "$inventory_error" \
+        '{stack:"",service:null,container:null,status:"DOWN",reason:$reason,scope:"engine"}' >> "$work/issues"
+fi
+if [[ $mode == health ]]; then
+    outage=$state/engine-unavailable
+    if [[ -e $outage || -L $outage ]]; then
+        private_state_file "$outage" || die 'Invalid Engine availability state.'
+        if [[ -z $inventory_error ]]; then
+            rm -- "$outage"
+            printf 'CLEARED  host · Docker inventory available again.\n' >&2
+        fi
+    elif [[ -n $inventory_error ]]; then
+        write_state "$outage" printf '%s\n' "$inventory_error"
+        printf 'ALERT  host · %s\n' "$inventory_error" >&2
     fi
 fi
 
@@ -778,7 +808,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
         in_list($select.containers; .container);
     def has_selection($select): (($select.stacks // []) + ($select.services // []) + ($select.containers // [])) | length > 0;
     def reported($select):
-        . as $row | (has_selection($select) | not) or match($select) or
+        . as $row | .scope == "engine" or (has_selection($select) | not) or match($select) or
         (.scope == "discovery" and (.stack == "" or ($select.containers // [] | length > 0) or
             any($select.services[]?; startswith($row.stack + "/"))));
     def excluded($select): .stack != "" and match($select);
@@ -802,7 +832,7 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
              elif .service != null then .stack + "/" + .service else .stack end;
     def summary:
         length as $total |
-        map(select(.status == "DOWN")) as $bad |
+        (map(select(.status == "DOWN")) | sort_by(.scope != "engine")) as $bad |
         map(select(.status == "UP")) | length as $up |
         if $total == 0 then {status:"down",message:"No expected checks matched"}
         elif ($bad | length) > 0 then
@@ -833,7 +863,9 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
                 (if any($matched[]; .status == "ERROR") then " (partial check)" else "" end)
             end
         end;
+    (any($issues[]; .scope == "engine")) as $outage |
     ($issues + [
+        select($outage | not) |
         $models[] as $model | (($model.optional // {}) + $model.services) | to_entries[] |
         .key as $service | .value as $count |
         ($inventory[0] | map(select(.stack == $model.stack and .service == $service and
@@ -849,11 +881,11 @@ jq -n --argjson now "$(date +%s)" --slurpfile config "$work/config.json" --slurp
     {rows:$rows, host:($rows | summary), pushers:[
         $config.pushers[]? as $p |
         ($rows | map(select(reported($p.include) and (excluded($p.exclude) | not)))) as $selected |
-        ($selected + [explicit($p.include) as $candidate |
+        ($selected + [select($outage | not) | explicit($p.include) as $candidate |
             select(($candidate | match($config.exclude) or match($p.exclude)) | not) |
             select(any($all[]; present($candidate)) | not) | $candidate] | summary) +
         {name:$p.name,url:$p.url} |
-        if $p.include_updates then update_note($selected) as $suffix |
+        if $p.include_updates and ($outage | not) then update_note($selected) as $suffix |
             .message = (.message[0:(240-($suffix | length))] + $suffix) else . end
     ]}
 ' > "$work/report.json"

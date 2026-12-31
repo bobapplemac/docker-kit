@@ -135,6 +135,7 @@ def action(verb, ids):
         return
     require(all(len(ident) == 64 and set(ident) <= set("0123456789abcdef") for ident in ids),
             "Invalid original container identity.")
+    native.require_runtime()
     with tempfile.TemporaryDirectory(dir="/tmp") as home:
         result = subprocess.run([*images.DOCKER, "container", verb, *ids], timeout=300, cwd="/",
                                 env=dict(HOME=home, PATH="/usr/bin:/bin", LC_ALL="C", DOCKER_CONFIG=home),

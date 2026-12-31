@@ -87,6 +87,18 @@ def physical(path, table):
                     backing=str(Path(mount["root"])/path.relative_to(mount["point"])))
 
 
+def boundaries(table, consumed):
+    """Identify nested mounts without traversing their contents."""
+    result = {}
+    for mid, row in table.items():
+        path = Path(row["point"])
+        if any(path.is_relative_to(root) for root in consumed):
+            observed = snapshot(path, table)
+            require(observed[1] == mid, "Cannot identify overlaid storage. Review mount points.")
+            result[mid] = observed
+    return result
+
+
 class Layout:
     """Inspect only declared resources, mounts, bind components and first-level links."""
     def __init__(self, base, model=None, state=None, binds=()):
@@ -241,18 +253,8 @@ class Layout:
         self.records[path] = dict(type=category, backup=mode, **info)
         return mode
 
-    def boundaries(self, table):
-        result = {}
-        for mid, row in table.items():
-            path = Path(row["point"])
-            if any(path.is_relative_to(root) for root in self.consumed):
-                observed = snapshot(path, table)
-                require(observed[1] == mid, "Cannot identify overlaid storage. Review mount points.")
-                result[mid] = observed
-        return result
-
     def evidence(self, table):
-        return ({path:snapshot(path, table) for path in self.required}, self.boundaries(table),
+        return ({path:snapshot(path, table) for path in self.required}, boundaries(table, self.consumed),
                 {p:(os.readlink(p), fs.token(p.lstat())) for p in self.links})
 
     def check(self):
