@@ -2,6 +2,8 @@
 
 Paths below assume the default `stack_root: /opt` in `/etc/docker-kit.yaml`. A different validated root changes discovery and stack paths without moving data. Install the complete toolkit, including Python 3 and python3-yaml. See [shared checks](checks.md).
 
+Check the discovery root in the plan. [Purging the toolkit](host.md#doctor-repair-and-uninstall) resets a custom root to `/opt` on reinstall. Reinstate your settings before cleanup. Protect images for other directories explicitly with `--keep`.
+
 Run `docker-cleanup` manually after verifying an upgrade. It reviews unused images and build cache on the local rootful Docker Engine.
 
 ## Install and run

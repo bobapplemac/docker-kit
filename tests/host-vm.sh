@@ -92,6 +92,11 @@ UNIT
     plan_profile networkless
     rm "$legacy_source"
 
+    printf '%s\n' 'broken source' > "$legacy_source"
+    reject ./install.sh --with-engine --dry-run
+    reject ./install.sh --engine-only --profile regular --dry-run
+    rm "$legacy_source"
+
     cat > "$logind_fixture" <<'LOGINCTL'
 #!/usr/bin/env bash
 case $1 in
@@ -166,13 +171,13 @@ case $kind in
                 [[ ! -e /etc/docker/daemon.json ]]
                 reject docker network inspect docker-internal
                 systemctl stop docker.service
-                reject bin/docker-kit engine doctor
+                bin/docker-kit engine doctor | grep -F 'Healthy with limitations'
                 reject systemctl is-active --quiet docker.service
                 systemctl start docker.service
                 ;;
             recommended)
                 ./install.sh --engine-only --recommended --profile regular
-                jq -e '."log-opts" == {"max-size":"10m","max-file":"3"}' /etc/docker/daemon.json
+                jq -e '."log-opts" == {"max-size":"20m","max-file":"5"}' /etc/docker/daemon.json
                 docker network inspect docker-internal --format '{{.Id}}'
                 ;;
             restricted)
@@ -203,7 +208,7 @@ case $kind in
         fi
         if [[ $kind != restricted ]]; then
             network=$(docker network inspect docker-internal --format '{{.Id}}')
-            "$entry" engine network
+            "$entry" engine network --adopt-network "$network"
             reject "$entry" engine network --subnet 192.0.2.0/24
             [[ $(docker network inspect docker-internal --format '{{.Id}}') == "$network" ]]
         fi
@@ -244,7 +249,7 @@ COMPOSE
         validation_hash=$(sha256sum < "$validation_stack/compose.yaml")
         "$entry" doctor --check > "$root/global-doctor"
         grep -F 'Toolkit commands and prerequisites passed.' "$root/global-doctor"
-        grep -F 'Host checks passed.' "$root/global-doctor"
+        grep -F '✓ Healthy' "$root/global-doctor"
         # Stack findings are separate from host repair.
         "$entry" engine repair --dry-run > "$root/global-repair"
         grep -F 'Plan: repair regular (fresh).' "$root/global-repair"
@@ -297,7 +302,7 @@ COMPOSE
         docker pull "$image"
         docker create --name host-log-check --network none "$image" true >/dev/null
         docker inspect --format '{{json .HostConfig.LogConfig}}' host-log-check |
-            jq -e '.Type == "json-file" and .Config == {"max-size":"10m","max-file":"3"}'
+            jq -e '.Type == "json-file" and .Config == {"max-size":"20m","max-file":"5"}'
         mkdir "$root/bind"
         printf 'host-mode\n' > "$root/bind/index.html"
         cat > "$root/compose.yaml" <<COMPOSE
@@ -325,10 +330,14 @@ COMPOSE
         # Seed official packages first, then reproduce the previous unmanaged layout.
         install_host
         mv "$state" "$root/fixture-state"
+        mv /var/lib/docker-kit/network.json "$root/fixture-network"
         "$entry" uninstall --yes
         rm /etc/apt/sources.list.d/docker.sources
         printf 'deb [arch= %s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable\n' \
             "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list
+        printf '%s\n' 'deb http://download.proxmox.com/debian/pve trixie pve-no-subscription' > /etc/apt/sources.list.d/fixture.list
+        bin/docker-kit engine install --profile regular --dry-run | grep -F 'Proxmox VE detected.'
+        rm /etc/apt/sources.list.d/fixture.list
         rm /etc/docker/daemon.json
         systemctl stop docker.service docker.socket
         output=$(printf '\n' | script -qec './install.sh' /dev/null)
@@ -354,21 +363,23 @@ COMPOSE
         grep -F 'Review Docker Engine' <<< "$output"
         [[ ! -e $state && -f /etc/apt/sources.list.d/docker.list ]]
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
-        output=$(printf '4\ny\n\n' | script -qec './install.sh' /dev/null)
+        if output=$(printf '4\ny\n\n' | script -qec './install.sh' /dev/null); then exit 1; fi
+        grep -F 'Cancelled. No Engine settings changed.' <<< "$output"
+        [[ ! -f /etc/docker/daemon.json && ! -e $state/identity ]]
+        output=$(printf '4\ny\n2\n' | script -qec './install.sh' /dev/null)
         grep -F 'Review Docker Engine' <<< "$output"
-        grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
+        grep -F 'Selection [3]:' <<< "$output"
         grep -F 'Daemon defaults are staged.' <<< "$output"
         [[ $(dpkg-query -W -f='${db:Status-Status}' docker-buildx-plugin) == installed ]]
         reject "$entry" engine doctor
-        output=$("$entry" engine install </dev/null)
-        if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
+        reject "$entry" engine install </dev/null
         output=$(script -qec '/usr/local/bin/docker-kit engine install --defer-restart' /dev/null </dev/null)
         if grep -Fq 'Restart Docker now' <<< "$output"; then exit 1; fi
         [[ $(systemctl show docker.service -p InvocationID --value) == "$invocation" ]]
         [[ $(dpkg-query -W -f='${Version}' docker-ce) == "$version" ]]
         check_workloads
-        output=$(printf 'yes\n' | script -qec '/usr/local/bin/docker-kit engine install' /dev/null)
-        grep -F 'Restart Docker now to apply daemon settings? [y/N]' <<< "$output"
+        output=$(printf '1\n' | script -qec '/usr/local/bin/docker-kit engine install' /dev/null)
+        grep -F 'Selection [3]:' <<< "$output"
         grep -F 'Restarting Docker to apply daemon settings.' <<< "$output"
         [[ $(systemctl show docker.service -p InvocationID --value) != "$invocation" ]]
         "$entry" engine doctor

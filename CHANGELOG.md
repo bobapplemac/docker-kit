@@ -2,6 +2,12 @@
 
 [REVISION](REVISION) identifies the functional toolkit. Installation receipts record exactly which bytes were installed. Older entries below retain the historical per-script numbering.
 
+## r24 · 2026-12-31
+
+- Separate [Engine and shared network management](docs/engine.md). Adopt and release either independently. Ordinary toolkit removal preserves management. [Purge](docs/host.md#doctor-repair-and-uninstall) releases it and requires acknowledgement before resetting a custom discovery root.
+- Compare current defaults and administrator overrides with [doctor](docs/host.md#doctor-repair-and-uninstall). Introduce the `docker-kit.doctor/2` general assessment. Use `20m` × 5 for new managed logging. Require explicit restart or deferral on running Engines and preserve existing container settings.
+- Allocate `docker-internal` using host and Docker evidence. Record the subnet in operator YAML, verify the network identity and require review of replacements. Document native Netkeeper retirement.
+
 ## r23 · 2026-12-31
 
 - Check the running Engine, image store and [live storage](docs/checks.md#engine-maintenance) of every local workload before staging disruptive settings, restarting Docker or replacing packages. Preserve the first-start guards if storage changes during Debian package replacement.

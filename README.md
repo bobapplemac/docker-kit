@@ -12,6 +12,8 @@ curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install
 
 A fresh host offers Docker Engine and Docker Kit together. With Docker already present, the default is toolkit only. Without an interactive terminal, Engine changes require explicit authorization. For an independent Engine choose Engine only. For a development checkout use `./bin/docker-kit lint --source .` with Debian python3 and python3-yaml.
 
+For a managed host, use `sudo docker-kit doctor --check` after updates. Review [Engine settings and bridge ownership](docs/engine.md) separately. A toolkit update leaves Docker and its networks running with their current settings.
+
 **Upgrading from r19?** Keep your v1 recovery points. Review the [migration steps](docs/host.md#migrate-earlier-installations) for Debian's `python3-croniter` and the retired backup age settings. The [monitor](docs/monitor.md#backup-health) now checks starts against the actual jobs in `/etc/cron.d/docker-kit-backup`. Existing cron files stay in place.
 
 ## Prepare a trusted recipe

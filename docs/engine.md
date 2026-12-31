@@ -1,6 +1,6 @@
 # Docker Engine on Debian 13
 
-Use a local rootful Engine on a Debian 13 Trixie systemd host. See [installation](host.md) for the bootstrap and toolkit lifecycle. Use a trusted checkout for the commands below. Engine provisioning requires access to Debian and Docker's stable APT repositories. The installer supplies missing prerequisites. Read-only previews require jq, iproute2 and util-linux already present.
+Use a local rootful Engine on a Debian 13 Trixie systemd host. See [installation](host.md) for the bootstrap and toolkit lifecycle. Use a trusted checkout for the commands below. Engine provisioning requires access to Debian and Docker's stable APT repositories. The installer supplies missing prerequisites. Previews require Python 3, jq, iproute2 and util-linux. Install Debian python3-yaml for managed previews.
 
 ## Choose ownership
 
@@ -16,7 +16,7 @@ sudo ./install.sh --with-engine --dry-run
 sudo ./install.sh --with-engine
 ```
 
-These are alternatives. Engine-only refuses an existing Engine, data directories or daemon configuration. Repeating a completed Engine-only installation therefore makes no takeover. Use `sudo docker-kit engine doctor` after installing the toolkit to review local capabilities. Use APT for subsequent package upgrades.
+These are alternatives. Engine-only refuses an existing Engine, data directories or daemon configuration. Repeating a completed Engine-only installation therefore makes no takeover. Use `sudo docker-kit engine doctor` after installing the toolkit to review local capabilities. Add `--json` for `docker-kit.engine/1` with observations, issues and bridge ownership. Use APT for subsequent package upgrades.
 
 ## Choose settings and networking
 
@@ -27,9 +27,9 @@ Engine-only defaults to upstream settings. An interactive run offers a choice un
 | `--upstream` | Vendor defaults, no daemon file or shared bridge added | Vendor logging with network restrictions |
 | `--recommended` | Bounded json-file logs and shared bridge | Bounded json-file logs with network restrictions |
 
-Recommended logging rotates at 10m and retains three files per container. It applies to newly created containers. Networkless sets `bridge` to `none` and disables `iptables`, `ip6tables`, `ip-forward`, `ip-masq` and `userland-proxy` before first start. Use prebuilt images with host networking or disconnected mode. No Docker bridge DNS or published port translation is available. Review host listeners and firewall rules. Privileged users can still create networks explicitly.
+Recommended logging rotates at 20m and retains five files per container. See [logging](#logging-and-activation). Networkless sets `bridge` to `none` and disables `iptables`, `ip6tables`, `ip-forward`, `ip-masq` and `userland-proxy` before first start. Use prebuilt images with host networking or disconnected mode. No Docker bridge DNS or published port translation is available. Review host listeners and firewall rules. Privileged users can still create networks explicitly.
 
-Managed hosts reuse the recorded profile and subnet. On a new host, detected Proxmox VE (pve-manager or an enabled official PVE APT source) defaults to networkless. Regular installation there requires typing `regular` at a terminal. A graphical login or configured display manager prompts for a profile and requires explicit `--profile` in automation. Other hosts default to regular. Networkless requires a clean host. Profile migration is unsupported.
+Managed hosts reuse the recorded profile. The shared bridge has its own assignment and approval. On a new host, detected Proxmox VE (pve-manager or an enabled official PVE APT source) defaults to networkless. Regular installation there requires typing `regular` at a terminal. A graphical login or configured display manager prompts for a profile and requires explicit `--profile` in automation. Other hosts default to regular. Networkless requires a clean host. Profile migration is unsupported.
 
 ## Share a network without adopting the Engine
 
@@ -38,9 +38,29 @@ sudo docker-kit engine network --dry-run
 sudo docker-kit engine network
 ```
 
-This explicit operation requires a running local service with a default bridge. It reuses a compatible local, non-internal bridge named `docker-internal` or creates it when absent. It leaves packages, daemon settings and existing network attachments alone. To select an IPv4 subnet, add e.g. `--subnet 172.30.80.0/24` to both commands. Review LAN and VPN routes, including inactive VPNs. Creation refuses visible route conflicts for an explicit subnet. Without one, Docker allocates addresses. Reuse rejects incompatible networks and a different requested subnet.
+A fresh managed regular install proposes this bridge unless you pass `--skip-network`. The separate command works on a running independent local Engine with a default bridge. It never changes the daemon or moves a container. Engine-only recommended provisioning creates a native bridge without a toolkit grant or YAML. Record the address yourself in that case.
 
-For Netkeeper migration, inspect `docker network inspect docker-internal` locally and record its ID, subnet and attachments. Preview reuse with the expected subnet. Retire the previous provisioner using its own controls, preserving the network and workloads. Run the command again without `--dry-run` and verify the same ID. No labels or running containers need changing. On unmanaged Engines repeat the explicit command to recreate a missing bridge, supplying the intended subnet each time. No persistent allocator or background reconciliation runs.
+Docker Kit checks visible IPv4 addresses, peers, gateways, routes across tables and Docker allocations. The preferred `172.23.10.0/24` falls back to the first free /24 in ascending order within `172.16.0.0/12`. The first usable address is the gateway. MTU is 1500 and IPv6 is disabled on the shared bridge. An ambiguous route, conflicting assignment or exhausted pool can prevent creation. Inspect `ip -4 address`, `ip -4 route show table all` and `docker network ls`. Check policy routing, inactive VPNs, remote subnets and upcoming allocations yourself. Creation gets a second review against the running daemon, which can allocate its own default bridge after a fresh preview.
+
+Choose a private CIDR in advance with `--subnet 172.30.80.0/24` or set the following in `/etc/docker-kit.yaml`. Automatic fallback never uses 10/8 or 192.168/16. A deliberately selected private subnet with enough addresses may be outside the automatic pool.
+
+```yaml
+network:
+  subnet: 172.30.80.0/24
+```
+
+For an existing `docker-internal`, review `docker network inspect docker-internal` and `docker ps -a`. Accept with the interactive prompt or `sudo docker-kit engine network --adopt-network ID` using the reviewed full ID or at least its first 12 characters. Adoption preserves the native ID, labels, subnet and endpoints. Check any custom options. A compatible bridge uses local scope, ordinary inter-container communication, one default IPv4 IPAM allocation and the stated MTU and gateway. Internal, IPv6, ambiguous or incompatible networks need native review.
+
+The manager appends a missing subnet block when safe and stores the accepted ID and settings digest separately. Use doctor and the same network preview for repair. A missing standard bridge may be recreated at its **recorded** subnet. Review stopped and created consumers, static addresses, DNS and application trust settings before using a new ID. A conflict stops recreation. Custom or labelled bridges require manual recreation. A changed identity or settings require fresh acceptance. Docker Kit never deletes a conflicting bridge or changes its address. Native prune or Compose teardown can still remove an idle network.
+
+**To replace deliberately**, identify all consumers first. Retire or reconfigure them in a maintenance window. Release bridge management, preserve your original settings, remove only the reviewed native network after checking endpoints and provision the intended native replacement. Adjust `network.subnet`, preview and accept its new ID. Verify application proxy allowlists, firewall rules, routes, aliases, static addresses and service access before resuming normal operation.
+
+### Retire Netkeeper
+
+1. Record the network ID, address plan, labels, driver options and attached applications. Inspect the original controller project. A `com.docker.compose.project` label can mean a later `docker compose down` on that project deletes the idle bridge.
+2. Keep compatible networks. Confirm that application projects treat the bridge as [external](../standards/compose.md). Review adoption while they are running. Check actual traffic and the unchanged ID.
+3. Disable controller automation. In the old project, selectively stop and remove only the keeper service with `docker compose stop SERVICE` and `docker compose rm SERVICE`. Retire the old project without tearing down the shared network. Recheck endpoints and traffic. Docker persists the bridge independently.
+4. For an incompatible bridge, plan administrator-led replacement as above. Preserve the old project definition for reference and avoid invoking its teardown against the replacement.
 
 ## Adopt existing Docker
 
@@ -50,9 +70,26 @@ sudo docker-kit engine install
 sudo docker-kit engine repair --dry-run
 ```
 
-When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. The host installer reuses or creates `docker-internal` without changing existing attachments or Compose files.
+When official Docker packages are present, the installer keeps their versions and adds any missing Compose or Buildx plugin. It recognizes the gist’s dedicated `docker.list` entry, including its space after `arch=`, backs it up, and converts it to deb822. It reuses equivalent deb822 sources and checks the actual host configuration because the gist left no installation record. Administrator settings such as the console sysctl, `yq`, and unrelated daemon settings stay in place. Adoption leaves an independent bridge alone by default. Review that separately or use `--adopt-network ID` for a compatible bridge. Use `--skip-network` for separate Engine maintenance on a host with managed networking.
 
-When daemon settings require a restart and Docker is running, interactive `docker-kit engine install` asks whether to restart Docker now. Answer yes to apply the settings immediately, including settings staged by an earlier run. Press Enter or answer no to leave the settings staged. An unattended adoption stages them by default. Doctor reports pending settings until Docker restarts. The restart can interrupt running containers, and Docker applies their existing restart policies. Logging defaults apply to containers created after activation.
+## Logging and activation
+
+The managed target is `json-file` at `20m` × 5. Express deliberate changes in `/etc/docker-kit.yaml`. Each field is optional.
+
+```yaml
+engine:
+  logging:
+    max_size: 50m
+    max_file: 7
+```
+
+Use a positive integer followed by `k`, `m` or `g` for size and a positive integer for the count. In `daemon.json` Docker expects both values as strings. Compression needs at least two files. A different driver or unsupported options require manual reconciliation. Driver validation at container startup can reject settings that `dockerd --validate` accepts. Keep custom unit arguments, ACLs and unrecognized options under native administration. Review validated operator-owned settings before activation.
+
+Doctor compares current defaults plus explicit overrides to the file on disk. It reports the active driver and observed [container logging](https://docs.docker.com/engine/logging/configure/). Docker info does not expose active rotation limits. File timestamps can suggest changes since startup. Inspect a deliberately created container without logging overrides to sample the loaded defaults. Docker's [json-file settings](https://docs.docker.com/engine/logging/drivers/json-file/) affect new containers. Existing ones retain their earlier values, including explicit overrides, across restarts. Inspect `docker inspect -f '{{json .HostConfig.LogConfig}}' NAME` locally and check the original Compose logging section before deliberately recreating anything. Identical observed settings do not prove their origin. Docker Kit never recreates an application to change logging.
+
+**From r23 and earlier** run `sudo docker-kit doctor --check` after updating the toolkit. Existing `10m` × 3 settings remain on disk. To keep them, set both overrides. Otherwise preview `sudo docker-kit engine repair --dry-run`. Earlier explicit subnets guide migration if no YAML assignment exists. Review the existing network separately to establish bridge authority. A settings file alone never establishes management.
+
+When a running daemon needs changes or activation, interactive install or repair offers **Apply and restart**, **Write for next restart**, or **Cancel**. Enter cancels. Unattended callers must pass `--allow-restart` or `--defer-restart`. The latter leaves the service running and the changed file ready for the next start, including a reboot or a package-triggered restart. Docker Kit schedules nothing. Review active workloads, mounts and restart policies first. After a separate native restart, confirm the new service and settings with doctor and run `engine repair` to settle any remaining activation records before package removal.
 
 **Keep existing workloads running for the review.** Docker Kit checks [live storage](checks.md#engine-maintenance) before publishing even deferred settings. If Docker is already stopped, verify the correct disks, mounts, daemon configuration and restart policies before a deliberate native start. No flag waives this check. A running socket unit alone can activate a stopped daemon on contact. Use `systemctl status docker.service docker.socket` before trying native Docker commands.
 
@@ -64,13 +101,26 @@ sudo docker-kit engine install --allow-restart
 
 The preview lists the intended package replacement. During apply, Docker Kit refreshes package metadata and simulates the exact APT transaction before removing installed packages. The transaction selects Docker’s stable packages and refuses additional removals or changes to other installed package versions. This path requires downtime. Docker Kit records the active Docker storage path and image store and checks both after the upgrade. It supports the legacy `overlay2` and containerd `overlayfs` stores. Review application restart policies and have a recovery snapshot or backup before a package replacement. Containers, images, volumes, config, and Compose files remain on disk throughout the transaction. A custom daemon command line, ambiguous package or repository setup, or incompatible storage configuration requires administrator review.
 
-For managed installations, preview repair before applying. Use `--defer-restart` to stage settings or `--allow-restart` to approve downtime. Neither toolkit repair nor toolkit removal changes Engine ownership.
+For managed installations, preview repair before applying. Use `--defer-restart` to stage settings or `--allow-restart` to approve downtime. Ordinary toolkit repair, update and uninstall all preserve management. Purge releases it.
+
+## Release management
+
+```bash
+sudo docker-kit engine release --dry-run
+sudo docker-kit engine release
+sudo docker-kit engine network --release --dry-run
+sudo docker-kit engine network --release
+```
+
+Choose either responsibility independently. Review before using `--yes`. Releasing the Engine leaves the daemon running, the packages, repositories, settings, containers and data intact, and any independent bridge grant in place. Releasing a bridge leaves the network and subnet in place. Neither release undoes previous configuration. Protected copies of earlier files remain in `saved-*` under `/var/lib/docker-kit/host`. Deliberately adopt again to regain the selected authority.
+
+Ordinary toolkit removal preserves both grants for reinstallation. [Purge](host.md#doctor-repair-and-uninstall) relinquishes both and removes the host YAML. Unresolved installation or activation evidence can prevent release and purge. Resolve it before removing your recovery tools.
 
 ## Package removal
 
 `sudo docker-kit engine uninstall --dry-run` lists the five managed official packages, versions and architectures. Review any shared users of Docker, containerd or runc. An extra containerd namespace, detected competing consumer, separate rootless extras, mixed installation or incomplete package state requires manual review. Local observations cannot prove exclusive use. If unsure, keep the packages.
 
-Applying the same command without `--dry-run` requires typing `uninstall` or explicitly passing `--yes`. It stops Docker and removes the five packages. Data, daemon configuration, APT settings and the toolkit remain. No automatic dependency cleanup runs. On both removal and Debian replacement, Docker Kit checks the actual APT transaction immediately before dpkg. An additional package action, changed version or unavailable proof stops authorization. Check `dpkg --audit`, review package owners and inspect the proposed changes with native `apt-get -s` if the host needs other work.
+Applying the same command without `--dry-run` requires typing `uninstall` or explicitly passing `--yes`. It stops Docker and removes the five packages. This retires both grants. Data, daemon configuration, APT settings, recorded subnet and toolkit remain. No automatic dependency cleanup runs. On both removal and Debian replacement, Docker Kit checks the actual APT transaction immediately before dpkg. An additional package action, changed version or unavailable proof stops authorization. Check `dpkg --audit`, review package owners and inspect the proposed changes with native `apt-get -s` if the host needs other work.
 
 **Upgrading from r22 or earlier.** The toolkit update leaves Engine records alone. A managed installation without an exact package grant can continue using Docker. To authorize managed removal later, review `sudo docker-kit engine install --dry-run` first. Run the separate install only if you intend to confirm management and accept the proposed settings. Independent installations can use native APT.
 
@@ -79,3 +129,7 @@ Applying the same command without `--dry-run` requires typing `uninstall` or exp
 Check `systemctl status docker.service docker.socket`, `journalctl -u docker.service` and `dpkg --audit`. Leave first-start guards in place. An interrupted clean install can be retried with the original settings, profile and subnet while the guards are intact and the host has no activated storage. Interrupted Engine-only setup keeps recovery files under `/var/lib/docker-kit-engine-setup` until completion. Managed installation keeps records in `/var/lib/docker-kit/host`, including original daemon and legacy repository files when changed.
 
 If package replacement was interrupted after removal began, preserve the records and guard files. Verify both storage roots, the original image store and every affected mount before attempting native recovery. Review installed versions and package state separately. Restore the original host snapshot or reconcile the storage, configuration, units and matching packages under administrator control. A package transaction can leave partial changes. Never discard a guard or start Docker just to clear an error.
+
+**Failed activation.** Keep the service and socket from starting unexpectedly. Inspect unit overrides, the journal, storage and the effective daemon file. `daemon.json.original` saves the first existing administrator file. `daemon-was-absent` records original absence. `daemon.json.previous` saves the bytes immediately before a replacement, which could themselves be a deferred change. Compare `sha256sum /etc/docker/daemon.json` to `daemon-target` and `systemctl show docker -p InvocationID` to `restart-from` under the protected host directory. Never infer that the previous file is safe to start. Docker Kit performs no second restart or automatic rollback.
+
+After correcting the cause, validate the intended file with the actual unit flags, verify the backing stores, storage identity and mounts independently, and authorize a native start only when safe. For a matching target and verified new invocation, rerun repair or finish the original incomplete install. An interrupted publication, restored older file or inconsistent marker pair requires manual review. Preserve copies of both the host directory and daemon settings. Restore a known matching snapshot or reconcile the intended on-disk and active settings under administrator control. Only after independently proving that no staged change remains should the administrator archive both obsolete activation markers together outside the active directory. Never remove ownership, package or startup-guard evidence to force a retry.

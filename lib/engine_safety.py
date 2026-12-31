@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import receiver as fs
 from receiver import Refusal, require
 
 DAEMON = Path("/etc/docker/daemon.json")
+MAX_BYTES = 1 << 20
 HOST = Path("/var/lib/docker-kit/host")
 CE = ("docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin", "docker-buildx-plugin")
 
@@ -39,7 +41,7 @@ def regular(path, *, optional=False, private=False):
         raise Refusal(f"Missing {path}. Review installation and recovery state.") from None
     require(stat.S_ISREG(info.st_mode) and not info.st_uid and info.st_nlink == 1
             and not info.st_mode & 0o022 and (not private or stat.S_IMODE(info.st_mode) == 0o600)
-            and info.st_size <= 1 << 20, f"Review ownership, mode, links and size of {path}.")
+            and info.st_size <= MAX_BYTES, f"Review ownership, mode, links and size of {path}.")
     return path.read_bytes()
 
 
@@ -57,17 +59,43 @@ def disk():
     return digest(raw), obj
 
 
+def editable(path):
+    """An atomic replacement must retain the existing group and ordinary mode."""
+    if os.path.lexists(path):
+        regular(path)
+        require(not os.listxattr(path) and not path.stat().st_mode & 0o7000,
+                f"Special metadata on {path}. Preserve it by editing this file manually.")
+    if path.parent.exists():
+        require("system.posix_acl_default" not in os.listxattr(path.parent),
+                f"Review the default ACL on {path.parent} before automatic publication.")
+
+
+def replace(path, before, content):
+    import install
+    install.directory(path.parent)
+    path.parent.mkdir(mode=0o755, exist_ok=True)
+    editable(path)
+    require(regular(path, optional=True) == before, f"{path} changed during review. Retry.")
+    info = path.stat() if before is not None else None
+    install.atomic(path, content, stat.S_IMODE(info.st_mode) if info else 0o600,
+                   group=info.st_gid if info else 0)
+    require(regular(path) == content, f"Verify publication at {path} before continuing.")
+
+
 def records(state):
     """Check the related records together. Never adopt leftover authority by accident."""
     keys = ("identity", "complete", "daemon-was-absent", "daemon.json.original", "daemon-keys.json",
             "daemon-target", "restart-from", "replacement.json", "packages.json", "entry.sha256",
-            "block-start", "settings", "docker.list.original")
+            "block-start", "settings", "docker.list.original", "daemon.json.previous")
     present = {key for key in keys if os.path.lexists(state/key)}
     require(not present or "identity" in present, "Orphaned Engine records. Verify ownership and recover them first.")
     if not present:
         return
     data = {key: regular(state/key, private=True) for key in present}
-    require(("daemon-target" in data) == ("restart-from" in data),
+    require(state != HOST or "settings" not in data, "Unexpected standalone settings in managed Engine records.")
+    require(("daemon-target" in data) == ("restart-from" in data) and
+            ("restart-from" not in data or (re.fullmatch(rb"[0-9a-f]{32}\n", data["restart-from"])
+                                            and re.fullmatch(rb"[0-9a-f]{64}\n", data["daemon-target"]))),
             "Incomplete activation record. Check daemon configuration and recovery files.")
     if "daemon-keys.json" in data:
         owned = fs.decode(data["daemon-keys.json"])
@@ -76,7 +104,7 @@ def records(state):
             "log-driver", "log-opts", "features"}, "Review the recorded daemon settings.")
     if "complete" in data:
         require(data["complete"] == b"" and "block-start" not in data and
-                {"entry.sha256", "daemon-keys.json"} <= present and
+                "entry.sha256" in present and ("packages.json" in present or "daemon-keys.json" in present) and
                 ("replacement.json" in data) == data["identity"].startswith(b"replaced\n"),
                 "Contradictory Engine records. Recover the original installation evidence.")
     if "packages.json" in data:
@@ -234,7 +262,7 @@ def containerd():
     return digest(raw), pid
 
 
-def workloads(rows, root):
+def workloads(rows, root, changing=False):
     """Check live mounts for the whole daemon, independent of stack locations and archive eligibility."""
     import live_storage
     import storage
@@ -264,6 +292,9 @@ def workloads(rows, root):
                 sources[source] = storage.snapshot(source, table)
             except (OSError, ValueError, KeyError):
                 raise Refusal(f"{ref} · Required host object missing or unverified. Check mounts and links.") from None
+            if running and changing and DAEMON.exists():
+                require(not source.samefile(DAEMON),
+                        f"{ref} · Live bind of daemon settings. Stop this consumer before replacing the file.")
             mounts.append(dict(mount, Type="bind"))
         if running and sources:
             try:
@@ -307,6 +338,10 @@ def inspect(expected, candidate=None, *, freeze=False):
     pid = daemon_process()
     runtime = containerd()
     info = fs.decode(native.run(["info", "--format", "{{json .}}"], network=True)[0])
+    if candidate is not None:
+        require(info.get("LoggingDriver") == candidate.get("log-driver", "json-file"),
+                "Active logging driver differs from the reviewed settings. Reconcile the driver manually "
+                "after checking storage and service configuration.")
     store = check_store(info, config if candidate is None else candidate)
     root = Path(store["root"])
     with storage.deadline(60):
@@ -321,7 +356,7 @@ def inspect(expected, candidate=None, *, freeze=False):
         active_file(pid, root/"volumes/metadata.db")
         roots.extend((root/"volumes/metadata.db", ctr/"io.containerd.metadata.v1.bolt/meta.db"))
         rows = native.inventory(defaults=False)
-        facts = workloads(rows, root)
+        facts = workloads(rows, root, candidate is not None and candidate != config)
         current = native.inventory(defaults=False)
         members = {r["Id"]:member(r) for r in current}
         require(len(rows) == len(members) and all(members.get(r["Id"]) == member(r) for r in rows)

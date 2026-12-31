@@ -28,9 +28,7 @@ Require live bind agreement for cold and hot backups. Preserve exact original co
 
 r23 guards the whole Engine before interruption, verifies destructive package transactions, checks local listeners passively and consolidates host outages. Keep those checks independent of standards exceptions and package ownership separate from utility installation.
 
-Extend managed Engine provisioning, adoption, repair and removal while preserving independently managed installations and separating bridge ownership. Review existing managed package removal before broadening its scope. Preserve workload data. Reuse recorded profiles, default ordinary hosts to regular and recommend networkless on Proxmox VE with deliberate confirmation for regular. Avoid surprise restarts, network recreation or readdressing.
-
-Plan persistent shared bridge allocation with drift checks. Reuse suitable networks, including Netkeeper deployments. Prefer `172.23.10.0/24`, with conflict-aware /24 fallback only within `172.16.0.0/12`, MTU 1500 and managed IPv6 off. Plan bounded `json-file` logging at 20m × 5 for new containers. Check [current Engine behavior](../engine.md) before planning migrations. Profile transitions, broader package migrations and derivative coverage need separate evidence.
+r24 separates Engine and bridge management and supports deliberate release. Doctor checks current defaults and operator overrides. Preview [activation](../engine.md#logging-and-activation) separately from toolkit updates. Preserve native network identities, recorded assignments, existing container logging and administrator-led Netkeeper retirement. The next step is explicit host-or-none enforcement and qualification of networkless installations on infrastructure hosts. Profile transitions and broader package migrations remain separate work.
 
 ## Monitoring and upgrades
 

@@ -154,6 +154,10 @@ def run(args, *, cwd="/", network=False, variables=None, timeout=30, limit=8 << 
         if network and args[:2] == ["image", "inspect"] and proc.returncode == 1:
             return bytes(output), bytes(errors) or b"Image inspection failed."
         if network:
+            if args[:2] == ["network", "create"]:
+                raise Failure("network", "Docker declined network creation. Inspect local networks and IPAM before retrying.")
+            if args[0] == "network":
+                raise Failure("network", "Cannot verify the full list of local Docker networks.")
             raise Failure("inventory", "Cannot inspect all containers on the local Docker socket.")
         if b"env file" in errors and b"required variable" not in errors and b"required value" not in errors:
             unavailable("Review the required service environment file and its permissions.")

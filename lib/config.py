@@ -21,6 +21,11 @@ DEFAULT_ROOT = "/opt"
 REFERENCE = """# Docker Kit host settings. Missing or commented settings use built-in defaults.
 # Use an existing absolute directory owned by root. Changing it moves no data.
 # stack_root: /opt
+# engine:
+#   logging:
+#     max_size: 20m
+#     max_file: 5
+# The shared bridge manager records the selected network.subnet below.
 # defaults:
 #   ignore: false
 #   monitor:
@@ -75,6 +80,9 @@ class Strict(yaml.SafeLoader):
         return super().construct_mapping(node, deep)
 
 
+MAX_BYTES = 256 * 1024
+
+
 def read(path):
     try:
         info = path.lstat()
@@ -82,8 +90,8 @@ def read(path):
                 or stat.S_IMODE(info.st_mode) not in (0o400, 0o600, 0o644)):
             raise ValueError("Use a regular root-owned configuration with mode 0600 or 0644.")
         with path.open('rb') as src:
-            raw = src.read(262145)
-        if len(raw) > 262144:
+            raw = src.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
             raise ValueError("Configuration exceeds 256 KiB.")
         for event in yaml.parse(raw, Loader=Strict):
             if getattr(event, "anchor", None) or getattr(event, "tag", None):
@@ -204,7 +212,7 @@ def validate_root(value):
     return value
 
 
-def load():
+def host_data():
     try:
         HOST.lstat()
     except FileNotFoundError:
@@ -213,8 +221,13 @@ def load():
         data, public = {}, False
     else:
         data, public = read(HOST)
-    if set(data) - {"stack_root", "monitor", "defaults"}:
-        raise ValueError("Unknown host configuration key. Supported keys are stack_root, defaults and monitor.")
+    if set(data) - {"stack_root", "monitor", "defaults", "engine", "network"}:
+        raise ValueError("Expected stack_root, defaults, engine, network or monitor in the host configuration.")
+    return data, public
+
+
+def load():
+    data, public = host_data()
     monitor = data.get("monitor", {})
     if not isinstance(monitor, dict) or set(monitor) - {"health", "updates"}:
         raise ValueError("Invalid monitor section in /etc/docker-kit.yaml.")

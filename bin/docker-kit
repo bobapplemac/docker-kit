@@ -52,6 +52,12 @@ allow_restart=0
 defer_restart=0
 profile=
 subnet=
+adopt_network=
+skip_network=0
+release_network=0
+network_plan=
+candidate=
+json=0
 tmp=
 
 die() { printf 'docker-kit: %s\n' "$*" >&2; exit 1; }
@@ -70,18 +76,20 @@ usage() {
 Usage:
   ./install.sh [INSTALL OPTIONS]
   docker-kit install [--tools-only | --with-engine | --engine-only] [--replace-modified] [ENGINE OPTIONS]
-  ./install.sh --uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
+  ./install.sh --uninstall [--dry-run] [--purge [--confirm-stack-root PATH]] [--yes] [--replace-modified]
   docker-kit update [--check [--json] | --yes] [--replace-modified]
   docker-kit setup [STACK | PATH] [--check | --yes | --reconfigure | --reset]
   docker-kit show [STACK | PATH] [--plain] [--show-secrets] [--expand | --config] [--no-runtime] [--verbose]
   docker-kit lint [STACK | PATH | --host] [--source | --resolved | --runtime] [--json] [--show-secrets]
                   [--waive | --unwaive | --waivers | --no-waivers]
   docker-kit doctor [--check | --json | --repair [--yes] [--replace-modified]]
-  docker-kit uninstall [--dry-run] [--purge] [--yes] [--replace-modified]
+  docker-kit uninstall [--dry-run] [--purge [--confirm-stack-root PATH]] [--yes] [--replace-modified]
   docker-kit engine install [ENGINE OPTIONS]
-  docker-kit engine doctor
-  docker-kit engine network [--dry-run] [--subnet IPv4/CIDR]
-  docker-kit engine repair [--dry-run] [--allow-restart|--defer-restart]
+  docker-kit engine doctor [--json]
+  docker-kit engine network [--dry-run] [--subnet IPv4/CIDR] [--adopt-network ID]
+  docker-kit engine network --release [--dry-run] [--yes]
+  docker-kit engine release [--dry-run] [--yes]
+  docker-kit engine repair [--dry-run] [--skip-network] [--allow-restart|--defer-restart]
   docker-kit engine uninstall [--dry-run] [--yes]
   docker-kit help
   docker-kit COMMAND --help
@@ -99,11 +107,15 @@ Options:
                                  Networkless always disables bridge setup and NAT.
   --profile regular|networkless  Select the profile for Engine install.
   --subnet IPv4/CIDR             Set the regular bridge subnet, e.g. 172.30.80.0/24.
+  --adopt-network ID             Confirm the reviewed docker-internal identity.
+  --skip-network                 Leave shared networking alone during Engine work.
+  --release                      Relinquish shared network management only.
   --dry-run                      Preview install, repair, or uninstall without changes.
   --check                        Inspect without applying changes.
   --replace-modified             Authorize replacing or removing listed local implementation edits.
   --json                         Emit machine-readable inspection results.
-  --purge                        Also remove the host YAML on uninstall.
+  --purge                        Release management and remove host YAML on uninstall.
+  --confirm-stack-root PATH      Confirm reset of a custom stack root on purge.
   --allow-restart                Approve required downtime for replacement or restart.
   --defer-restart                Stage settings for a planned restart (install/repair).
                                  Cannot be combined with --allow-restart.
@@ -171,7 +183,11 @@ install_kit() (
                 [[ -z $restart || $restart == "$1" ]] || die 'Choose only one restart option.'
                 restart=$1
                 engine_options+=("$1") ;;
-            --profile|--subnet)
+            --skip-network) engine_options+=("$1") ;;
+            --confirm-stack-root)
+                [[ $# -ge 2 ]] || die "$1 requires a path."
+                removal+=("$1" "$2"); shift ;;
+            --profile|--subnet|--adopt-network)
                 [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value."
                 if [[ $1 == --profile && $2 != regular && $2 != networkless ]]; then
                     die 'Choose --profile regular or networkless.'
@@ -190,7 +206,7 @@ install_kit() (
         maintenance uninstall "${removal[@]}" "${options[@]}"
         return
     elif (( ${#removal[@]} )); then
-        die '--yes and --purge require --uninstall.'
+        die '--yes, --purge and --confirm-stack-root require --uninstall.'
     fi
     if [[ $mode == --engine-only ]]; then
         [[ -z $restart ]] || die 'Engine-only setup requires a clean host.'
@@ -239,7 +255,7 @@ case $operation in
         operation=${1:-help}
         case $operation in
             -h|--help|help) usage; exit 0 ;;
-            install|doctor|repair|uninstall|network) shift ;;
+            install|doctor|repair|uninstall|network|release) shift ;;
             *) die "Unknown Engine operation: $operation" ;;
         esac ;;
     *) usage >&2; die "Unknown operation: $operation" ;;
@@ -257,6 +273,12 @@ while (( $# )); do
         --allow-restart) allow_restart=1; shift ;;
         --defer-restart) defer_restart=1; shift ;;
         --yes) yes=1; shift ;;
+        --skip-network) skip_network=1; shift ;;
+        --release) release_network=1; shift ;;
+        --json) json=1; shift ;;
+        --adopt-network)
+            [[ $# -ge 2 && $2 =~ ^[a-f0-9]{12,64}$ && -z $adopt_network ]] || die 'Specify one reviewed network ID (12–64 hex characters).'
+            adopt_network=$2; shift 2 ;;
         --profile|--subnet)
             if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then die "$1 requires a value."; fi
             if [[ $1 == --profile ]]; then profile=$2; else subnet=$2; fi
@@ -281,7 +303,15 @@ elif [[ -n $settings ]]; then
 else
     settings=recommended
 fi
-[[ $operation == uninstall || $yes == 0 ]] || die '--yes is an uninstall option.'
+[[ $operation == uninstall || $operation == release || $release_network == 1 || $yes == 0 ]] ||
+    die '--yes requires uninstall or release.'
+[[ $release_network == 0 || ( $operation == network && -z $subnet && -z $adopt_network ) ]] ||
+    die 'Use engine network --release separately.'
+[[ $json == 0 || $operation == doctor ]] || die '--json requires doctor.'
+[[ $skip_network == 0 || ( ( $operation == install || $operation == repair ) && -z $subnet && -z $adopt_network ) ]] ||
+    die 'Use --skip-network during Engine installation or repair without network options.'
+[[ -z $adopt_network || ( $operation == network || ( $operation == install && $standalone == 0 ) ) ]] ||
+    die 'Use engine network --adopt-network ID to approve an existing bridge.'
 [[ $operation == install || $operation == repair || ( $allow_restart == 0 && $defer_restart == 0 ) ]] ||
     die 'Restart options require install or repair.'
 (( ! allow_restart || ! defer_restart )) || die 'Choose only one restart option.'
@@ -334,6 +364,7 @@ library=${source_script%/*}/../lib
 if [[ $source_script == "$entry" ]]; then library=/usr/local/lib/docker-kit; fi
 safety() { timeout -k 2 100 /usr/bin/python3 -I -B "$library/engine_safety.py" "$@"; }
 engine_apt() { /usr/bin/python3 -I -B "$library/engine_apt.py" "$@"; }
+engine() { timeout -k 2 120 /usr/bin/python3 -I -B "$library/engine.py" "$@"; }
 check_socket_activation() { /usr/bin/python3 -I -B "$library/native.py" listener; }
 active() { timeout 15 systemctl is-active --quiet docker.service; }
 unit_property() { timeout 15 systemctl show --property="$2" --value "$1"; }
@@ -378,12 +409,31 @@ check_native_unit() {
 }
 
 
+legacy_targets() (
+    # The historical "arch= amd64" line can break APT discovery. Inspect the
+    # exact supported conversion privately, keeping all other sources visible.
+    local view file
+    [[ -f $legacy && ! -L $legacy && ! -e $source_file && ! -L $source_file &&
+        $(apt-config shell parts Dir::Etc::sourceparts/d) == "parts='$source_dir/'" ]] || exit 1
+    known_legacy "$legacy" || exit 1
+    view=$(mktemp -d /run/docker-kit-sources.XXXXXXXX) || exit 1
+    trap 'rm -rf -- "$view"' EXIT
+    for file in "$source_dir"/*.sources "$source_dir"/*.list; do
+        [[ $file != "$legacy" && ( -e $file || -L $file ) ]] || continue
+        ln -s -- "$file" "$view/" || exit 1
+    done
+    source_text > "$view/docker.sources" || exit 1
+    timeout 10 apt-get -o "Dir::Etc::sourceparts=$view" indextargets --no-release-info \
+        --format "\$(REPO_URI)" 'Created-By: Packages'
+)
+
 proxmox_host() {
     if pkg_present pve-manager; then return 0; fi
     local targets
     # Read enabled sources even before apt update has fetched their indexes.
     targets=$(timeout 10 apt-get indextargets --no-release-info --format "\$(REPO_URI)" \
-        'Created-By: Packages' 2>/dev/null) || return 1
+        'Created-By: Packages' 2>/dev/null) || targets=$(legacy_targets 2>/dev/null) ||
+        die 'Cannot check for Proxmox VE. Review APT before provisioning.'
     grep -Eq '^https?://(download|enterprise)\.proxmox\.com/debian/pve/?$' <<< "$targets"
 }
 
@@ -556,66 +606,12 @@ apply_repo() {
     apt-get indextargets >/dev/null || die 'APT sources could not be parsed. Repair them and retry.'
 }
 
-baseline() {
-    local network_settings='{}'
-    if [[ $profile == networkless ]]; then
-        network_settings='{"bridge":"none","iptables":false,"ip6tables":false,"ip-forward":false,"ip-masq":false,"userland-proxy":false}'
-    fi
-    if [[ $settings == recommended ]]; then
-        jq -c '. + {"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' <<< "$network_settings"
-    else
-        printf '%s\n' "$network_settings"
-    fi
-}
-
 plan_daemon() {
-    local current wanted
-    regular_file "$daemon"
-    wanted=$(baseline)
-    if [[ -n $snapshotter ]]; then
-        wanted=$(jq -c --argjson mode "$snapshotter" '.features."containerd-snapshotter" = $mode' <<< "$wanted")
-    fi
-    if [[ -f $daemon ]]; then
-        current=$(jq -ces 'if length == 1 and (.[0] | type == "object") and
-            (.[0] | if has("log-opts") then ."log-opts" | type == "object" else true end)
-            then .[0] else error("Expected one daemon configuration object") end' "$daemon" 2>/dev/null) ||
-            die "Cannot safely read $daemon."
-    else
-        current='{}'
-    fi
-    if [[ -f $state/daemon-keys.json ]]; then
-        owned=$(cat "$state/daemon-keys.json")
-        if [[ ! -f $daemon && ! -f $state/daemon-was-absent ]]; then
-            die "Restore $daemon from your backup before continuing; it contained administrator settings."
-        fi
-    else
-        owned=$(jq -c --argjson wanted "$wanted" '. as $current |
-            ($wanted | del(."log-opts", .features) | with_entries(select(.key as $k | $current | has($k) | not))) *
-            {"log-opts": ($wanted."log-opts" // {} | with_entries(select(.key as $k |
-                ($current."log-opts" // {}) | has($k) | not)))} |
-            if ."log-opts" == {} then del(."log-opts") else . end |
-            if ($wanted.features | has("containerd-snapshotter")?) and
-                (($current.features // {}) | has("containerd-snapshotter") | not)
-            then .features."containerd-snapshotter" = $wanted.features."containerd-snapshotter"
-            else . end' <<< "$current")
-    fi
-    candidate=$(jq -c --argjson owned "$owned" '. * $owned' <<< "$current")
-    if ! jq -e --argjson wanted "$wanted" '. as $actual |
-        ($wanted | del(."log-opts", .features) | to_entries | all(. as $entry | $actual[$entry.key] == $entry.value)) and
-        ($wanted.features == null or $wanted.features."containerd-snapshotter" == $actual.features."containerd-snapshotter") and
-        ($wanted."log-opts" // {} | to_entries | all(. as $entry | $actual."log-opts"[$entry.key] == $entry.value))' \
-        <<< "$candidate" >/dev/null; then
-        die "Settings in $daemon conflict with the $profile profile. Review the existing logging or networking options."
-    fi
-    if [[ $profile == regular ]]; then
-        jq -e '(.bridge != "none") and (.iptables != false) and (.ip6tables != false)' \
-            <<< "$candidate" >/dev/null || die 'Current daemon network settings are incompatible with regular adoption.'
-    else
-        jq -e '(."firewall-backend" // "iptables") == "iptables"' \
-            <<< "$candidate" >/dev/null || die 'Networkless requires the default Docker firewall backend.'
-    fi
-    daemon_change=0
-    [[ $candidate == "$current" ]] || daemon_change=1
+    local raw previous=${candidate:-}
+    raw=$(engine plan "$disk_mark" "$profile" "$settings" "$snapshotter" "$state") || die 'Review daemon settings before proceeding.'
+    daemon_change=${raw%%$'\n'*}
+    candidate=${raw#*$'\n'}
+    [[ -z $previous || $candidate == "$previous" ]] || die 'Daemon plan changed. Review again.'
 }
 
 validate_daemon() {
@@ -638,7 +634,7 @@ pending_restart() {
         return 0
     local current
     current=$(invocation) || return 0
-    [[ -z $current || $current == "$(cat "$state/restart-from")" ]] || ! active
+    [[ ! $current =~ ^[a-f0-9]{32}$ || $current == "$(cat "$state/restart-from")" ]] || ! active
 }
 
 need_restart() {
@@ -647,40 +643,28 @@ need_restart() {
 
 require_restart_choice() {
     local answer
-    if (( allow_restart || defer_restart )); then return 0; fi
-    if [[ $operation == install && -t 0 ]] && active && need_restart; then
-        note 'Restarting Docker may interrupt running containers.'
-        read -r -p 'Restart Docker now to apply daemon settings? [y/N] ' answer || answer=
-        case ${answer,,} in
-            y|yes) allow_restart=1 ;;
-            *) defer_restart=1 ;;
-        esac
-        return 0
-    fi
-    if [[ $operation == install && $kind == adopted ]]; then return 0; fi
-    if (( daemon_change )) && active; then
-        die 'Approve activation with --allow-restart or stage it with --defer-restart.'
-    fi
+    if (( allow_restart || defer_restart )) || ! need_restart; then return 0; fi
+    [[ -t 0 ]] || die 'Choose --allow-restart or --defer-restart explicitly. No automatic activation.'
+    note '  [1] Apply and restart Docker Engine'
+    note '  [2] Write configuration for next restart'
+    note '  [3] Cancel'
+    if ! read -r -p '  Selection [3]: ' answer; then answer=; fi
+    case $answer in
+        1) allow_restart=1 ;;
+        2) defer_restart=1 ;;
+        *) die 'Cancelled. No Engine settings changed.' ;;
+    esac
 }
 
 write_daemon() {
     (( daemon_change )) || return 0
-    if [[ -f $daemon && ! -f $state/daemon.json.original ]]; then
-        atomic_write "$state/daemon.json.original" 0600 < "$daemon"
-    fi
-    install -d -m 0755 -- "${daemon%/*}"
-    local formatted mode=0600
-    if [[ -f $daemon ]]; then mode=$(stat -c '%a' "$daemon"); fi
-    formatted=$(jq . <<< "$candidate")
+    local current=
     if active; then
-        printf '%s\n' "$formatted" | sha256sum | cut -d ' ' -f 1 |
-            atomic_write "$state/daemon-target" 0600
-        local current
         current=$(invocation)
         [[ -n $current ]] || die 'Cannot determine the active Docker service invocation.'
-        printf '%s\n' "$current" | atomic_write "$state/restart-from" 0600
     fi
-    printf '%s\n' "$formatted" | atomic_write "$daemon" "$mode"
+    engine write "$disk_mark" "$state" "$current" <<< "$candidate"
+    disk_mark=$(sha256sum <<< "$candidate" | cut -d ' ' -f 1)
 }
 
 guard_file() { printf '/etc/systemd/system/%s.d/50-docker-kit-first-start.conf\n' "$1"; }
@@ -710,54 +694,29 @@ clear_guard() {
     rm -- "$block"
 }
 
-subnet_range() {
-    local -a fields
-    local address=0 octet prefix size
-    [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] ||
-        return 1
-    fields=("${BASH_REMATCH[@]:1:4}")
-    prefix=$((10#${BASH_REMATCH[5]}))
-    (( prefix <= 32 )) || return 1
-    for octet in "${fields[@]}"; do
-        (( 10#$octet <= 255 )) || return 1
-        address=$((address * 256 + 10#$octet))
-    done
-    size=$((1 << (32 - prefix)))
-    range_start=$((address / size * size))
-    range_end=$((range_start + size - 1))
-}
-
-check_subnet() {
-    [[ -n $subnet ]] || return 0
-    local range_start range_end first last routes route
-    subnet_range "$subnet" || die 'Supply an IPv4 subnet in CIDR notation.'
-    first=$range_start last=$range_end
-    routes=$(ip -j -4 route show table all | jq -r '.[] | .dst // empty | select(. != "default")')
-    while IFS= read -r route; do
-        [[ -n $route ]] || continue
-        [[ $route == */* ]] || route=$route/32
-        subnet_range "$route" || die 'Could not check the host IPv4 routing table.'
-        if (( range_start <= last && range_end >= first )); then
-            die "Requested subnet $subnet overlaps the host route $route."
-        fi
-    done <<< "$routes"
-}
-
 plan_network() {
-    local matches network
-    matches=$(local_docker network ls --filter name='^docker-internal$' --format '{{.ID}}') ||
-        die 'Cannot inspect Docker networks.'
-    if [[ -z $matches ]]; then
-        check_subnet
-        network_action=create
-        return
+    local current choice
+    network_plan=$(engine network "$subnet" "$first_start" "$standalone") ||
+        die 'Review the shared bridge separately. Use --skip-network for independent Engine work.'
+    network_action=$(jq -r .action <<< "$network_plan")
+    note "docker-internal: $network_action $(jq -r .subnet <<< "$network_plan")"
+    jq -r '.notes[] | "  " + .' <<< "$network_plan"
+    current=$(jq -r '.current.id // ""' <<< "$network_plan")
+    if [[ -n $adopt_network && $current != "$adopt_network"* ]]; then die 'The named network identity does not match.'; fi
+    if [[ $network_action == adopt && -z $adopt_network ]]; then
+        note "Review its settings and consumers. Confirm with --adopt-network $current."
+        (( ! dry )) || return 0
+        [[ -t 0 ]] || die 'Explicit acceptance required. No change made.'
+        read -r -p 'Adopt this existing network? [y/N] ' choice || die 'Cancelled.'
+        [[ ${choice,,} == y || ${choice,,} == yes ]] || die 'Network adoption cancelled.'
     fi
-    [[ $matches != *$'\n'* ]] || die 'More than one network is named docker-internal.'
-    network=$(local_docker network inspect "$matches") || die 'Cannot inspect docker-internal.'
-    jq -e --arg subnet "$subnet" '.[0] | .Driver == "bridge" and .Scope == "local" and
-        .Internal == false and ($subnet == "" or any(.IPAM.Config[]?; .Subnet == $subnet))' \
-        <<< "$network" >/dev/null || die 'Existing docker-internal has incompatible settings.'
-    network_action=keep
+}
+
+ensure_network() {
+    [[ -n $network_plan ]] || return 0
+    engine apply <<< "$network_plan" || die 'Inspect docker-internal before retrying. No network has been removed.'
+    if [[ $network_action == create ]]; then note 'Created docker-internal.'; fi
+    if [[ $network_action == adopt ]]; then note 'Accepted the reviewed docker-internal ID.'; fi
 }
 
 networkless_check() {
@@ -994,6 +953,29 @@ install_entry() {
 
 # Keep durable first-start guards across interruptions without recording ownership.
 temporary_state=/var/lib/docker-kit-engine-setup
+if [[ $operation == doctor ]]; then
+    repository=ok
+    if [[ -f $state/identity ]] && ! (check_repo && [[ $repo_action == keep ]]) >/dev/null 2>&1; then
+        repository=review
+    fi
+    engine doctor "$repository" "$json"
+    exit
+fi
+if [[ $operation == release || $release_network == 1 ]]; then
+    [[ $source_script == "$entry" ]] || die 'Use the installed docker-kit to release host management.'
+    scope=engine
+    if (( release_network )); then scope=network; fi
+    engine retire "$scope" preview
+    if (( dry )); then exit; fi
+    if (( ! yes )); then
+        if [[ ! -t 0 ]] || ! read -r -p 'Release this management authority? [y/N] ' answer ||
+            [[ ${answer,,} != y && ${answer,,} != yes ]]; then
+            die 'Release cancelled. Review --dry-run before using --yes.'
+        fi
+    fi
+    engine retire "$scope" apply
+    exit
+fi
 if (( standalone )); then
     ! available "$state/identity" || die 'Already managed. Use docker-kit engine doctor.'
     state=$temporary_state
@@ -1048,14 +1030,15 @@ if [[ -f $state/identity ]]; then
     if (( standalone )); then
         [[ $kind == fresh ]] || die 'Unexpected Engine-only recovery metadata.'
     fi
-    if [[ $operation == install || $operation == network ]]; then
+    if [[ $operation == install ]]; then
         [[ -z $profile || $profile == "$recorded_profile" ]] ||
             die 'Changing a managed host profile is unsupported.'
-        [[ ! -f $state/complete || -z $subnet || $subnet == "$recorded_subnet" ]] ||
-            die 'Changing a managed subnet requires administrator review.'
     fi
     profile=$recorded_profile
-    subnet=${subnet:-$recorded_subnet}
+    if [[ ! -f $state/complete && -n $recorded_subnet ]]; then
+        [[ -z $subnet || $recorded_subnet == "$subnet" ]] || die 'Retry with the original subnet.'
+        subnet=$recorded_subnet
+    fi
 elif [[ $operation == doctor || $operation == network ]]; then
     kind=unmanaged
     profile=regular
@@ -1074,18 +1057,20 @@ else
         die 'An existing Docker installation can be taken over under the regular profile. Networkless requires a clean host.'
 fi
 
-if (( ! managed && ! dry )) && [[ $operation != doctor && $profile == regular ]] && proxmox_host; then
-    if [[ ! -t 0 ]] || ! read -r -p 'Regular Docker networking changes Proxmox networking. Type regular to proceed: ' answer ||
+if [[ $operation != uninstall && $profile == regular ]] && proxmox_host; then
+    if (( dry )); then
+        note 'Proxmox VE detected. Regular networking changes bridges, routes and firewall policy. Confirm interactively to apply.'
+    elif [[ ! -t 0 ]] || ! read -r -p 'Regular Docker networking changes Proxmox networking. Type regular to proceed: ' answer ||
             [[ $answer != regular ]]; then
         die 'Regular networking on Proxmox requires interactive confirmation.'
     fi
 fi
 
-if [[ -n $subnet ]]; then
-    [[ $profile == regular ]] || die '--subnet requires the regular profile.'
-    subnet_range "$subnet" || die 'Supply an IPv4 subnet in CIDR notation.'
-    [[ $subnet == "$((range_start >> 24)).$(((range_start >> 16) & 255)).$(((range_start >> 8) & 255)).$((range_start & 255))/$((10#${subnet#*/}))" ]] ||
-        die 'Supply the network address in canonical IPv4/CIDR form.'
+if [[ $profile == networkless ]]; then
+    [[ -z $subnet && -z $adopt_network ]] || die 'Networkless does not provision a shared bridge.'
+fi
+if [[ $profile == networkless || $standalone == 1 ]] && available /var/lib/docker-kit/network.json; then
+    die 'Review the existing shared bridge authority before provisioning a new Engine.'
 fi
 check_context
 check_guard_files
@@ -1096,84 +1081,20 @@ if [[ $kind == replaced && -f $state/replacement.json ]]; then
     snapshotter=$(jq -er 'if .snapshotter then "true" else "false" end' <<< "$replacement")
 fi
 
-ensure_network() {
-    plan_network
-    if [[ $operation == network ]]; then note "docker-internal: $network_action."; fi
-    if (( ! dry )) && [[ $network_action == create ]]; then
-        local -a network_args=(--driver bridge)
-        if [[ -n $subnet ]]; then network_args+=(--subnet "$subnet"); fi
-        local_docker network create "${network_args[@]}" docker-internal >/dev/null
-        plan_network
-        [[ $network_action == keep ]] || die 'Cannot verify docker-internal.'
-        note 'Created docker-internal.'
-    fi
-}
-
 if [[ $operation == network ]]; then
     [[ $profile == regular && ( $managed == 0 || -f $state/complete ) ]] ||
         die 'Requires regular networking and a completed installation.'
-    check_socket_activation
-    local_docker network inspect bridge --format '{{.Driver}}' 2>/dev/null | grep -qx bridge ||
-        die 'Default bridge unavailable. Check for networkless settings.'
-    ensure_network
+    [[ $source_script == "$entry" || $dry == 1 ]] || die 'Use the installed docker-kit to manage network ownership.'
+    plan_network
+    if (( ! dry )); then ensure_network; fi
     exit
 fi
-
-doctor() {
-    local package
-    if (( ! managed )); then
-        note 'Docker Engine is independently managed.'
-        local result=0
-        if ! timeout 15 /usr/bin/docker --host unix:///dev/null compose version; then
-            note 'Compose unavailable. Resolved inspection and Compose operations require the plugin.'
-            result=1
-        fi
-        check_socket_activation
-        if ! local_docker info --format 'Docker Engine: {{.ServerVersion}}'; then
-            die 'Docker service unavailable. Runtime inspection and workload operations require a running local daemon.'
-        fi
-        plan_network
-        if [[ $network_action == keep ]]; then
-            note 'docker-internal is compatible.'
-        elif local_docker network inspect bridge --format '{{.Driver}}' 2>/dev/null | grep -qx bridge; then
-            note 'No docker-internal bridge. For stacks requiring it, run docker-kit engine network.'
-        else
-            note 'No default or shared bridge detected. Check networkless constraints before deploying stacks.'
-        fi
-        return "$result"
-    fi
-    note "Profile: $profile ($kind)"
-    check_repo
-    [[ $repo_action == keep ]] || die "APT source needs $repo_action."
-    for package in docker-ce docker-ce-cli containerd.io docker-compose-plugin; do
-        pkg_installed "$package" || die "Required package is missing or unconfigured: $package."
-    done
-    pkg_installed docker-buildx-plugin || die 'Buildx is missing.'
-    [[ -x $entry && -f $state/entry.sha256 && $(checksum "$entry") == "$(cat "$state/entry.sha256")" ]] ||
-        die 'The installed docker-kit command is missing or changed.'
-    [[ -f $state/complete && ! -f $block ]] || die 'Installation is incomplete. Review and retry the installer.'
-    check_unit
-    plan_daemon
-    validate_daemon
-    (( daemon_change == 0 )) || die 'Managed daemon settings have drifted. Preview repair.'
-    ! pending_restart || die 'Daemon configuration is staged and awaits a restart.'
-    active || die 'docker.service is inactive. Inspect systemctl status docker.service.'
-    local_docker info --format 'Docker Engine: {{.ServerVersion}}'
-    local_docker compose version
-    if [[ $profile == regular ]]; then
-        plan_network
-        [[ $network_action == keep ]] || die 'docker-internal is missing. Preview repair.'
-    else
-        networkless_check || die 'Unexpected Docker networking on this networkless host.'
-    fi
-    note 'Host checks passed.'
-}
 
 uninstall() {
     local transaction answer
     [[ -f $state/complete && ! -f $block ]] || die 'Incomplete Engine installation. Finish recovery before removal.'
     [[ -f $state/packages.json ]] || die 'No exact package grant. Review engine install to confirm ownership or use native APT.'
-    [[ ! -f $state/restart-from ]] || die 'Resolve pending daemon activation before package removal.'
+    [[ ! -f $state/restart-from ]] || die 'Finish activation with engine repair before package removal.'
     check_conflicts
     (( ! ${#native_installed[@]} )) || die 'Mixed package families require native review.'
     check_adopt_packages
@@ -1188,6 +1109,7 @@ uninstall() {
     note 'Removing these packages will stop Docker and containerd. Confirm no other clients depend on them.'
     jq -r '.remove | to_entries[] | "  \(.key)  \(.value | join(" "))"' <<< "$package_plan"
     note 'Keep Docker Kit commands, daemon settings, APT source/key and workload data.'
+    engine retire removed preview
     if [[ -f $state/docker.list.original || -f $state/daemon.json.original ]]; then
         note "Original configuration backups will remain under $state."
     fi
@@ -1201,19 +1123,11 @@ uninstall() {
     check_unit
     engine_apt apply "$package_plan" "$disk_mark" "$live_mark"
     clear_guard
-    rm -f -- "$state"/{complete,daemon-keys.json,daemon-was-absent,daemon-target,restart-from,entry.sha256,identity,replacement.json,packages.json}
-    if [[ -f $state/docker.list.original ]]; then
-        # Archive separately from active migration state.
-        mv -- "$state/docker.list.original" "$(mktemp -- "$state/docker.list.backup.XXXXXXXX")"
-    fi
-    if [[ -f $state/daemon.json.original ]]; then
-        mv -- "$state/daemon.json.original" "$(mktemp -- "$state/daemon.json.backup.XXXXXXXX")"
-    fi
+    engine retire removed apply
     note 'Docker Engine packages and management state removed.'
 }
 
 case $operation in
-    doctor) doctor; exit ;;
     uninstall) uninstall; exit ;;
 esac
 
@@ -1253,12 +1167,13 @@ fi
 plan_daemon
 if [[ -x /usr/bin/dockerd || ( $kind == replaced && -x /usr/sbin/dockerd ) ]]; then validate_daemon; fi
 if active; then check_interruption; fi
-if [[ $profile == regular && $settings == recommended ]]; then
-    if active; then
-        plan_network
-    else
-        network_action=check-after-start
-        if (( ! managed )); then check_subnet; fi
+if [[ $profile == regular && $settings == recommended && $skip_network == 0 ]]; then
+    if (( first_start )) || active; then
+        if (( first_start )) || available /var/lib/docker-kit/network.json || [[ -n $adopt_network || -n $subnet ]]; then
+            plan_network
+        else
+            note 'Shared network independent. Review separately with docker-kit engine network --dry-run.'
+        fi
     fi
 fi
 if [[ $profile == networkless ]] && active; then
@@ -1289,9 +1204,12 @@ else
     note 'Install missing official Docker packages when required.'
 fi
 if (( daemon_change )); then note "Set daemon defaults in $daemon."; fi
+if [[ $settings == recommended ]]; then
+    jq -r '"  Desired logging · json-file \(."log-opts"."max-size") × \(."log-opts"."max-file") for new containers"' <<< "$candidate"
+    if active; then note '  Existing containers keep their own log settings until deliberately recreated.'; fi
+fi
 if need_restart; then
-    if (( defer_restart )) ||
-        [[ $operation == install && $kind == adopted && $allow_restart == 0 && ! -t 0 ]]; then
+    if (( defer_restart )); then
         note 'Stage daemon settings for the next planned Docker restart.'
     else
         note 'Activating these settings requires restarting Docker and may interrupt running containers.'
@@ -1300,10 +1218,10 @@ fi
 if (( ! first_start )) && ! active; then
     note 'Docker is inactive. Review storage before deliberate native startup. Live evidence is required to apply this plan.'
 fi
-if [[ $profile == regular && $settings == recommended ]]; then note "docker-internal: $network_action."; fi
 if (( ! standalone )) && [[ ! -f $entry ]]; then note "Install the command at $entry."; fi
 if (( ! standalone )) && [[ $operation == install && ! -f $state/packages.json ]]; then
-    note "Manage official packages: ${packages[*]}. Removal requires separate approval."
+    note "Manage official packages: ${packages[*]}."
+    note 'Removal requires separate approval.'
 fi
 (( ! dry )) || exit 0
 
@@ -1324,7 +1242,7 @@ if (( ! managed )); then
     fi
 fi
 if (( ! standalone )); then install_entry; fi
-if (( ! managed )) || [[ $subnet != "$recorded_subnet" ]]; then
+if (( ! managed )); then
     printf '%s\n' "$kind" "$profile" "$subnet" | atomic_write "$state/identity" 0600
 fi
 apply_repo
@@ -1355,15 +1273,11 @@ plan_daemon
 require_restart_choice
 validate_daemon
 if (( ! transitioned )); then check_interruption; fi
-if [[ ! -f $state/daemon-keys.json ]]; then
-    if [[ ! -f $daemon ]]; then : > "$state/daemon-was-absent"; fi
-    printf '%s\n' "$owned" | atomic_write "$state/daemon-keys.json" 0600
+if [[ ! -f $state/complete && ! -f $daemon ]]; then
+    : > "$state/daemon-was-absent"
 fi
 check_inputs
 write_daemon
-if (( daemon_change )); then
-    disk_mark=$(jq . <<< "$candidate" | sha256sum | cut -d ' ' -f 1)
-fi
 check_inputs
 if (( transitioned )); then safety recheck "$handoff"; fi
 clear_guard
@@ -1373,7 +1287,7 @@ if pending_restart; then
         check_interruption
         note 'Restarting Docker to apply daemon settings.'
         timeout 120 systemctl restart docker.service ||
-            die 'Docker restart failed. Inspect the journal, then retry the operation.'
+            die "Restart failed. Inspect the journal and $state (daemon.json.previous or daemon-was-absent). Verify mounts and known-good settings before native recovery."
     elif ! active; then
         die 'Docker is down with staged settings. Review storage and service state before native recovery.'
     else
@@ -1399,8 +1313,6 @@ if ! pending_restart; then rm -f -- "$state/restart-from" "$state/daemon-target"
 
 if [[ $profile == networkless ]]; then
     networkless_check || die 'Unexpected Docker networking on this networkless host.'
-elif [[ $settings == recommended ]]; then
-    ensure_network
 fi
 
 if (( standalone )); then
@@ -1411,5 +1323,7 @@ else
     if [[ $operation == install ]]; then grant=$(engine_apt receipt); fi
     : > "$state/complete"
     if [[ $operation == install ]]; then printf '%s\n' "$grant" | atomic_write "$state/packages.json" 0600; fi
+    if [[ -s $state/packages.json ]]; then rm -f -- "$state/daemon-keys.json"; fi
     note "Docker Kit $profile profile is configured. Run docker-kit engine doctor to check it."
 fi
+ensure_network

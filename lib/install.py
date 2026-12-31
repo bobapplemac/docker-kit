@@ -31,6 +31,7 @@ RECEIPT = STATE / 'installed.json'
 LEDGER = TOOLS / 'integrity.json'
 MARKER = STATE / 'in-progress.json'
 CONFIG = Path('/etc/docker-kit.yaml')
+SUMMARY = {'healthy':'✓ Healthy', 'limited':'! Healthy with limitations', 'attention':'✗ Requires attention'}
 COMMANDS = ('docker-kit', 'docker-backup', 'docker-cleanup', 'docker-monitor', 'docker-restore')
 LIB = Path('/usr/local/lib/docker-kit')
 FIXED = {
@@ -240,11 +241,13 @@ def read(path, permissions=None):
     return path.read_bytes()
 
 
-def atomic(path, content, permissions):
+def atomic(path, content, permissions, *, group=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.docker-kit.', delete=False) as tmp:
         try:
             tmp.write(content)
             tmp.flush()
+            if group is not None:
+                os.fchown(tmp.fileno(), 0, group)
             os.fchmod(tmp.fileno(), permissions)
             os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
@@ -453,13 +456,26 @@ def uninstall(args, current, modified, ledger, pending, old, public):
     targets[LEDGER] = read(LEDGER, 0o600)
     require(json.loads(targets[LEDGER]) == ledger, 'Concurrent change to installation records.')
     settings = read(CONFIG) if args.purge else None
+    reset = None
     if settings is not None:
         require('lib/config.py' in current and LIB / 'config.py' not in modified, 'Repair the configuration reader before purging.')
-        configure(current['lib/config.py'], False)
+        root = configure(current['lib/config.py'], False)['stack_root']
+        if root != '/opt':
+            reset = root
+            print(f'Purge resets stack discovery from {root} to /opt. Stop scheduled operations first.')
+            print('Restore stack_root before resuming monitoring, backups or cleanup. Undeployed images may lose protection.')
         targets[CONFIG] = settings
+    release = args.purge and (info(HOST) or info(STATE/'network.json'))
+    def retire(action):
+        require(not modified and 'lib/engine.py' in current, 'Repair or update the tools to r24 or newer before purging management records.')
+        subprocess.run(['/usr/bin/python3', '-IB', LIB/'engine.py', 'retire', 'purge', action],
+                       check=True, timeout=30)
+    if release:
+        retire('preview')
     for path in targets:
         print('Remove', path)
-    print('Keep Docker, host management records, workloads, schedules and historical saved edits.')
+    print('Keep Docker, workloads, schedules and saved edits.' if args.purge else
+          'Keep Docker, host management records, workloads, schedules and historical saved edits.')
     for path in [Path('/etc/crontab'), *Path('/etc/cron.d').glob('*'),
                  *Path('/var/spool/cron/crontabs').glob('*')]:
         if info(path) and stat.S_ISREG(path.lstat().st_mode) and re.search(
@@ -467,12 +483,21 @@ def uninstall(args, current, modified, ledger, pending, old, public):
             print('Review operator schedules in', ascii(str(path)))
     if args.dry_run:
         return
+    if reset:
+        answer = args.confirm_stack_root
+        if answer is None and not args.yes and sys.stdin.isatty():
+            answer = input(f'Type {reset} to acknowledge the discovery reset: ').strip()
+        require(answer == reset, f'Review the root change. For automation include --confirm-stack-root {reset}.')
+    elif args.confirm_stack_root:
+        raise ValueError('No matching non-default stack root to confirm.')
     authorize(args, modified, targets)
     require(args.yes or ask('Type uninstall to proceed: ') == 'uninstall', 'Uninstall cancelled.')
     # Recheck the entire approved set after the prompt, before the first deletion.
     for path, expected in targets.items():
         directory(path.parent)
         require(read(path) == expected, f'Concurrent change at {path}. Review removal again.')
+    if release:
+        retire('apply')
     for path, expected in targets.items():
         if expected is not None:
             path.unlink()
@@ -490,9 +515,9 @@ def configure(content, initial):
     config = types.ModuleType('config')
     exec(compile(content, 'config.py', 'exec'), config.__dict__)
     if initial:
-        config.initialize()
+        return config.initialize()
     else:
-        config.load()
+        return config.load()
 
 
 def engine_present():
@@ -516,30 +541,43 @@ def doctor(args, issues, current, modified, missing, pending):
             config = 'review'
             issues.append(f'Check {CONFIG}: {exc}')
     status = 'absent'
-    if host != 'absent':
+    network = 'managed' if info(STATE/'network.json') else 'independent'
+    checks = dict(details=[], limitations=[], issues=[])
+    if host != 'absent' or network == 'managed' or info(HOST):
         status = 'unchecked'
-        if pending or modified or not {'bin/docker-kit', 'lib/engine_safety.py', 'lib/native.py'} <= current.keys():
-            detail = 'Engine checks unavailable. Repair Docker Kit first.'
+        needed = {'bin/docker-kit', 'lib/engine_safety.py', 'lib/engine.py', 'lib/engine_network.py', 'lib/native.py'}
+        if pending or modified or not needed <= current.keys():
+            checks['issues'].append('Engine checks unavailable. Repair Docker Kit first.')
         else:
             try:
-                check = subprocess.run(['/bin/bash', FIXED['bin/docker-kit'], 'engine', 'doctor'],
-                                       text=True, errors='replace', stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, timeout=180)
-                status = 'healthy' if not check.returncode else 'review'
-                detail = ''.join(c if c.isprintable() or c == '\n' else '?' for c in check.stdout).rstrip()
-            except subprocess.TimeoutExpired:
-                detail = 'Engine check timed out.'
-    healthy = not issues and status in ('healthy', 'absent')
-    if args.json:
-        print(json.dumps(dict(healthy=healthy, toolkit_issues=issues, missing_packages=missing,
-                              configuration=config, engine=host, engine_status=status, engine_detail=detail)))
+                check = subprocess.run(['/bin/bash', FIXED['bin/docker-kit'], 'engine', 'doctor', '--json'],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180)
+                result = json.loads(check.stdout)
+                for key in checks:
+                    checks[key] = result[key]
+                status = 'review' if check.returncode else result['assessment']
+                if status != 'review':
+                    network = result['network']
+            except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError, OSError):
+                checks['issues'].append('Engine inspection failed. Run docker-kit engine doctor for details.')
     else:
-        print('\n'.join(issues) or 'Toolkit commands and prerequisites passed.')
-        print(f'Docker Engine: {host}')
-        if detail:
-            print(detail)
-        if managed and status == 'review':
-            print('Review infrastructure changes separately with docker-kit engine repair --dry-run.')
+        checks['limitations'].append('Docker absent. Local source inspection remains available.')
+    healthy = not issues and not checks['issues'] and status in ('healthy', 'limited', 'absent')
+    assessment = 'attention' if not healthy else 'limited' if checks['limitations'] else 'healthy'
+    detail = '\n'.join(m for group in checks.values() for m in group)
+    if args.json:
+        print(json.dumps(dict(schema='docker-kit.doctor/2', healthy=healthy, assessment=assessment,
+                              toolkit_issues=issues, missing_packages=missing, configuration=config,
+                              engine=host, engine_status=status, engine_detail=detail, network=network,
+                              infrastructure=checks), sort_keys=True))
+    else:
+        print('Docker Kit · Host inspection\n')
+        for entry in issues or ['Toolkit commands and prerequisites passed.']:
+            print('  ' + ('✗ ' if issues else '✓ ') + entry)
+        for prefix, messages in ((' ', checks['details']), ('!', checks['limitations']), ('✗', checks['issues'])):
+            for message in messages:
+                print(f'  {prefix} {message}')
+        print('\n  '+SUMMARY[assessment])
     if args.check or args.json or healthy:
         return int(not healthy)
     if not issues:
@@ -806,7 +844,7 @@ def engine_action(args, lock, operation):
 def main():
     parser = argparse.ArgumentParser(prog='docker-kit', allow_abbrev=False)
     parser.set_defaults(checking_again=False, check=False, json=False, yes=False, repair=False, archive=None,
-                        checkout=None, dry_run=False, purge=False, engine_options=[])
+                        checkout=None, dry_run=False, purge=False, confirm_stack_root=None, engine_options=[])
     commands = parser.add_subparsers(dest='action', required=True)
     install = commands.add_parser('install', allow_abbrev=False)
     install.add_argument('--checkout', type=Path)
@@ -826,6 +864,7 @@ def main():
     remove = commands.add_parser('uninstall', allow_abbrev=False)
     remove.add_argument('--dry-run', action='store_true')
     remove.add_argument('--purge', action='store_true')
+    remove.add_argument('--confirm-stack-root')
     remove.add_argument('--yes', action='store_true')
     for cmd in commands.choices.values():
         cmd.add_argument('--replace-modified', action='store_true')

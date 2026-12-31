@@ -86,7 +86,7 @@ networks:
     external: true
 ```
 
-Choose membership deliberately. Peers on a shared bridge can reach listeners even without host port publication. The name `docker-internal` does not set Docker's `internal: true` or create a security boundary. A separate project network is a good choice for a database, administration interface or sensitive application. A proxy can join both networks. A private network alone does not guarantee blocked outbound access. Deliberate project isolation, host networking, disconnected services, namespace sharing and application-specific networks are all legitimate.
+The [host administrator](../docs/engine.md#share-a-network-without-adopting-the-engine) provisions this network independently of Compose. Keep the concrete subnet out of reusable services unless the application needs it. Choose membership deliberately. Peers on a shared bridge can reach listeners even without host port publication. The name `docker-internal` does not set Docker's `internal: true` or create a security boundary. A separate project network is a good choice for a database, administration interface or sensitive application. A proxy can join both networks. A private network alone does not guarantee blocked outbound access. Deliberate project isolation, host networking, disconnected services, namespace sharing and application-specific networks are all legitimate.
 
 For a listener on the shared bridge, qualify its alias with the stack name once. Here is the networking group for a service named `notes-proxy` in project `notes`.
 
@@ -169,7 +169,7 @@ Related rules · LIFE-01, HEALTH-01
 
 ## Resources and logging
 
-Choose limits based on application behavior. Allow time for graceful database shutdown. Prefer direct service properties for ordinary limits. Use deploy.resources where useful. Favor bounded host logging defaults and retain deliberate bounded service overrides. Plan for existing containers to keep their original settings until deliberately recreated.
+Choose limits based on application behavior. Allow time for graceful database shutdown. Prefer direct service properties for ordinary limits. Use deploy.resources where useful. The recommended managed default for new containers is `json-file` at `20m` × 5. Favor bounded host logging defaults and retain deliberate bounded service overrides. Plan for existing containers to keep their original settings until deliberately recreated.
 
 Related rules · LOG-01
 

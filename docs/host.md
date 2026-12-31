@@ -67,13 +67,14 @@ The r13 updater expects lib/inspection.py and cannot discover its successors. Bo
 | `/var/lib/docker-kit/tools` | Protected integrity record and any historical saved edits |
 | `/var/lib/docker-kit/in-progress.json` | Private evidence during publication |
 | `/var/lib/docker-kit/host`, `monitor` | Separate Engine and monitoring records |
+| `/var/lib/docker-kit/network.json` | Independent shared bridge approval and identity |
 | `/var/lib/docker-kit/backup-owners/` | Durable per-address repository ownership evidence |
 | `/var/lib/docker-kit/backup/` | Operation and invocation results, staging receipts, pending recovery image holds, observations and monitor baselines. Preserve unresolved receipts. |
 | `/etc/cron.d/docker-kit-backup` | Optional operator-managed schedule. Disable obsolete jobs before removal. |
 
-[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt. The shared modules `image_identity.py` and `live_storage.py` provide local image evidence and live bind verification.
+[Backup and recovery](backup-restore.md) use the discovered modules under the same managed library. These include backup.py, backup_policy.py, backup_run.py, backup_setup.py, backup_inventory.py, backup_status.py, backup_schedule.py, backup_monitor.py, storage.py, stack_archive.py, distribution.py, images.py, manifests.py, repository.py, receiver.py, maintenance.py, restore.py, restore_tree.py, restore_compose.py and restore_images.py. Repository ownership, application data, operator schedules and recovery archives are outside the installation receipt. The [Engine](engine.md) uses `engine.py`, `engine_apt.py`, `engine_safety.py` and `engine_network.py` for authority, package safeguards, activation and bridge review. The shared modules `image_identity.py` and `live_storage.py` provide local image evidence and live bind verification.
 
-Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
+Use [engine.logging and network.subnet](engine.md) for host infrastructure preferences and the shared allocation. Place optional [stack defaults](../standards/settings.md) under `defaults`. Doctor checks the host file and operational fields. Use `show --config` or lint on a stack for stack-schema diagnostics.
 
 Initial installation creates a commented reference. Missing, empty and commented YAML use built-in defaults. Set `stack_root: /srv/docker` to use a dedicated, existing root-owned directory instead of `/opt`. Use an absolute path with real directory components protected against group or other writes. Changing it moves no data. Protect the file with `chmod 600 /etc/docker-kit.yaml` **before** adding [monitor settings](monitor.md). If the YAML is absent on migration, the installer imports protected `/etc/docker-kit/monitor.json` and leaves the original intact. Review and archive that original separately to avoid a future reimport. Existing YAML stays operator-owned. If inaccessible, inspect as an authorized account. Even explicit source checks need readable preferences to apply exceptions.
 
@@ -119,13 +120,23 @@ sudo ./install.sh --uninstall --dry-run
 curl -fsSL https://raw.githubusercontent.com/bobapplemac/docker-kit/main/install.sh | bash -s -- --uninstall
 ```
 
-Doctor inspects protected records, managed files, Debian dependencies and host configuration. A toolkit-only host can pass with Docker absent. A detected Engine gets separate checks for local capabilities and network availability. Compatible independently managed Engines need no adoption. `--check` and `--json` only inspect and exit nonzero on failure. JSON separates ownership (`engine`) from check results (`engine_status`, `engine_detail`). Correct invalid operator settings manually.
+Doctor inspects protected records, managed files, Debian dependencies and host configuration. Use `--check` or `--json` for read-only assessment. Correct invalid operator settings manually.
+
+| Result | Exit | Examples |
+|---|---|---|
+| ✓ Healthy | 0 | Working toolkit and functional independent or conforming managed infrastructure |
+| ! Healthy with limitations | 0 | Source tools only, missing optional Compose support or uncertain activation of external edits |
+| ✗ Requires attention | Nonzero | Damaged toolkit, conflicting records, missing managed component or bridge, logging drift or pending activation |
+
+The `docker-kit.doctor/2` JSON report retains `healthy`, `engine`, `engine_status` and `engine_detail`. Read `assessment` (`healthy`, `limited` or `attention`) instead of inferring readiness from ownership. `healthy` is true for either success. The Engine status can now include `limited`. `network` reports separate bridge ownership. See `infrastructure.details`, `limitations` and `issues` for observations. These checks neither authorize a stack operation nor replace its own prerequisites.
 
 **Repair keeps the installed revision.** Verified local files can restore a missing public receipt or file permissions. For damaged components the installer checks the original Git commit when available. A checkout or the current main archive can supply the same bytes. Every selected component hash must match protected evidence. If exact recovery fails, an interactive operator can choose to review an upgrade instead. The default cancels. `--repair --yes` never accepts this fallback or replaces local edits. To use an original checkout interactively, run its `./install.sh` and choose repair.
 
 Missing prerequisites may be installed. If APT would upgrade installed packages, review that transaction separately. Toolkit repair never adopts an Engine, restarts a daemon or changes a stack. Use the separate [Engine repair preview](engine.md) before authorizing infrastructure changes.
 
-Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. `--purge` also removes the recognized host YAML after validation. Both retain Debian prerequisites, preserved edits, legacy settings, Engine and monitoring history, Docker, volumes, stacks and backups. Local deployment files, data and declared system accounts remain. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
+Toolkit removal requires confirmation or `--yes`. It removes verified components and installation records. Missing components can be skipped, while edits require confirmation or explicit `--replace-modified` authorization. Ordinary uninstall preserves both management grants for reinstall. `--purge` relinquishes both, removes the validated host YAML and keeps existing Engine configuration and networks. Finish pending transactions first. Update older tools before managed purge. Both paths retain Debian prerequisites, preserved edits, legacy settings, protected configuration backups, monitoring history, Docker, volumes, stacks and backups. Local deployment files, data and declared system accounts remain. Docker Kit installs no service or scheduled job of its own. Check operator schedules for obsolete references.
+
+**Custom stack root?** Purge resets discovery to `/opt`. Save the settings and suspend scheduled tasks first. Preview `sudo docker-kit uninstall --purge --dry-run`. Confirm the exact old path when prompted, or add `--yes --confirm-stack-root /srv/Stacks` with your actual path. Reinstate `stack_root` after reinstall before resuming backup, cleanup or monitoring. Review `docker-cleanup --images --dry-run`. Images for undiscovered stacks without containers can become candidates. Use `--keep` when needed.
 
 ## Recover from a failed run
 

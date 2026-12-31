@@ -92,6 +92,7 @@ if [[ $bindir == /usr/local/bin ]]; then
         die 'Incomplete toolkit installation. Repair with the installer.'
 fi
 stack_root=$(/usr/bin/python3 -I -B "$lib/config.py" root) || exit 1
+printf 'Stack discovery root: %s\n' "$stack_root"
 scratch=$(mktemp -d)
 trap 'rm -r -- "$scratch"' EXIT
 trap 'exit 130' INT
